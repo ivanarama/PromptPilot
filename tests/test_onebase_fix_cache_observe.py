@@ -1,4 +1,5 @@
 import json
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -106,3 +107,76 @@ def test_attempt_replaced_in_flight_cannot_publish(attempt):
     with pytest.raises(ValueError, match="changed during"):
         late.observe_once(inst, source, 10, budget=lambda: ready, observe=observe)
     assert not list(inst.data_dir.rglob("observe.result.json"))
+
+
+@pytest.fixture
+def election(attempt, monkeypatch):
+    """Exercise the recorder CLI and the native budget-status response together."""
+    inst, source, prior, ready = attempt
+    now = [100.0]
+    monkeypatch.setattr(late.sys, "argv", ["observe", "--config", str(source), "--config-sha", "release",
+                                         "--source-receipt", str(source), "--seconds", "45", "--election-budget"])
+    inst.config = {"cache_native": {"path": str(source)}, "budget_policy_sha256": "pinned"}
+    inst.profiles_path = source
+    observer = Mock(return_value={"fresh_snapshot": prior["snapshot_token"], "publication_authorized": False})
+    monkeypatch.setattr(late, "installed_reader", lambda *args: (Mock(), inst, SimpleNamespace(observe=observer)))
+    # Each invocation of the child process reads the current time from our test's rate sampler.
+    states = []
+    def run(cmd, **kwargs):
+        assert cmd[1:3] == ["pipelinectl", "budget-status"]
+        assert 0 < kwargs["timeout"] <= 30
+        state = states.pop(0) if len(states) > 1 else states[0]
+        return subprocess.CompletedProcess(cmd, state[0], json.dumps(state[1]).encode())
+    monkeypatch.setattr(late.subprocess, "run", run)
+    def sleep(seconds):
+        now[0] += seconds
+    original = late.observe_once
+    monkeypatch.setattr(late, "observe_once",
+                        lambda *a, **kw: original(*a, **kw, clock=lambda: now[0], sleep=sleep))
+    def refused(reason):
+        return 2, {**ready, "ready": False, "state": "refused", "effective_policy_sha256": "pinned", "reason": reason}
+    return states, refused, ready, observer, now
+
+
+@pytest.mark.parametrize("reason", ["rate_snapshot_stale", "rate_window_expired"])
+def test_new_local_sample_recovers_with_original_deadline(attempt, election, reason):
+    states, refused, ready, observer, now = election
+    # In FIX 27413 the next ready checkpoint was recorded 24 s after refusal.
+    states.extend([refused(reason)] * 5 + [(0, ready)])
+    assert late.main() == 0
+    assert now[0] == 125 and observer.call_args.kwargs["deadline"] == 145
+    assert len(list(attempt[0].data_dir.rglob("observe.intent.json"))) == 1
+
+
+def test_exhausted_budget_wait_does_not_open_or_restart_source(attempt, election, capsys):
+    states, refused, _, observer, now = election
+    states.append(refused("rate_window_expired"))
+    assert late.main() == 3
+    assert json.loads(capsys.readouterr().out) == {
+        "state": "wait", "reason": "rate_window_expired", "publication_authorized": False}
+    assert now[0] == 145
+    assert late.main() == 2
+    assert not list(attempt[0].data_dir.rglob("observe.intent.json"))
+    observer.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["denied", "policy", "wrong-start", "strict", "lost-reservation"])
+def test_other_gates_retain_their_original_stop(attempt, election, case):
+    states, refused, _, observer, now = election
+    first = refused("rate_snapshot_stale")
+    if case == "denied":
+        states.extend([first, (3, {"state": "wait", "ready": False, "reason": "budget_low"})])
+    elif case == "lost-reservation":
+        states.extend([first, refused("own_reservation_binding_changed")])
+    else:
+        if case == "policy":
+            first[1]["effective_policy_sha256"] = "different"
+        elif case == "wrong-start":
+            first[1]["started_at"] = "different"
+        else:
+            late.sys.argv.remove("--election-budget")
+        states.append(first)
+    assert late.main() == 2
+    assert now[0] == (105 if case in ("denied", "lost-reservation") else 100)
+    observer.assert_not_called()
+    assert not list(attempt[0].data_dir.rglob("observe.intent.json"))

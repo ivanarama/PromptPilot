@@ -29,7 +29,8 @@ V1_FILES = (
     "onebase_fix_prepush.py",
     "onebase_fix_postpush.py",
 )
-FILES = (*V1_FILES, "source_graphql_cost.py", "onebase_fix_lint_source.py")
+V2_FILES = (*V1_FILES, "source_graphql_cost.py", "onebase_fix_lint_source.py")
+FILES = (*V2_FILES, "onebase_fix_quota_hold.py")
 BEGIN, END = "<!-- onebase-fix-cache -->", "<!-- /onebase-fix-cache -->"
 OLD_BEGIN = "<!-- onebase-fix-source-binding-20261126 -->"
 OLD_END = "<!-- /onebase-fix-source-binding-20261126 -->"
@@ -318,7 +319,7 @@ def prepare(args):
     assets = {name: path.read_text(encoding="utf-8").encode("utf-8") for name, path in sources.items()}
     python = Path(sys.executable).resolve(strict=True)
     config = {
-        "version": 2,
+        "version": 3,
         "data_dir": str(data),
         "working_dir": str(work),
         "series_id": row["id"],
@@ -336,6 +337,11 @@ def prepare(args):
     lint_scope = discover_scope(row["prompt"])
     if lint_scope is not None:
         config["lint_source_scope"] = lint_scope
+    need(bool(args.quota_hold_manifest) == bool(args.quota_hold_sha256),
+         "quota hold manifest and SHA must be supplied together")
+    if args.quota_hold_manifest:
+        need(lint_scope is not None, "quota hold recovery requires the enrolled scoped lint target")
+        config["quota_hold_recovery"] = pin(args.quota_hold_manifest, args.quota_hold_sha256)
     assets["config.json"] = json_bytes(config)
     sign = sha(assets["config.json"])
     parent = data / ROOT
@@ -375,7 +381,7 @@ def read_release(conf, sign):
     raw = conf.read_bytes()
     need(sha(raw) == sign, "release config changed")
     cfg = json.loads(raw)
-    layouts = {1: V1_FILES, 2: FILES}
+    layouts = {1: V1_FILES, 2: V2_FILES, 3: FILES}
     need(
         type(cfg["version"]) is int and cfg["version"] in layouts
         and conf == Path(cfg["data_dir"]) / ROOT / sign / "config.json"
@@ -389,15 +395,15 @@ def read_release(conf, sign):
             f.resolve(strict=True) == f and sha(f.read_bytes()) == digest,
             f"installed helper changed: {name}",
         )
-    for name in ("native", "cache_native", "legacy_runtime_guard"):
+    for name in ("native", "cache_native", "legacy_runtime_guard", "quota_hold_recovery"):
         if name in cfg:
             info = cfg[name]
             need(
                 pin(
                     info["path"],
                     info["sha256"],
-                    executable=name != "legacy_runtime_guard",
-                    worker_owned=name != "legacy_runtime_guard",
+                    executable=name in {"native", "cache_native"},
+                    worker_owned=name in {"native", "cache_native"},
                 )
                 == info,
                 f"release dependency changed: {name}",
@@ -426,6 +432,15 @@ def note(cfg, conf, sign):
             f"({cfg['files'][FILES[0]]}) and config ({sign}). Run in the original worker session and "
             "save the original stdout, stderr and exit status in the task's private fix-runs directory:",
             command(FILES[0]),
+            *([
+                "If this occurrence inherited the exclusion of the enrolled #2277 and its initial task-bound "
+                "Source receipt is state=reused, run this check once for the enrolled historical hold:",
+                command("onebase_fix_quota_hold.py") + " --source-receipt FILE",
+                "It requires the same fresh, unblocked Source publication and checks the current budget locally. "
+                "On a full refresh, denied Source, or unavailable proof, leave the hold for a later ordinary FIX. "
+                "Keep this occurrence's inherited exclusions. A confirmed one-time release applies to the next "
+                "ordinary FIX election.",
+            ] if cfg["version"] >= 3 and cfg.get("quota_hold_recovery") else []),
             *(["A reused receipt may record that a background insights scan yielded to a priority waiter. "
                "Use the validated snapshot only within this FIX observation. The scan remains deferred."]
               if cfg["version"] >= 2 else []),
@@ -447,6 +462,22 @@ def note(cfg, conf, sign):
             "At an existing ordinary passive Source checkpoint, after a successful observation by this task, "
             "use this recorder once within the remaining allowed window. It obtains the current task-bound budget locally:",
             command(FILES[2]) + " --source-receipt FILE --seconds N",
+            *([
+                "For the ordinary election or handoff checkpoint, finish the permitted recovery reads first. "
+                "Check the running budget immediately before observation. If its only problem is "
+                "rate_snapshot_stale or rate_window_expired and this task still has its one permitted "
+                "budget-refresh, run that pinned command once here and save its result. A required earlier "
+                "budget check still applies. An earlier refresh spends the same allowance. A busy or refused "
+                "refresh keeps its ordinary stop. For the election or handoff use this recorder once:",
+                command(FILES[2]) + " --election-budget --source-receipt FILE --seconds N",
+                "Use the remaining task, lease and observation deadline for N. The recorder reads the "
+                "current running budget locally. An expired rate observation may wait for the sampler "
+                "inside the same window. On state=wait solely for rate_snapshot_stale or rate_window_expired, "
+                "save its evidence and finish with 'ИТОГ: ПУСТО — нет допуска: REASON' using the returned reason. "
+                "This wait belongs to the task and leaves the PR eligible for the next ordinary FIX. "
+                "A separate owner, target, checker or budget refusal keeps its original outcome. "
+                "At prepublication use the ordinary command above without the election option.",
+            ] if cfg["version"] >= 3 else []),
             "The recorder can additionally check an existing --budget-receipt FILE. Use the original task and publication timestamp. Repeat live Source, budget, ownership, target and "
             "ref checks before any mutation. Existing target-specific owner conditions and narrower limits apply.",
             "If an existing ordinary post-push policy independently permits its own observation, use its "
@@ -484,7 +515,7 @@ def binding(prompt):
     return found[0] if found else None
 
 
-def changes_for(prompt, before, after):
+def changes_for(prompt, before, after, *, election_budget):
     edits = []
     need(binding(prompt) == before, "pending and series Source bindings differ")
     if before is None:
@@ -504,6 +535,9 @@ def changes_for(prompt, before, after):
             r"Verify [^\n]+?/wait_cache\.py against SHA256 [0-9a-f]{64}\. Run it with the pinned Python [^\n]+?--seconds <1 to 300 within the remaining task, lease and operational deadline>",
         ),
     )
+    old_election = late + " for the election or handoff check"
+    election = "use the managed election or handoff recorder with --election-budget and the original Source receipt"
+    election_text = election if election_budget else old_election
     for prefix, pattern in rules:
         lines = [x for x in prompt.splitlines() if x.startswith(prefix) and "/wait_cache.py" in x]
         if lines:
@@ -516,14 +550,11 @@ def changes_for(prompt, before, after):
             edits.append(
                 [
                     matches[0],
-                    late
-                    + (
-                        " for the prepublication check"
-                        if prefix.startswith("After")
-                        else " for the election or handoff check"
-                    ),
+                    late + " for the prepublication check" if prefix.startswith("After") else election_text,
                 ]
             )
+    if election_budget and old_election in prompt:
+        edits.append([old_election, election])
     postpush = "[Ordinary OneBase FIX post-push recovery v1]"
     old = "use once 'observe --source-receipt FILE --seconds N' (1..300 within the remaining task and lease budget)"
     new = "use once the dedicated post-push observer in the managed Source block (1..300 within the remaining task and lease budget)"
@@ -628,7 +659,7 @@ def manage(action, data, work, sign, *, cfg=None, conf=None, adopt=None):
                         adopt == old_sha,
                         "existing Source binding requires its exact --replace-block-sha",
                     )
-                edits = changes_for(row["prompt"], current, target)
+                edits = changes_for(row["prompt"], current, target, election_budget=cfg["version"] >= 3)
                 if cfg["version"] >= 2:
                     edits.extend(scoped_bindings(row["prompt"], conf, sign))
                 elif top and top.get("lint_paragraph_sha256"):
@@ -762,6 +793,9 @@ def main(argv=None):
         help="optional existing worker-attestation module",
     )
     build.add_argument("--legacy-runtime-guard-sha256")
+    build.add_argument("--quota-hold-manifest", type=Path,
+                       help="optional reviewed recovery evidence for the enrolled #2277")
+    build.add_argument("--quota-hold-sha256")
     build.add_argument("--worker-plist", type=Path)
     build.add_argument("--budget-policy-sha256", default=PRODUCTION_BUDGET_SHA)
     undo.add_argument("--config-sha", required=True)
