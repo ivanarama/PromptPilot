@@ -188,6 +188,9 @@ class Installation:
             def setting(key):
                 record = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
                 return json.loads(record[0]) if record else {}
+            if number == 2277:
+                receipt = setting(f"onebase_fix_quota_hold_resolution:v1:{self.series}:2277")
+                require(receipt.get("task_id") != task, "hold release applies only to a later ordinary FIX")
             hold = setting(f"pipeline_item_holds:v1:{self.series}").get(str(number))
             if isinstance(hold, dict) and type(hold.get("at")) in (int, float) and 0 <= time.time() - hold["at"] < 86400:
                 baseline = setting(f"pipeline_item_baseline:v1:{self.series}")

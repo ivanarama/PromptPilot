@@ -101,7 +101,7 @@ def sources():
     return prior, dict(profile_id="onebase", repository="ivanarama/onebase", cache=cache, diagnostics={"exit_code": 0})
 
 
-def run_observer(prior, values, seconds=200):
+def run_observer(prior, values, seconds=200, *, deadline=None):
     elapsed = 0
     requests = []
     def advance(interval):
@@ -115,7 +115,7 @@ def run_observer(prior, values, seconds=200):
             raise value
         return value
     result = runner.observe(prior, 42, "start", seconds, read=read, sleep=advance,
-                            clock=lambda: elapsed, now=lambda: 180)
+                            clock=lambda: elapsed, now=lambda: 180, deadline=deadline)
     return result, requests
 
 
@@ -125,6 +125,14 @@ def test_passive_recovery_from_timeout_and_contention():
     result, requests = run_observer(prior, [TimeoutError(), blocked, good])
     assert requests == [0, 50, 80]
     assert result["fresh_snapshot"] == good["cache"]["token"] and not result["publication_authorized"]
+
+
+def test_budget_wait_leaves_only_the_remaining_source_window():
+    prior, good = sources()
+    # After waiting for the rate sample, only 15 s of the original 45 s remain.
+    result, requests = run_observer(prior, [TimeoutError(), good], seconds=45, deadline=15)
+    assert requests == [0]
+    assert result == {"fresh_snapshot": None, "attempts": 1, "publication_authorized": False}
 
 
 @pytest.fixture

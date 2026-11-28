@@ -85,6 +85,8 @@ def scoped_bindings(prompt, config_path, config_sha):
                            "--config", str(config_path), "--config-sha", config_sha])
     adapter = command("onebase_fix_lint_source.py")
     observer = command("onebase_fix_cache_observe.py")
+    if config["version"] >= 3:
+        observer += " --election-budget"
     text = (f"The entry point for the enrolled read, run and recovery read above is {adapter}. "
             "Use 'read' for original claim readback, 'run' with the original arguments to invoke the same "
             "sealed supervisor, and 'recover' with the original pre-push read arguments for the pre-lint "
@@ -93,6 +95,8 @@ def scoped_bindings(prompt, config_path, config_sha):
             "It checks the live Source for the elected PR and HEAD. A deferred background scan may leave "
             "the existing verified publication readable. Save its decision. If passive observation is "
             f"needed, use {observer} --source-receipt FILE --seconds N for the same single window. "
+            + ("Follow the election checkpoint's point-of-use budget checks and remaining deadline here. "
+               if config["version"] >= 3 else "") +
             "Read back that same result and repeat the ordinary election where required. "
             "For any later push use all original strict publication and claim checks.")
     updated = base + BEGIN + text + END

@@ -9,6 +9,8 @@ import sqlite3
 import subprocess
 import sys
 
+import pytest
+
 
 REPO = Path(__file__).resolve().parents[1]
 INSTALLER = REPO / "tools/install_onebase_fix_cache.py"
@@ -128,7 +130,10 @@ def test_clean_bootstrap_immutable_install_update_repeat_and_rollback(tmp_path):
     prompt = mac.sql("SELECT prompt FROM tasks")[0][0]
     assert prompt.startswith(tailored)
     assert prompt.count("<!-- pp:onebase-fix-cache config-sha256=") == 1
-    assert "onebase_fix_cache_observe.py" in prompt
+    observers = [line for line in prompt.splitlines() if "onebase_fix_cache_observe.py" in line]
+    assert len(observers) == 2
+    assert "--election-budget" not in observers[0] and "--election-budget" in observers[1]
+    assert "onebase_fix_quota_hold.py" not in prompt
     launcher = args[1].with_name("onebase_fix_cache.py")
     report = mac.run([sys.executable, "-IB", launcher, *args, "--report"])
     assert report["observed_tasks"] == 0 and report["full_scan_claims"] == 0
@@ -206,12 +211,15 @@ def test_modified_profile_pin_or_pending_drift_fails_closed(tmp_path):
     assert mac.sql("SELECT prompt FROM tasks") == [(busted,)]
 
 
-def test_existing_v1_manifest_can_be_verified_after_rollback(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_existing_manifest_can_be_verified_after_rollback(tmp_path, version):
     mac = Station(tmp_path)
     new = mac.release()
     cfg = json.loads(new[1].read_bytes())
-    cfg["version"] = 1
-    del cfg["files"]["source_graphql_cost.py"], cfg["files"]["onebase_fix_lint_source.py"]
+    cfg["version"] = version
+    del cfg["files"]["onebase_fix_quota_hold.py"]
+    if version == 1:
+        del cfg["files"]["source_graphql_cost.py"], cfg["files"]["onebase_fix_lint_source.py"]
     raw = (json.dumps(cfg, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
     sign = hashlib.sha256(raw).hexdigest()
     folder = new[1].parent.with_name(sign)
@@ -222,11 +230,20 @@ def test_existing_v1_manifest_can_be_verified_after_rollback(tmp_path):
         (folder / name).write_bytes(new[1].with_name(name).read_bytes())
 
     old = ["--config", conf, "--config-sha", sign]
+    legacy_election = ("Use at most one passive observation across these two checkpoints in this attempt. "
+                       "use the managed ordinary passive Source command above with the original Source receipt "
+                       "and live budget check for the election or handoff check. Keep the original receipt.")
+    mac.sql("UPDATE task_series SET prompt=prompt || ?", "\n" + legacy_election)
+    mac.sql("UPDATE tasks SET prompt=prompt || ?", "\n" + legacy_election)
     mac.cli("apply", *old)
     before = mac.sql("SELECT prompt FROM task_series")
-    assert "background insights scan yielded" not in before[0][0]
+    assert ("background insights scan yielded" in before[0][0]) == (version >= 2)
+    assert "--election-budget" not in before[0][0]
     mac.cli("apply", *new)
-    assert "background insights scan yielded" in mac.sql("SELECT prompt FROM task_series")[0][0]
+    updated = mac.sql("SELECT prompt FROM task_series")[0][0]
+    assert "background insights scan yielded" in updated
+    assert legacy_election not in updated
+    assert "managed election or handoff recorder with --election-budget" in updated
     mac.rollback(new)
     assert mac.cli("verify", *old)["state"] == "verified"
     assert mac.sql("SELECT prompt FROM task_series") == before

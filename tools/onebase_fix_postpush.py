@@ -255,7 +255,7 @@ def check_reused_source(prior, token, task, started, now, *, database=None, seri
 
 def observe(prior, task, started, seconds, read=read_cache,
             clock=time.monotonic, now=time.time, sleep=time.sleep, *, database=None, series_id=2, working_dir=None,
-            priority_read=None):
+            priority_read=None, deadline=None):
     reused = prior.get("state") == "reused" or prior.get("source_reused") is True
     if "deferred_refresh" in prior and not reused:
         raise ValueError("unexpected deferred scan in active Source receipt")
@@ -273,7 +273,7 @@ def observe(prior, task, started, seconds, read=read_cache,
     if reused:
         check_reused_source(prior, original, task, started, now(),
                             database=database, series_id=series_id, working_dir=working_dir)
-    deadline = clock() + seconds
+    deadline = min(deadline, clock() + seconds) if deadline is not None else clock() + seconds
     attempts = 0
     while clock() < deadline:
         attempts += 1

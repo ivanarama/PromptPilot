@@ -71,6 +71,8 @@ def test_scoped_install_upgrade_and_rollback_leave_neighbouring_grants(
     assert lint.discover_scope(installed) == enrollment
     assert lint.scoped_bindings(installed, conf, lint.digest(conf.read_bytes())) == []
     upgraded, c, d = install(installed, 3)
+    assert "--election-budget" not in b
+    assert "--election-budget --source-receipt FILE --seconds N" in d
     assert upgraded.replace(d, c).replace(b, a) == prompt
     assert lint.discover_scope(other) is None
     with pytest.raises(ValueError):
