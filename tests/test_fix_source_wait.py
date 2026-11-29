@@ -189,6 +189,40 @@ def test_fix_source_low_quota_persists_its_reset_deadline(managed, monkeypatch):
     assert db.get_next_runnable() is None
 
 
+def test_fix_source_yields_to_aged_waiter_then_resumes(managed):
+    db, profile, fix, _, calls = managed
+    profile["github_budget"]["starvation_timeout_seconds"] = 900
+    scope = "github-default"
+    older = db.create_task(TaskCreate(prompt="older budget waiter", priority=8))
+    since = datetime.now(timezone.utc) - timedelta(minutes=20)
+    with db._connect() as conn:
+        conn.execute("UPDATE tasks SET budget_wait_scope=?, budget_wait_started_at=? WHERE id=?",
+                     (scope, since.isoformat(), older.id))
+
+    worker._execute_task_inner(fix)
+    pending = db.get_task(fix.id)
+    assert pending.status.value == "pending" and pending.next_run_at is None
+    assert pending.retry_count == 0 and pending.verdict is None and calls == []
+    assert str(older.id) in pending.error
+
+    owner = db.get_next_runnable(budget_wait_scope=scope, budget_starvation_timeout_seconds=900)
+    assert owner.id == older.id
+    assert db.reserve_pipeline_github_budget(
+        scope, token="older-stage", task_id=owner.id, task_started_at=owner.started_at,
+        profile_id="onebase", queue_id="review", route="skill",
+        cost={"core": 0, "search": 5, "graphql": 0}, limits=_limits(),
+        minimum_remaining={"core": 250, "search": 2, "graphql": 100},
+        starvation_timeout_seconds=900,
+    )["allowed"]
+    assert db.release_pipeline_github_budget(
+        scope, token="older-stage", task_id=owner.id, task_started_at=owner.started_at)
+
+    resumed = db.get_next_runnable(budget_wait_scope=scope)
+    assert resumed.id == fix.id
+    worker._execute_task_inner(resumed)
+    assert calls == ["checker", "search", "execution-admission", "load-provider", "provider"]
+
+
 @pytest.mark.parametrize("ttl, expected", [(90, ["checker", "search"]), (200, [])])
 def test_fix_uses_existing_refresh_ahead_window_before_provider(managed, monkeypatch, ttl, expected):
     db, profile, fix, _, calls = managed
