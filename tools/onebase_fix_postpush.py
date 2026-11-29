@@ -253,9 +253,12 @@ def check_reused_source(prior, token, task, started, now, *, database=None, seri
         raise ValueError("invalid cached Source receipt for this FIX attempt")
 
 
+_ELECTION_QUOTA_WAITS = ("budget_in_flight", "fairness_waiter")
+
+
 def observe(prior, task, started, seconds, read=read_cache,
             clock=time.monotonic, now=time.time, sleep=time.sleep, *, database=None, series_id=2, working_dir=None,
-            priority_read=None, deadline=None):
+            priority_read=None, deadline=None, wait_for_election_quota=False):
     reused = prior.get("state") == "reused" or prior.get("source_reused") is True
     if "deferred_refresh" in prior and not reused:
         raise ValueError("unexpected deferred scan in active Source receipt")
@@ -275,6 +278,8 @@ def observe(prior, task, started, seconds, read=read_cache,
                             database=database, series_id=series_id, working_dir=working_dir)
     deadline = min(deadline, clock() + seconds) if deadline is not None else clock() + seconds
     attempts = 0
+    wait_revision = None
+    quota_block = None
     while clock() < deadline:
         attempts += 1
         try:
@@ -295,9 +300,18 @@ def observe(prior, task, started, seconds, read=read_cache,
             if report["diagnostics"].get("checker_failed") or report["diagnostics"].get("exit_code") != 0:
                 raise ValueError("Native checker failed")
             blocked = cache.get("refresh_blocked")
-            if blocked not in (None, "", "scan_in_progress", "priority_waiter"):
-                raise ValueError("Source refused: " + str(blocked))
             token = cache.get("token") or {}
+            quota_block = None
+            if blocked not in (None, "", "scan_in_progress", "priority_waiter"):
+                budget = cache.get("refresh_budget")
+                if not (wait_for_election_quota and blocked in _ELECTION_QUOTA_WAITS
+                        and isinstance(budget, dict) and budget.get("budget_route") == "insights"
+                        and budget.get("state") == blocked and budget.get("allowed") is False):
+                    raise ValueError("Source refused: " + str(blocked))
+                quota_block = blocked
+                revision = token.get("revision")
+                need_newer_than = max(wait_revision or 0, original["revision"])
+                wait_revision = max(need_newer_than, revision) if type(revision) is int else need_newer_than
             stamp = token.get("generated_at")
             if (cache.get("available") is True and cache.get("complete") is True
                     and cache.get("stale") is False and cache.get("invalidated") is False
@@ -310,6 +324,7 @@ def observe(prior, task, started, seconds, read=read_cache,
                     and stamp >= original["generated_at"] and 0 <= now() - stamp < 300
                     and (not blocked or (blocked == "priority_waiter" and priority_read
                                          and priority_read(report, original)))
+                    and (wait_revision is None or (not blocked and token["revision"] > wait_revision))
                     and clock() < deadline):
                 if reused:
                     check_reused_source(prior, original, task, started, now(),
@@ -317,11 +332,17 @@ def observe(prior, task, started, seconds, read=read_cache,
                 observed = {"fresh_snapshot": token, "attempts": attempts, "publication_authorized": False}
                 if blocked:
                     observed["refresh_blocked"] = blocked
+                if wait_revision is not None:
+                    observed["recheck_election_budget"] = True
                 return observed
-        if deadline - clock() <= 30:
+        interval = 5 if wait_revision is not None else 30
+        if deadline - clock() <= interval:
             break
-        sleep(30)
-    return {"fresh_snapshot": None, "attempts": attempts, "publication_authorized": False}
+        sleep(interval)
+    result = {"fresh_snapshot": None, "attempts": attempts, "publication_authorized": False}
+    if quota_block is not None:
+        result["source_wait_reason"] = quota_block
+    return result
 
 
 def main(argv=None):

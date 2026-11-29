@@ -34,22 +34,24 @@ def installed_reader(config, expected):
     return guard, guard.Installation(config, expected), post
 
 
-class BudgetSampleExpired(ValueError):
-    def __init__(self, receipt):
+class BudgetObservationPending(ValueError):
+    def __init__(self, receipt, reason):
         self.receipt = receipt
-        super().__init__("running FIX budget is unavailable: " + receipt["reason"])
+        self.reason = reason
+        super().__init__("running FIX budget is unavailable: " + reason)
 
 
 class BudgetWaitExpired(ValueError):
-    """The single passive wait ended before a usable rate observation arrived."""
+    """The single passive wait ended before the running budget became ready."""
 
 
 def current_budget(guard, installation, timeout=30):
     native = installation.config["cache_native"]
     executable = Path(native["path"])
-    deadline = time.monotonic() + min(30, timeout)
+    limit = min(30, timeout)
+    deadline = time.monotonic() + limit
     marker = guard.pin_binary(native)
-    remaining = deadline - time.monotonic()
+    remaining = min(limit, deadline - time.monotonic())
     if remaining <= 0:
         raise TimeoutError("no time left for the running FIX budget check")
     read = subprocess.run(
@@ -61,10 +63,17 @@ def current_budget(guard, installation, timeout=30):
     )
     guard.still_pinned(executable, marker)
     value = json.loads(read.stdout)
-    if (read.returncode == 2 and value.get("state") == "refused" and value.get("ready") is False
-            and value.get("reason") in ("rate_snapshot_stale", "rate_window_expired")
+    if (value.get("ready") is False
             and value.get("effective_policy_sha256") == installation.config["budget_policy_sha256"]):
-        raise BudgetSampleExpired(value)
+        reason = value.get("reason")
+        if (read.returncode == 2 and value.get("state") == "refused"
+                and reason in ("rate_snapshot_stale", "rate_window_expired")):
+            raise BudgetObservationPending(value, reason)
+        decision = value.get("decision")
+        if (read.returncode == 3 and value.get("state") == "wait" and value.get("read_only") is True
+                and isinstance(decision, dict) and decision.get("allowed") is False
+                and decision.get("budget_route") == "skill" and decision.get("state") == "budget_in_flight"):
+            raise BudgetObservationPending(value, "budget_in_flight")
     if read.returncode != 0:
         raise ValueError("running FIX budget is unavailable: " + str(value.get("reason", value.get("state"))))
     return value
@@ -85,12 +94,12 @@ def election_checkpoint(installation, identity, ticket, intent, wait_claim, dead
             raise ValueError("election checkpoint deadline expired")
         try:
             return budget(remaining)
-        except BudgetSampleExpired as exc:
+        except BudgetObservationPending as exc:
             if intent.exists() or any(exc.receipt.get(k) != v for k, v in required.items()):
                 raise
             if last_reason is None and not installation.prepush.unique(wait_claim, ticket):
                 raise ValueError("this FIX already used its election budget wait") from exc
-            last_reason = exc.receipt["reason"]
+            last_reason = exc.reason
             sleep(max(0, min(5, deadline - clock())))
 
 
@@ -138,17 +147,28 @@ def observe_once(installation, source, seconds, *, budget, observe, budget_recei
         if previous["binding"] != ticket or previous["publication_authorized"] is not False:
             raise ValueError("passive result does not belong to this observation")
         return previous
+    election = {"deadline": deadline, "wait_for_election_quota": True} if election_budget else {}
     read = observe(prior, task, started, seconds, database=installation.db,
                    series_id=installation.series, working_dir=installation.working_dir,
-                   priority_read=installation.priority_read, **({"deadline": deadline} if election_budget else {}))
+                   priority_read=installation.priority_read, **election)
     installation.verify_worker()
     if installation.identity() != identity or pre.private(installation.root, source).read_bytes() != raw:
         raise ValueError("running FIX or original Source changed during the observation")
     if read["publication_authorized"] is not False:
         raise ValueError("unexpected publication authority in passive observation")
+    if election_budget and read.get("recheck_election_budget") is True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise ValueError("election checkpoint deadline expired")
+        check_budget(budget(remaining))
+        if (clock() >= deadline or installation.identity() != identity
+                or pre.private(installation.root, source).read_bytes() != raw):
+            raise ValueError("running FIX, deadline or original Source changed during the budget recheck")
     value = dict(binding=ticket, fresh_snapshot=read["fresh_snapshot"], publication_authorized=False)
     if read.get("refresh_blocked") == "priority_waiter":
         value["refresh_blocked"] = "priority_waiter"
+    if election_budget and read.get("source_wait_reason") is not None:
+        value.update(state="wait", reason=read["source_wait_reason"])
     if not pre.unique(result, value):
         raise ValueError("duplicate observation result")
     return value
@@ -161,7 +181,7 @@ def main():
     parser.add_argument("--source-receipt", type=Path, required=True)
     parser.add_argument("--budget-receipt", type=Path)
     parser.add_argument("--election-budget", action="store_true",
-                        help="wait locally for a fresh rate sample within the election or handoff window")
+                        help="wait locally for budget or Source within the election or handoff window")
     parser.add_argument("--seconds", required=True, type=int)
     args = parser.parse_args()
     try:
