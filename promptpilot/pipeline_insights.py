@@ -2751,8 +2751,18 @@ def dispatch_gate(task) -> dict | None:
                 _, waiting = merge_pre_intent_wait.dispatch(task, profile_id, profile, data)
                 if waiting is not None:
                     return waiting
+            managed_fix_source = fix_source_wait.enabled(profile_id, profile, queue_config)
+            minimum_ttl = 0
+            if managed_fix_source:
+                from .pipeline_sampling import refresh_ahead_seconds
+
+                try:
+                    minimum_ttl = refresh_ahead_seconds(profile)
+                except (TypeError, ValueError) as exc:
+                    return _required_snapshot_defer(profile_id, "fix", str(exc))
             cache = data.get("cache") or {} if isinstance(data, dict) else {}
             if ((require_snapshot and _required_snapshot_state(data, profile, queue_config["id"]) is not None)
+                    or not _snapshot_has_remaining_ttl(data, minimum_ttl)
                     or (isinstance(config.get("backpressure"), dict)
                         and (cache.get("stale") or not cache.get("complete")))):
                 # Intake cannot rely on stale state indefinitely. Refresh via
@@ -2762,7 +2772,9 @@ def dispatch_gate(task) -> dict | None:
                     data = analyze(profile_id, db.list_series(), use_cache=False,
                                    refresh_diagnostics=True,
                                    **({"reuse_fresh": True, "snapshot_queue_id": queue_config["id"]}
-                                      if require_snapshot else {}))
+                                      if require_snapshot else {}),
+                                   **({"dispatch_task": task, "minimum_remaining_seconds": minimum_ttl}
+                                      if managed_fix_source else {}))
                 except Exception:
                     if require_snapshot:
                         return _required_snapshot_defer(profile_id, queue_config["id"], "refresh failed")
@@ -2777,7 +2789,12 @@ def dispatch_gate(task) -> dict | None:
                              else _required_snapshot_state(data, current, queue_config["id"]))
                 except Exception:
                     state = "snapshot revalidation failed"
+                if state is None and not _snapshot_has_remaining_ttl(data, minimum_ttl):
+                    state = "snapshot expires before the FIX election"
                 if state is not None:
+                    budget_gate = data.get("_dispatch_budget_gate") if isinstance(data, dict) else None
+                    if managed_fix_source and state.startswith("refresh_blocked=") and budget_gate:
+                        return budget_gate
                     gate = _required_snapshot_defer(profile_id, queue_config["id"], state)
                     hint = fix_source_wait.wait_hint(profile_id, profile, queue_config, data, state)
                     if hint:
@@ -6117,7 +6134,8 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
 
 def analyze(profile_id: str, series: list[dict], *, use_cache: bool = True,
             refresh_diagnostics: bool = False, reuse_fresh: bool = False,
-            snapshot_queue_id: str | None = None, minimum_remaining_seconds: int = 0) -> dict:
+            snapshot_queue_id: str | None = None, minimum_remaining_seconds: int = 0,
+            dispatch_task=None) -> dict:
     """Read cached insights or run one budgeted, cross-process live scan."""
     if use_cache:
         return read_cached(profile_id, series)
@@ -6127,12 +6145,26 @@ def analyze(profile_id: str, series: list[dict], *, use_cache: bool = True,
     if db.is_paused():
         return _paused_cached(profile_id, series)
     profile = profiles[profile_id]
+
+    def blocked(decision):
+        result = _budget_blocked_cached(profile_id, profile, series, decision)
+        if (dispatch_task is not None and decision.get("budget_route") == "insights"
+                and decision.get("defer_until")):
+            gate = _budget_defer_route(decision, profile_id, profile, {"id": snapshot_queue_id},
+                                       mode="skill", phase="required_source")
+            # Keep the existing publication handoff for a busy scan. For a
+            # quota refusal use its real reset or the exact reservation revision.
+            if decision["state"] == "low" or (gate.get("budget_wait_scope")
+                    and decision["state"] != "scan_in_progress"):
+                result["_dispatch_budget_gate"] = gate
+        return result
+
     with _github_scan_admission(
             profile, f"pipeline insights {profile_id}",
-            profile_id=profile_id, budget_route="insights") as admission:
+            profile_id=profile_id, budget_route="insights",
+            **({"task": dispatch_task} if dispatch_task is not None else {})) as admission:
         if not admission.get("allowed"):
-            return _budget_blocked_cached(
-                profile_id, profile, series, admission)
+            return blocked(admission)
         try:
             result = _analyze_without_budget(
                 profile_id, series, use_cache=False,
@@ -6141,17 +6173,11 @@ def analyze(profile_id: str, series: list[dict], *, use_cache: bool = True,
                 **({"minimum_remaining_seconds": minimum_remaining_seconds} if minimum_remaining_seconds else {}))
             _ensure_github_scan_lease(renew=True)
         except _GitHubScanLeaseFailure as exc:
-            return _budget_blocked_cached(
-                profile_id, profile, series,
-                _replace_admission_with_lease_failure(
-                    admission, profile, exc))
+            return blocked(_replace_admission_with_lease_failure(admission, profile, exc))
         except _GitHubSearchBudgetDenied as exc:
-            return _budget_blocked_cached(profile_id, profile, series, exc.decision)
+            return blocked(exc.decision)
         except _GitHubRateLimitUnavailable as exc:
-            return _budget_blocked_cached(
-                profile_id, profile, series,
-                _replace_admission_with_rate_limit_failure(
-                    admission, profile, exc))
+            return blocked(_replace_admission_with_rate_limit_failure(admission, profile, exc))
     if admission.get("enabled"):
         result["github_budget"] = _public_budget_decision(admission)
     cache = result.get("cache")

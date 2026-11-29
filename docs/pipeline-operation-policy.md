@@ -143,6 +143,14 @@ changed after observing delivery throughput.
 
 ## GitHub budget fairness
 
+The ordinary single-worker OneBase FIX queue checks its required Source before
+launching a provider. It uses the configured `refresh_ahead_seconds` window.
+If the scan needs quota held by another stage, the same task waits for that
+reservation to be released. If the live budget is below the floor, the task
+waits until the quota reset plus the configured grace period. These deferrals
+preserve the occurrence and its retry count. Provider results and publication
+continue through their existing guards.
+
 An aged waiter receives a scheduling opportunity, not an unlimited reservation.
 If its own admission still fails because another running task occupies the
 required GitHub budget, it yields its aging baton for that scope. Its waiter,

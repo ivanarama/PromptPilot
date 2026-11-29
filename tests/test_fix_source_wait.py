@@ -1,18 +1,27 @@
 from datetime import datetime, timedelta, timezone
 import json
+import time
 
 import pytest
 
-from promptpilot import fix_source_wait as wait, pipeline_insights as pi
+from promptpilot import fix_source_wait as wait, pipeline_insights as pi, worker
 from promptpilot.models import TaskCreate
-from tests.test_required_snapshot_refresh import gate as gate
+from tests.source_cost_fixtures import observed_rates
+from tests.test_github_budget import _limits
+from tests.test_required_snapshot_refresh import full_data, gate as gate
 
 
 @pytest.fixture
-def source(gate, monkeypatch):
-    db, profile, task, _, _ = gate
+def managed(gate, monkeypatch):
+    _, profile, _, _, _ = gate
     profile["repository"] = "ivanarama/onebase"
     monkeypatch.setattr(pi, "_profiles", lambda: {"onebase": profile})
+    return gate
+
+
+@pytest.fixture
+def source(managed):
+    db, profile, task, _, _ = managed
     first = pi.analyze("onebase", db.list_series(), use_cache=False, refresh_diagnostics=True)
     hint = wait.wait_hint("onebase", profile, profile["queues"][0], first, "refresh_blocked=scan_in_progress")
     assert hint and hint["revision"] == first["cache"]["token"]["revision"]
@@ -121,3 +130,77 @@ def test_empty_wrong_and_malformed_snapshot_hints(source):
     assert not wait.wait_hint("onebase", profile, {**queue, "execution": {"mode": "auto"}}, no_cache, busy)
     assert not wait.wait_hint("onebase", profile, queue, no_cache, "refresh_blocked=low")
     assert not wait.wait_hint("onebase", profile, queue, {"cache": {"token": []}}, busy)
+
+
+@pytest.mark.parametrize("release_before_defer", [False, True])
+def test_fix_source_reservation_release_retries_same_occurrence(managed, monkeypatch, release_before_defer):
+    db, _, fix, _, calls = managed
+    scope = "github-default"
+    db.create_task(TaskCreate(prompt="other stage", priority=1))
+    other = db.get_next_runnable()
+    assert db.reserve_pipeline_github_budget(
+        scope, token="other-stage", task_id=other.id, task_started_at=other.started_at,
+        profile_id="onebase", queue_id="review", route="skill",
+        cost={"core": 0, "search": 19, "graphql": 0}, limits=_limits(),
+        minimum_remaining={"core": 250, "search": 2, "graphql": 100},
+    )["allowed"]
+
+    def release():
+        assert db.release_pipeline_github_budget(
+            scope, token="other-stage", task_id=other.id, task_started_at=other.started_at)
+
+    if release_before_defer:
+        defer_task = db.defer_task
+
+        def race(*args, **kwargs):
+            release()
+            return defer_task(*args, **kwargs)
+
+        monkeypatch.setattr(db, "defer_task", race)
+
+    worker._execute_task_inner(fix)
+    pending = db.get_task(fix.id)
+    assert pending.status.value == "pending"
+    assert pending.next_run_at is None
+    assert pending.retry_count == 0 and pending.verdict is None
+    assert "required_source" in pending.error and calls == []
+    assert row(db, fix) is None
+
+    if not release_before_defer:
+        assert pending.scheduled_at > datetime.now(timezone.utc)
+        assert db.get_next_runnable() is None
+        release()
+    resumed = db.get_next_runnable(budget_wait_scope=scope)
+    assert resumed.id == fix.id and resumed.started_at != fix.started_at
+    worker._execute_task_inner(resumed)
+    assert calls == ["checker", "search", "execution-admission", "load-provider", "provider"]
+
+
+def test_fix_source_low_quota_persists_its_reset_deadline(managed, monkeypatch):
+    db, profile, fix, _, calls = managed
+    reset = int(time.time()) + 900
+    monkeypatch.setattr(pi, "_github_rate_limits", lambda: observed_rates(_limits(search=11, reset=reset)))
+    worker._execute_task_inner(fix)
+    pending = db.get_task(fix.id)
+    grace = pi._github_budget_policy(profile)["reset_grace_seconds"]
+    assert pending.status.value == "pending"
+    assert pending.next_run_at == pending.scheduled_at == datetime.fromtimestamp(reset + grace, timezone.utc)
+    assert pending.retry_count == 0 and pending.verdict is None and calls == []
+    assert db.get_next_runnable() is None
+
+
+@pytest.mark.parametrize("ttl, expected", [(90, ["checker", "search"]), (200, [])])
+def test_fix_uses_existing_refresh_ahead_window_before_provider(managed, monkeypatch, ttl, expected):
+    db, profile, fix, _, calls = managed
+    profile["github_budget"]["refresh_ahead_seconds"] = 90
+    real_read = pi.read_cached
+    cache = full_data(profile)
+    cache["cache"].update(ttl_seconds=300, age_seconds=300 - ttl)
+
+    def first_read(*args):
+        monkeypatch.setattr(pi, "read_cached", real_read)
+        return cache
+
+    monkeypatch.setattr(pi, "read_cached", first_read)
+    worker._execute_task_inner(fix)
+    assert calls == expected + ["execution-admission", "load-provider", "provider"]
