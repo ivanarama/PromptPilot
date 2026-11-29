@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -379,7 +380,8 @@ def test_real_git_rejects_changes_outside_conflict(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(full, "_check_document", lambda *args: calls.append(args[2:]))
     full._tree({}, tmp_path, old, base, *snapshot())
-    assert calls[0][0] == b"CHANGELOG.md" and len(calls[0][1]) == 3
+    assert len(calls[0][0]) == 3
+    assert calls[0][2:] == (full._CHECKER, ("entries", "main-additions"))
     (tmp_path / "code").write_bytes(b"modified\n")
     git(tmp_path, "add", "code")
     with pytest.raises(full.UnsupportedProof, match="outside the exact conflict"):
@@ -404,7 +406,171 @@ def test_pinned_canonical_checker_with_historical_2712():
         "47929b1f432083924a2556b5b79c0b5353727257",
     ]
     with pytest.raises(full.UnsupportedProof):
-        full._check_document({}, checkout, b"CHANGELOG.md", inputs, inputs[0])
+        full._check_document(
+            {},
+            checkout,
+            inputs,
+            inputs[0],
+            full._CHECKER,
+            ("entries", "main-additions"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("marker", "extra_conflict", "allows_placeholder"),
+    [
+        ("protected", False, True),
+        ("protected", True, False),
+        ("source-only", False, False),
+        ("unknown", False, False),
+    ],
+)
+def test_pre_intent_selects_placeholder_only_for_a_single_conflict_on_opted_in_main(
+    tmp_path, monkeypatch, marker, extra_conflict, allows_placeholder
+):
+    if not shutil.which("go"):
+        pytest.skip("native document verification requires Go")
+    monkeypatch.setenv("PP_PIPELINE_STATE_DIR", str(tmp_path / "state"))
+    git(tmp_path, "init", "-b", "main")
+    git(tmp_path, "config", "core.autocrlf", "false")
+    # The old binary accepts the second document's ordinary union. The extra Go
+    # file enables the placeholder mode. Native builds and runs both fixture pins.
+    entrypoint = r"""package main
+import ("fmt"; "os")
+var enabled string
+func main() {
+    result, err := os.ReadFile(os.Args[len(os.Args)-1])
+    if err != nil { panic(err) }
+    mode := os.Args[2]
+    if mode == enabled || (mode == "entries" && string(result) == "ours\ntheirs\ntail\n") { return }
+    fmt.Fprintln(os.Stderr, "mergecheck: fixture rejects this mode")
+    os.Exit(1)
+}
+"""
+    pin_data = 'package main\nfunc init() { enabled = "changelog-placeholder" }\n'
+
+    def pin(contents):
+        obj = tmp_path / ".git" / "fixture.go"
+        data = contents.encode()
+        obj.write_bytes(data)
+        return git(tmp_path, "hash-object", "-w", str(obj)), hashlib.sha256(
+            data
+        ).hexdigest()
+
+    legacy = {"main.go": pin(entrypoint)}
+    monkeypatch.setattr(full, "_CHECKER", legacy)
+    monkeypatch.setattr(
+        full, "_PLACEHOLDER_CHECKER", {**legacy, full._PLACEHOLDER_FILE: pin(pin_data)}
+    )
+    helper = "tools/mergecheck/" + full._PLACEHOLDER_FILE
+    (tmp_path / "docs").mkdir()
+    initial = {"CHANGELOG.md": "placeholder\n"}
+    source_files = {"CHANGELOG.md": "source\n"}
+    protected_files = {"CHANGELOG.md": "protected\n"}
+    resolved = {"CHANGELOG.md": "protected\nsource\n"}
+    if extra_conflict:
+        initial["docs/features.md"] = "tail\n"
+        source_files["docs/features.md"] = "ours\ntail\n"
+        protected_files["docs/features.md"] = "theirs\ntail\n"
+        resolved["docs/features.md"] = "ours\ntheirs\ntail\n"
+    commit(tmp_path, "ancestor", **initial)
+    git(tmp_path, "checkout", "-b", "feature")
+    (tmp_path / helper).parent.mkdir(parents=True)
+    if marker == "source-only":
+        source_files[helper] = pin_data
+    old = commit(tmp_path, "source", **source_files)
+    git(tmp_path, "checkout", "main")
+    if marker != "source-only":
+        protected_files[helper] = pin_data if marker == "protected" else "unknown\n"
+    base = commit(tmp_path, "protected", **protected_files)
+    git(tmp_path, "checkout", "feature")
+    with pytest.raises(AssertionError, match="CONFLICT"):
+        git(tmp_path, "merge", "--no-commit", "--no-ff", base)
+    for name, contents in resolved.items():
+        (tmp_path / name).write_bytes(contents.encode())
+    git(tmp_path, "add", *resolved)
+
+    def preflight():
+        return full.prepare_before_intent(
+            None,
+            CONFIG,
+            number=N,
+            source=old,
+            base=base,
+            tree=git(tmp_path, "write-tree"),
+            working_dir=tmp_path,
+        )
+
+    if allows_placeholder:
+        assert preflight()["resolution_sha256"] is None
+    else:
+        with pytest.raises(
+            full.UnsupportedProof, match="rejected the conflict resolution"
+        ):
+            preflight()
+
+
+def test_pre_intent_pinned_checker_with_real_2767(tmp_path, monkeypatch):
+    checkout = os.environ.get("PP_TEST_ONEBASE_PLACEHOLDER_OBJECTS")
+    if not checkout:
+        pytest.skip(
+            "set PP_TEST_ONEBASE_PLACEHOLDER_OBJECTS to the frozen OneBase objects"
+        )
+    monkeypatch.setenv("PP_PIPELINE_STATE_DIR", str(tmp_path / "state"))
+    source = "65b4b62f3a388cd2aa3b8ff37becbd5e6ce8d581"
+    initial_main = "b3609ef56c30aec13f46a4914b98959365f43906"
+    objects = git(
+        checkout, "rev-parse", "--path-format=absolute", "--git-path", "objects"
+    )
+    git(tmp_path, "init", "-b", "main")
+    git(tmp_path, "config", "core.autocrlf", "false")
+    (tmp_path / ".git/objects/info/alternates").write_bytes((objects + "\n").encode())
+    # The planned main is the frozen real snapshot with the audited checker installed.
+    git(tmp_path, "read-tree", initial_main)
+    for name, (oid, _) in full._PLACEHOLDER_CHECKER.items():
+        git(
+            tmp_path,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"100644,{oid},tools/mergecheck/{name}",
+        )
+    tree = git(tmp_path, "write-tree")
+    base = git(
+        tmp_path, "commit-tree", tree, "-p", initial_main, "-m", "install checker"
+    )
+    git(tmp_path, "checkout", "--detach", "-f", source)
+    with pytest.raises(AssertionError, match="CONFLICT"):
+        git(tmp_path, "merge", "--no-commit", "--no-ff", base)
+    doc_path = "CHANGELOG.md"
+    start = "## Не выпущено\n\n".encode()
+    end = b"\n\n## v0.15.0 "
+
+    def blob(ref):
+        return full._git_bytes({}, tmp_path, "cat-file", "blob", ref + ":" + doc_path)[
+            1
+        ]
+
+    source_warning = blob(source).split(start, 1)[1].split(end, 1)[0]
+    before, after = blob(base).split(end, 1)
+    expected = before + b"\n\n" + source_warning + end + after
+
+    def preflight(contents):
+        (tmp_path / doc_path).write_bytes(contents)
+        git(tmp_path, "add", doc_path)
+        return full.prepare_before_intent(
+            None,
+            CONFIG,
+            number=2767,
+            source=source,
+            base=base,
+            tree=git(tmp_path, "write-tree"),
+            working_dir=tmp_path,
+        )
+
+    assert preflight(expected)["resolution_sha256"] is None
+    with pytest.raises(full.UnsupportedProof, match="rejected the conflict resolution"):
+        preflight(blob(base))
 
 
 def test_real_git_enrolled_conflict_requires_both_parents_and_exact_blobs(tmp_path):

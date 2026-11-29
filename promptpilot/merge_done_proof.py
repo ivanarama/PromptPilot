@@ -70,9 +70,35 @@ _CHECKER = {
         "81b8cea106da2b104f57d10755d484075d2d953e45a23b189eafc2ad1b3f36c6",
     ),
 }
+_PLACEHOLDER_FILE = "changelog_placeholder.go"
+_PLACEHOLDER_CHECKER = {
+    **_CHECKER,
+    "main.go": (
+        "fc4b314b227fb4461f6317bbbb145841b46bc77b",
+        "b34a44672b20bc2dfbb402b89140f0ecca7688a645e1c22a09bba84330571f57",
+    ),
+    _PLACEHOLDER_FILE: (
+        "9f9190712a668ce68af8535473274ccb925cc03a",
+        "52edee83e62ec8d5a09789e8114a68c9882f6f5e1c1b79d0879afdf8ce5a5032",
+    ),
+}
 
 
-def _check_document(config, working_dir, path, stages, result_oid):
+def _document_checker(config, working_dir, base, path, only_conflict):
+    if path != b"CHANGELOG.md":
+        return _CHECKER, ("entries",)
+    modes = ("entries", "main-additions")
+    if only_conflict:
+        # Opt in from this merge's protected parent, never from the PR or its result.
+        name = "tools/mergecheck/" + _PLACEHOLDER_FILE
+        oid = _PLACEHOLDER_CHECKER[_PLACEHOLDER_FILE][0]
+        _, entry = _git_bytes(config, working_dir, "ls-tree", "-z", base, "--", name)
+        if entry == f"100644 blob {oid}\t{name}\0".encode("ascii"):
+            return _PLACEHOLDER_CHECKER, (*modes, "changelog-placeholder")
+    return _CHECKER, modes
+
+
+def _check_document(config, working_dir, stages, result_oid, checker, modes):
     go = shutil.which("go")
     git = shutil.which(base_sync_carry.git_bin(config))
     _need(go and git, "the trusted mergecheck requires Go and Git")
@@ -90,7 +116,7 @@ def _check_document(config, working_dir, path, stages, result_oid):
     )
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
-        for name, (oid, expected) in _CHECKER.items():
+        for name, (oid, expected) in checker.items():
             data = _git_bytes(config, working_dir, "cat-file", "blob", oid)[1]
             _need(
                 hashlib.sha256(data).hexdigest() == expected,
@@ -105,13 +131,10 @@ def _check_document(config, working_dir, path, stages, result_oid):
             file = directory / name
             file.write_bytes(data)
             inputs.extend(("-" + name, str(file)))
-        modes = (
-            ("entries", "main-additions") if path == b"CHANGELOG.md" else ("entries",)
-        )
         executable = directory / ("mergecheck.exe" if os.name == "nt" else "mergecheck")
         try:
             build = subprocess.run(
-                [go, "build", "-o", str(executable), *_CHECKER],
+                [go, "build", "-o", str(executable), *checker],
                 cwd=temp,
                 env=env,
                 capture_output=True,
@@ -375,7 +398,13 @@ def _tree_contents(config, working_dir, old, base, tree, resolution):
             }
         if path in _DOCS:
             _check_document(
-                config, working_dir, path, [group[i] for i in (1, 2, 3)], result_oid
+                config,
+                working_dir,
+                [group[i] for i in (1, 2, 3)],
+                result_oid,
+                *_document_checker(
+                    config, working_dir, base, path, len(conflicts) == 1
+                ),
             )
     if resolution is not None:
         _proven(
