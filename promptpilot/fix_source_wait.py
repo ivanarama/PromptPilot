@@ -16,7 +16,7 @@ _LATCH = "pipeline_fix_source_wake:v1:onebase"
 _SCAN = "refresh_blocked=scan_in_progress"
 
 
-def _enabled(profile_id, profile, queue):
+def enabled(profile_id, profile, queue):
     if not isinstance(profile, dict) or not isinstance(queue, dict):
         return False
     budget = profile.get("github_budget")
@@ -32,7 +32,7 @@ def _enabled(profile_id, profile, queue):
 def wait_hint(profile_id, profile, queue, data, state):
     from . import pipeline_insights as pi
 
-    if state not in (_SCAN, "invalidated") or not _enabled(profile_id, profile, queue):
+    if state not in (_SCAN, "invalidated") or not enabled(profile_id, profile, queue):
         return None
     cache = data.get("cache") if isinstance(data, dict) else None
     if not isinstance(cache, dict):
@@ -120,7 +120,7 @@ def preferred(conn, now):
 def _wake(profile_id, profile, data, series):
     from . import db, pipeline_insights as pi
 
-    queue = next((q for q in profile.get("queues", []) if _enabled(profile_id, profile, q)), None)
+    queue = next((q for q in profile.get("queues", []) if enabled(profile_id, profile, q)), None)
     if not queue or pi._required_snapshot_state(data, profile, "fix") is not None:
         return None
     series_ids = [s["id"] for s in pi._series_replicas_for_queue(queue, series) if not s.get("paused")]

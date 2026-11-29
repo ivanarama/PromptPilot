@@ -1598,7 +1598,12 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
                 if next_run:
                     hint = gate.get("source_wait")
                     deferred = _retry_sqlite_busy(
-                        lambda: _defer_task(task, next_run, reason, source_wait=hint),
+                        lambda: _defer_task(
+                            task, next_run, reason, source_wait=hint,
+                            hard_not_before=gate.get("defer_policy") == "hard_not_before",
+                            budget_wait_scope=gate.get("budget_wait_scope"),
+                            budget_wait_revision=gate.get("budget_wait_revision"),
+                        ),
                         f"отложить pipeline-задачу #{task.id}",
                     )
                     if deferred and hint:
