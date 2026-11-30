@@ -4309,6 +4309,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                 if repaired is not None:
                     return repaired
         merge_wait_token = None
+        merge_wait_history = None
         if (stage == "merge" and provider_route == "fallback_targeted" and target_reservation is None
                 and queue.get("item_blockers") is True and merge_checkpoint_hint is None
                 and validated_target_stage in {"merge", "integration-merge-recovery"}
@@ -4328,6 +4329,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     state = "MERGE election Source unavailable"
             if state is None:
                 merge_wait_token = source["cache"]["token"]
+                merge_wait_history = merge_checkpoint.recovery_history(source, fallback_lease)
             else:
                 gate = queue.get("dispatch_gate") or {}
                 if (not progress_releases and isinstance(gate, dict) and gate
@@ -4522,7 +4524,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                                     native_done=(managed_confirmation and target_reservation is None),
                                     config_sha256=fallback_lease["config_sha256"],
                                     ordinary_gate=(preflight["handoff"]["lease"] if target_reservation is None else None),
-                                    source_token=merge_wait_token)
+                                    source_token=merge_wait_token, recovery_history=merge_wait_history)
                     if target_reservation is None:
                         from .merge_checkpoint import bind_election
                         bind_election(task, preflight["handoff"]["lease"])

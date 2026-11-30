@@ -1,4 +1,5 @@
 """Ordinary, signed MERGE dispatch through its passive Source read and recurring recovery."""
+from copy import deepcopy
 import json
 import sys
 import time
@@ -6,7 +7,7 @@ import time
 import pytest
 
 from promptpilot import entrypoint, pipeline_insights as pi, pipeline_item_holds as holds
-from tests.test_merge_checkpoint import OLD, elect
+from tests.test_merge_checkpoint import OLD, elect, run_cli
 from tests.test_merge_final_source import merge_dispatch as merge_dispatch
 from tests.test_pipeline_source_refresh import continuation as continuation, targeted_merge as targeted_merge
 
@@ -14,9 +15,11 @@ from tests.test_pipeline_source_refresh import continuation as continuation, tar
 @pytest.fixture
 def attempt(merge_dispatch, monkeypatch):
     f = merge_dispatch
-    q = f.profile["queues"][0]
-    q["item_blockers"] = True
-    current = elect(f, monkeypatch, OLD, "merge")
+    return start_attempt(f, monkeypatch, elect(f, monkeypatch, OLD, "merge"))
+
+
+def start_attempt(f, monkeypatch, current):
+    f.profile["queues"][0]["item_blockers"] = True
     cache = pi._cache_metadata("durable", time.time(), 2, 3, 2, pi._profile_fingerprint(f.profile))
     data = {"profile_id": "example", "repository": f.profile["repository"], "diagnostics": current, "cache": cache,
             "queues": [{"id": "merge", "membership_complete": True, "backlog": 0, "items": []}]}
@@ -159,6 +162,115 @@ def test_two_verified_waits_keep_series_active_and_elect_again(attempt, monkeypa
             monkeypatch.setenv("PP_TASK_ID", str(f.task.id))
             monkeypatch.setenv("PP_TASK_STARTED_AT", f.task.started_at.isoformat())
 
+
+def reviewed_history():
+    # The two parents of the already-reviewed source in OneBase #2786.
+    previous = "dce36bd2819947c28a8babd15ea50321b6b891ce"
+    return {
+        "source": "head_parents", "from": previous, "base": "b3609ef56c30aec13f46a4914b98959365f43906",
+        "to": OLD, "from_review": {"state": "missing", "sha": previous}, "current_head_reviewed": True,
+        "consumer_must_verify": ["base_ancestry", "merge_tree", "required_checks", "timeline_epoch"],
+    }
+
+
+def historical_source(f, monkeypatch):
+    health = elect(f, monkeypatch, OLD, "integration-merge-recovery")
+    health["integration_owner"]["base_sync_candidate"] = reviewed_history()
+    health["merge_executable"] = [deepcopy(health["integration_owner"])]
+    return health
+
+
+@pytest.mark.parametrize("side", ["owner", "executable"])
+@pytest.mark.parametrize("phase", ["election", "observation"])
+def test_missing_copy_of_historical_candidate_is_not_a_measured_wait(
+        merge_dispatch, monkeypatch, capsys, side, phase):
+    f = merge_dispatch
+    health = historical_source(f, monkeypatch)
+    row = health["integration_owner"] if side == "owner" else health["merge_executable"][0]
+    if phase == "election":
+        del row["base_sync_candidate"]
+    start_attempt(f, monkeypatch, health)
+    if phase == "election":
+        row["base_sync_candidate"] = reviewed_history()
+    else:
+        del row["base_sync_candidate"]
+    f.data["cache"]["invalidated"] = True
+    assert observer(f, monkeypatch, capsys)["state"] == "refused"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("current_head_reviewed", False),
+    ("current_head_reviewed", 1),
+    ("source", "inferred"),
+    ("base", OLD),
+    ("to", "a" * 40),
+    ("from_review", {"state": "missing", "sha": "f" * 40}),
+    ("from_review", {"state": "consistent", "sha": reviewed_history()["from"]}),
+    ("consumer_must_verify", ["base_ancestry", "merge_tree", "timeline_epoch"]),
+])
+def test_incomplete_or_different_history_at_both_reads_stays_in_reconciliation(
+        merge_dispatch, monkeypatch, capsys, field, value):
+    f = merge_dispatch
+    health = historical_source(f, monkeypatch)
+    for row in (health["integration_owner"], health["merge_executable"][0]):
+        row["base_sync_candidate"][field] = value
+    start_attempt(f, monkeypatch, health)
+    f.data["cache"]["refresh_blocked"] = "fairness_waiter"
+    assert observer(f, monkeypatch, capsys)["state"] == "refused"
+
+
+@pytest.mark.parametrize("change", ["changed-parent", "removed-both", "other-owner", "older-token",
+                                    "pending-send", "checkpoint"])
+def test_reviewed_history_cannot_hide_changes_or_an_unresolved_send(
+        merge_dispatch, monkeypatch, capsys, change):
+    from promptpilot import merge_checkpoint
+
+    f = merge_dispatch
+    health = historical_source(f, monkeypatch)
+    start_attempt(f, monkeypatch, health)
+    f.data["cache"]["refresh_blocked"] = "fairness_waiter"
+    first = observer(f, monkeypatch, capsys)
+    assert (first["state"], first["reason"]) == ("wait", "fairness_waiter")
+    if change == "changed-parent":
+        for row in (health["integration_owner"], health["merge_executable"][0]):
+            row["base_sync_candidate"]["base"] = "f" * 40
+    elif change == "removed-both":
+        for row in (health["integration_owner"], health["merge_executable"][0]):
+            del row["base_sync_candidate"]
+    elif change == "other-owner":
+        health["integration_owner"]["number"] = 43
+    elif change == "older-token":
+        f.data["cache"]["token"]["revision"] -= 1
+    elif change == "pending-send":
+        f.db.set_setting(merge_checkpoint.pending_key(f.profile["repository"], health["integration_owner"]), "pending")
+    else:
+        recorded = run_cli(monkeypatch, capsys, f, f.route, "record", old=reviewed_history()["from"], head=OLD)
+        assert recorded["state"] == "recorded"
+    assert observer(f, monkeypatch, capsys)["state"] == "refused"
+    # The previous transient wait must not suppress the normal item hold.
+    assert finish(f, "НЕ СМОГ", "#42 — нет допуска: fairness_waiter") == [f.task.series_id]
+    hold = json.loads(f.db.get_setting(holds.PREFIX + str(f.task.series_id)))["42"]
+    assert (hold["task_id"], hold["head"]) == (f.task.id, OLD)
+
+
+@pytest.mark.parametrize("read_again", [False, True])
+def test_recorded_push_in_this_attempt_invalidates_wait_on_its_old_head(
+        merge_dispatch, monkeypatch, capsys, read_again):
+    f = merge_dispatch
+    start_attempt(f, monkeypatch, historical_source(f, monkeypatch))
+    f.data["cache"]["invalidated"] = True
+    assert observer(f, monkeypatch, capsys)["state"] == "wait"
+
+    # Record OLD -> new head while the cached recovery owner still points to OLD.
+    recorded = run_cli(monkeypatch, capsys, f, f.route, "record", old=OLD, head="e" * 40)
+    assert recorded["state"] == "recorded"
+    if read_again:
+        assert observer(f, monkeypatch, capsys)["state"] == "refused"
+    assert finish(f, "НЕ СМОГ", "#42 — нет допуска: invalidated") == [f.task.series_id]
+    hold = json.loads(f.db.get_setting(holds.PREFIX + str(f.task.series_id)))["42"]
+    assert (hold["task_id"], hold["head"]) == (f.task.id, OLD)
+
+
 @pytest.mark.parametrize("invalidated_before_election", [False, True])
 def test_real_cached_source_invalidation_is_bound_to_new_attempt(
         merge_dispatch, monkeypatch, capsys, invalidated_before_election):
@@ -188,7 +300,7 @@ def test_real_cached_source_invalidation_is_bound_to_new_attempt(
 
 
 @pytest.mark.parametrize("confirmation", [False, True])
-@pytest.mark.parametrize("publication", ["matching", "recovery", "other-head", "still-invalidated"])
+@pytest.mark.parametrize("publication", ["matching", "recovery", "historical-recovery", "other-head", "still-invalidated"])
 def test_managed_merge_binds_publication_at_signed_dispatch(
         merge_dispatch, monkeypatch, capsys, publication, confirmation):
     f = merge_dispatch
@@ -197,7 +309,7 @@ def test_managed_merge_binds_publication_at_signed_dispatch(
     if confirmation:
         queue["execution"]["merge_confirmation"] = "bounded-v1"
     queue["dispatch_gate"] = {"skip_when_empty": True} if confirmation else {"require_fresh_snapshot": True}
-    stage = "integration-merge-recovery" if publication == "recovery" else "merge"
+    stage = "integration-merge-recovery" if publication in {"recovery", "historical-recovery"} else "merge"
     health = elect(f, monkeypatch, OLD, stage)
     next_command = pi._tool_preflight
 
@@ -217,6 +329,9 @@ def test_managed_merge_binds_publication_at_signed_dispatch(
     def signed_next(*args):
         calls.append("next")
         if publication != "still-invalidated":
+            if publication == "historical-recovery":
+                health["integration_owner"]["base_sync_candidate"] = reviewed_history()
+                health["merge_executable"] = [deepcopy(health["integration_owner"])]
             if publication == "other-head":
                 health["merge_executable"][0]["head"] = "d" * 40
             publish(health)
@@ -241,6 +356,7 @@ def test_managed_merge_binds_publication_at_signed_dispatch(
     assert got["state"] == "wait" and got["reason"] == "invalidated", got
     assert finish(f, "НЕ СМОГ", "#42 — нет допуска: invalidated") == [f.task.series_id]
     assert not f.db.get_series(f.task.series_id)["paused"]
+    assert f.db.get_setting(holds.PREFIX + str(f.task.series_id)) is None
 
 
 @pytest.mark.parametrize("retain,costed", [(False, True), (True, False), (True, True)])

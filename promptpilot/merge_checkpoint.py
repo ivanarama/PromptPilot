@@ -291,7 +291,39 @@ def _gate_file(task_id, path):
     return lease, token
 
 
-def _passive_source_state(conn, lease, profile_id, profile, data):
+def recovery_history(data, lease):
+    """Fingerprint reviewed parents already present at election, only for passive waiting.
+
+    None means no candidate. False means one was present but cannot be bound.
+    Neither parentage nor this fingerprint proves a branch write or its outcome.
+    """
+    health = data.get("diagnostics") or {}
+    target = lease["target"]
+    owner = health.get("integration_owner") or {}
+    rows = health.get("merge_executable") or []
+    candidate = owner.get("base_sync_candidate")
+    row_candidates = [row.get("base_sync_candidate") for row in rows if row.get("number") == target["number"]]
+    if candidate is None and all(value is None for value in row_candidates):
+        return None
+    if (target["stage"] != RECOVERY or data.get("repository") != lease["repository"]
+            or any(owner.get(k) != v for k, v in target.items())
+            or len(rows) != 1 or any(rows[0].get(k) != v for k, v in target.items())
+            or not isinstance(candidate, dict)
+            or set(candidate) != {"from", "base", "to", "source", "current_head_reviewed",
+                                  "from_review", "consumer_must_verify"}):
+        return False
+    old, base, head = (candidate.get(k) for k in ("from", "base", "to"))
+    if (not all(isinstance(s, str) and SHA.fullmatch(s) for s in (old, base, head))
+            or len({old, base, head}) != 3 or head != target["head"]
+            or candidate.get("source") != "head_parents" or candidate.get("current_head_reviewed") is not True
+            or candidate.get("from_review") != {"state": "missing", "sha": old}
+            or candidate.get("consumer_must_verify") != ["base_ancestry", "merge_tree", "required_checks", "timeline_epoch"]):
+        return False
+    fingerprint = pp.digest(candidate)
+    return fingerprint if pp.digest(row_candidates[0]) == fingerprint else False
+
+
+def _passive_source_state(conn, lease, profile_id, profile, data, *, elected_history=None):
     from . import pipeline_insights as pi, pipeline_item_holds as holds
 
     target = lease["target"]
@@ -304,7 +336,6 @@ def _passive_source_state(conn, lease, profile_id, profile, data):
         raise ValueError("malformed cached MERGE observation")
     owner = health.get("integration_owner") or {}
     if (not isinstance(owner, dict) or target["stage"] not in {"merge", RECOVERY}
-            or owner.get("base_sync_candidate") is not None
             or _load(conn, profile_id, lease, target["number"], target["head"]) is not None
             or conn.execute("SELECT 1 FROM settings WHERE key=?",
                             (pending_key(lease["repository"], target),)).fetchone()):
@@ -313,6 +344,9 @@ def _passive_source_state(conn, lease, profile_id, profile, data):
     if owner.get("stage") == RECOVERY:
         expected["stage"] = RECOVERY
     fallback_handoff.health_gate(health, "merge", expected, election=True)
+    history = recovery_history(data, lease)
+    if history is False or history != elected_history:
+        raise ValueError("post-update or unresolved MERGE send requires canonical reconciliation")
     queues = [q for q in data.get("queues", []) if q.get("id") == "merge"]
     if (data.get("profile_id") != profile_id or data.get("repository") != lease["repository"]
             or health.get("errors") or health.get("checker_failed")
@@ -357,10 +391,15 @@ def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
         raise ValueError("ordinary MERGE election baseline is absent")
     state, error = None, None
     try:
-        state, token = _passive_source_state(conn, lease, profile_id, profile, data)
+        first = next(iter(records.values()))["merge_source_election"]
+        history = first.get("recovery_history")
+        state, token = _passive_source_state(conn, lease, profile_id, profile, data, elected_history=history)
         for baseline in records.values():
-            initial = baseline["merge_source_election"].get("source_token") or {}
-            if (initial.get("profile_hash") != token["profile_hash"]
+            proof = baseline["merge_source_election"]
+            if proof.get("recorded_head") or proof.get("handoff"):
+                raise ValueError("a recorded MERGE send requires canonical reconciliation")
+            initial = proof.get("source_token") or {}
+            if (proof.get("recovery_history") != history or initial.get("profile_hash") != token["profile_hash"]
                     or type(initial.get("revision")) is not int or initial["revision"] > token["revision"]
                     or type(initial.get("epoch")) is not int or initial["epoch"] > token["epoch"]):
                 raise ValueError("Source is outside this ordinary election")
@@ -461,13 +500,18 @@ def _handoff(conn, task, lease, gate, facts):
             continue
         measured = json.loads(row["value"])
         election = measured.get("merge_source_election") or {}
-        if (measured.get("task_id") != task.id or election.get("native_done") is not True
+        if (measured.get("task_id") != task.id
                 or election.get("started_at") != task.started_at.isoformat() or election.get("gate") != gate
                 or (election.get("number"), election.get("head")) != (target["number"], target["head"])):
             continue
-        election["handoff"] = facts
+        # A cached Source may still show the old HEAD after the branch write.
+        # Invalidate its pre-send wait in the same transaction as the checkpoint.
+        election.pop("wait", None)
+        election["recorded_head"] = facts["to"]
+        if election.get("native_done") is True:
+            election["handoff"] = facts
+            transferred = True
         conn.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(measured), key))
-        transferred = True
     return transferred
 
 
