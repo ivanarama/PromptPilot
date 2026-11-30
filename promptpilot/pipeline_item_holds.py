@@ -1,8 +1,10 @@
 """Bounded, local admission holds; these never grant mutation authority."""
 import hashlib
 import json
+import math
 import re
 import time
+from datetime import datetime
 
 from . import db
 
@@ -208,11 +210,66 @@ def _running_attempt(task, conn=None):
     return row["started_at"]
 
 
-def _progress_available(hold, current, task, started):
+def legacy_blocked_attempt(hold, task, conn=None):
+    """An exact legacy failure, never a HUMAN/manual/unknown hold exemption.
+
+    This is only a candidate for observing NEW public progress. It cannot
+    release a hold without the signed intent timestamp checked below.
+    """
+    required = {"head", "stage", "at", "reason", "task_id"}
+    if (not isinstance(hold, dict) or set(hold) - {"progress_attempt"} != required
+            or hold.get("stage") != "merge" or not isinstance(hold.get("head"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}", hold["head"])
+            or not isinstance(hold.get("reason"), str)
+            or type(hold.get("task_id")) is not int or hold["task_id"] <= 0
+            or type(hold.get("at")) not in {int, float} or not math.isfinite(hold["at"])
+            or not 0 <= time.time() - hold["at"] < TTL
+            or not _task_identity(task) or hold["task_id"] == task.id):
+        return None
+    if conn is None:
+        with db._connect() as owned:
+            return legacy_blocked_attempt(hold, task, owned)
+    row = conn.execute("SELECT series_id,status,verdict,started_at,completed_at FROM tasks WHERE id=?",
+                       (hold["task_id"],)).fetchone()
+    if (not row or row["series_id"] != task.series_id or row["status"] != "completed"
+            or row["verdict"] != "НЕ СМОГ"):
+        return None
+    try:
+        start = datetime.fromisoformat(row["started_at"])
+        end = datetime.fromisoformat(row["completed_at"])
+        if (start.utcoffset() is None or end.utcoffset() is None
+                or not start <= end or end.timestamp() > hold["at"]):
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return end.timestamp()
+
+
+def _legacy_progress_available(hold, current, task, conn=None):
+    from .merge_admission_progress import validate_facts, pp, _time
+    try:
+        validate_facts(current)
+        completed = legacy_blocked_attempt(hold, task, conn)
+        if (completed is None or current["phase"] != "pending-base-sync"
+                or current["head"] != hold["head"]):
+            return False
+        created = _time(current["intent"]["created_at"]).timestamp()
+        return max(completed, hold["at"]) < created <= time.time()
+    except (pp.PipelineError, TypeError, ValueError, KeyError, OverflowError):
+        return False
+
+
+def _progress_transition(hold, current, task, conn=None):
     from .merge_admission_progress import advanced
-    if (hold.get("verdict") != "НЕ СМОГ"
-            or hold.get("last_progress_verdict", "НЕ СМОГ") != "НЕ СМОГ" or hold.get("stage") != "merge"
-            or not advanced(hold.get("canonical_progress"), current)):
+    return (isinstance(hold, dict) and hold.get("verdict") == "НЕ СМОГ"
+            and hold.get("last_progress_verdict", "НЕ СМОГ") == "НЕ СМОГ"
+            and hold.get("stage") == "merge"
+            and advanced(hold.get("canonical_progress"), current)) or _legacy_progress_available(
+                hold, current, task, conn)
+
+
+def _progress_available(hold, current, task, started, conn=None):
+    if not _progress_transition(hold, current, task, conn):
         return False
     consumed = hold.get("progress_attempt")
     # A pending dispatch may observe availability, but does not consume it.
@@ -240,6 +297,27 @@ def released_progress(task):
         return dict(releases) if baseline.get("task_id") == task.id and isinstance(releases, dict) else {}
     except (TypeError, ValueError):
         return {}
+
+
+def recovery_hold_wait(task, target):
+    """Recheck a single-flight recovery election against its durable exact-head hold."""
+    if not isinstance(target, dict) or target.get("stage") != "integration-merge-recovery":
+        return None
+    number, head = target.get("number"), target.get("head")
+    if (type(number) is not int or number <= 0 or not isinstance(head, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", head)):
+        return None
+    try:
+        holds = json.loads(db.get_setting(PREFIX + str(task.series_id)) or "{}")
+    except (TypeError, ValueError):
+        return None
+    hold = holds.get(str(number)) if isinstance(holds, dict) else None
+    if (not isinstance(hold, dict) or hold.get("stage") != "merge" or hold.get("head") != head
+            or type(hold.get("at")) not in {int, float} or not 0 <= time.time() - hold["at"] < TTL):
+        return None
+    reason = " ".join(str(hold.get("reason") or "").split())[:240]
+    return {"action": "defer", "mode": "tool", "defer_for": "10m",
+            "reason": f"Слияние ждёт решения по PR #{number} ({head[:8]}). {reason}".rstrip()}
 
 
 def progress_attempt_blocked(task, data):
@@ -304,7 +382,6 @@ def claim_progress_attempt(task, verified_progress, released):
     current = _progress_facts(verified_progress)
     if not current:
         return not verified_progress and not released
-    from .merge_admission_progress import advanced
     from .project_pipeline import digest
     if {n for n, v in current.items() if v["phase"] == "pending-base-sync"} != set(released):
         return False
@@ -325,10 +402,10 @@ def claim_progress_attempt(task, verified_progress, released):
             fact = current[number]
             hold = holds.get(number)
             if (not isinstance(hold, dict) or hold.get("head") != fact["head"]
-                    or hold.get("stage") != "merge" or hold.get("verdict") != "НЕ СМОГ"
+                    or hold.get("stage") != "merge"
                     or type(hold.get("at")) not in {int, float}
                     or not 0 <= time.time() - hold["at"] < TTL
-                    or not advanced(hold.get("canonical_progress"), fact)):
+                    or not _progress_transition(hold, fact, task, conn)):
                 return False
             expected = released[number]
             consumed = hold.get("progress_attempt")
@@ -338,7 +415,7 @@ def claim_progress_attempt(task, verified_progress, released):
                 and digest({k: v for k, v in hold.items() if k != "progress_attempt"}) == expected)
             if digest(hold) != expected and not same_consumed:
                 return False
-            if not _progress_available(hold, fact, task, started):
+            if not _progress_available(hold, fact, task, started, conn):
                 return False
             if hold.get("progress_attempt") is None:
                 hold["progress_attempt"] = {"task_id": task.id, "started_at": started,
@@ -374,7 +451,8 @@ def register_review_target(task, number, head):
     register_target(task, number, head, "review")
 
 
-def register_target(task, number, head, stage, *, config_sha256=None):
+def register_target(task, number, head, stage, *, config_sha256=None, ordinary_gate=None, source_token=None,
+                    recovery_history=None, native_done=False):
     """Remember a validated tool election, never an executor's claimed target."""
     if (stage not in {"review", "merge"}
             or not getattr(task, "series_id", None) or type(number) is not int or number <= 0
@@ -393,6 +471,17 @@ def register_target(task, number, head, stage, *, config_sha256=None):
                 or measured.get("config_sha256") != config_sha256):
             baseline["canonical_progress"] = {}
     baseline["review_target"] = {"number": number, "head": head.lower(), "stage": stage}
+    baseline.pop("merge_source_election", None)
+    if stage == "merge" and ordinary_gate and (started := _running_attempt(task)) is not None:
+        from .project_pipeline import digest
+        baseline["merge_source_election"] = {
+            "head": head.lower(), "number": number, "started_at": started,
+            "gate": digest([started, ordinary_gate]), "source_token": source_token,
+        }
+        if recovery_history is not None:
+            baseline["merge_source_election"]["recovery_history"] = recovery_history
+        if native_done:
+            baseline["merge_source_election"]["native_done"] = True
     db.set_setting(MODE + str(task.series_id), "1")
     db.set_setting(key, json.dumps(baseline))
     if db.get_setting(_attempt_key(task.id)):
@@ -403,6 +492,29 @@ def _hold_matches_identity(hold, identity):
     # Older exact REVIEW holds omitted stage; prepare() treats them as review.
     return all(hold.get(key, "review" if key == "stage" else None) == value
                for key, value in identity.items())
+
+
+_SOURCE_WAITS = {"low", "budget_in_flight", "scan_in_progress", "priority_waiter",
+                 "fairness_waiter", "ledger_changed"}
+
+
+def _retryable_merge_wait(conn, measured, target, task_id, result):
+    """Only the Native pre-send observer can attest this exact terminal code."""
+    proof = measured.get("merge_source_election") or {}
+    if (not isinstance(proof, dict) or target.get("stage") != "merge"
+            or proof.get("head") != target.get("head") or proof.get("number") != target.get("number")):
+        return False
+    wait = proof.get("wait")
+    if not isinstance(wait, str) or wait not in _SOURCE_WAITS | {"invalidated", "stale"}:
+        return False
+    task = conn.execute("SELECT started_at,merge_checkpoint_gate FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if (not task or not task["merge_checkpoint_gate"] or task["merge_checkpoint_gate"] != proof.get("gate")
+            or not task["started_at"] or task["started_at"] != proof.get("started_at")):
+        return False
+    lines = str(result or "").partition("--- Meta ---")[0].strip().splitlines()
+    expected = f"ИТОГ: НЕ СМОГ (#{target['number']} — нет допуска: {wait})"
+    return bool(lines and lines[-1].strip() == expected
+                and sum(line.lstrip().startswith("ИТОГ:") for line in lines) == 1)
 
 
 def _baseline_progress(conn, measured, target, task_id, series_id):
@@ -422,8 +534,8 @@ def _baseline_progress(conn, measured, target, task_id, series_id):
     return value
 
 
-def record(conn, series_id, task_id, verdict, result):
-    """Called inside recurrence's existing transaction; return True if held.
+def handle_blocker(conn, series_id, task_id, verdict, result):
+    """Return True if the scoped blocker was parked or is a verified ordinary wait.
 
     Explicit HUMAN targets require measured state. UNABLE requires an exact tool
     election or an opted-in, fresh checker-measured FIX rework. Unscoped failures
@@ -437,6 +549,10 @@ def record(conn, series_id, task_id, verdict, result):
                 or conn.execute("SELECT value FROM settings WHERE key=?", (BASELINE + str(series_id),)).fetchone())
     if not mode or mode["value"] != "1" or not baseline:
         return False
+    if outcome == "НЕ СМОГ":
+        from .merge_checkpoint import handed_off
+        if handed_off(conn, series_id, task_id, baseline["value"]):
+            return True
     details = db._pipeline_blocker_details(verdict, result)
     if not details:
         return False
@@ -475,6 +591,13 @@ def record(conn, series_id, task_id, verdict, result):
             return False
     except (TypeError, ValueError, KeyError):
         return False
+    if outcome == "НЕ СМОГ" and exact_target:
+        existing = holds.get(str(target["number"]))
+        live = (isinstance(existing, dict) and existing.get("head") == target["head"]
+                and existing.get("stage") == target["stage"] and type(existing.get("at")) in (int, float)
+                and 0 <= time.time() - existing["at"] < TTL)
+        if not live and _retryable_merge_wait(conn, measured, target, task_id, result):
+            return True
     progress = _baseline_progress(conn, measured, target, task_id, series_id) if exact_target else None
     if progress:
         number = next(iter(numbers))

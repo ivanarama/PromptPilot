@@ -3,6 +3,55 @@
 This is an operator deployment/configuration policy, not a replacement for the
 canonical OneBase skills, independent review or GitHub protection.
 
+See [legacy MERGE progress](legacy-merge-progress.md) for the separate, default-off
+single-use recovery of an exact legacy item hold after new canonical progress.
+
+## Decision publication and consumer delivery
+
+The normal producer delivers an immutable, conditional scope pointer **before**
+publishing a new decision or adding its runnable routing label. The pointer
+binds the exact source identity, immutable scope location and SHA256, current
+proof/epoch, and SHA256 of the expected exact UTF-8 decision body. It explicitly
+grants no authority until the consumer verifies a genuinely published matching
+canonical decision and all ordinary current admission gates. It is data, not a
+reservation, execution grant or substitute for proof.
+
+The producer first CAS-delivers that pointer to both the future schedule and a
+genuine neverstarted pending consumer, obtains and verifies the atomic transport
+receipt, and only then performs the ordinary public decision/routing handoff.
+A stale CAS, missing or started consumer, or paused queue without a pending
+consumer defers publication of the new decision. Never edit an active attempt,
+resume a queue, create a replacement task or report DONE to bypass that refusal.
+If publication fails after delivery, the pointer stays conditional and inert;
+the receipt does not authorize publication replay or execution.
+
+For an already published decision whose delivery was interrupted, retain the
+truthful `DECISION_PUBLISHED_DELIVERY_PENDING` state until the required exact
+scope reaches both rows. Reconcile the existing decision and transport receipt;
+do not publish a replacement decision or claim private preparation establishes
+delivery. Report consumer handoff complete only after the matching receipt and
+canonical publication have both been verified.
+
+The explicit operator API `GET /api/schedule/{id}/scope-delivery` returns opaque
+full-row revisions and readiness without exposing prompts. `POST` to the same
+path accepts those `series_revision`, `pending_id`, `pending_revision`, an opaque
+`addition` (at most 64 KiB UTF-8) and an explicitly supplied 32-hex `request_nonce`.
+It appends the exact text to both rows in one CAS transaction and preserves all
+rights, waits, pauses, holds and unrelated state. No scope paths are opened,
+decisions interpreted, tasks created, providers launched or queues resumed.
+Missing, ambiguous, already-started or guarded consumers fail closed.
+
+`GET /api/schedule/{id}/scope-delivery/{request_nonce}` reconciles an unknown
+response. Exact same-request retry returns the immutable old receipt, including
+when a later consumer exists; it never repeats the append. Another request under
+that nonce conflicts. The receipt proves historical data delivery, not current
+execution, admission, product acceptance or authority to change scheduler state.
+An absent consumer in a paused queue still needs a separately authorized normal
+operator resolution; the producer must leave delivery pending and never resume
+or rewrite an active attempt itself. All existing API authentication and browser
+origin checks apply. This API does not automatically wire an external private
+OWNER controller; that caller's procedure rollout must be reviewed separately.
+
 ## Release unit
 
 Deploy server, worker and bot from the **same frozen `pp` binary**. A release
@@ -94,6 +143,14 @@ changed after observing delivery throughput.
 
 ## GitHub budget fairness
 
+The ordinary single-worker OneBase FIX queue checks its required Source before
+launching a provider. It uses the configured `refresh_ahead_seconds` window.
+If the scan needs quota held by another stage, the same task waits for that
+reservation to be released. If the live budget is below the floor, the task
+waits until the quota reset plus the configured grace period. These deferrals
+preserve the occurrence and its retry count. Provider results and publication
+continue through their existing guards.
+
 An aged waiter receives a scheduling opportunity, not an unlimited reservation.
 If its own admission still fails because another running task occupies the
 required GitHub budget, it yields its aging baton for that scope. Its waiter,
@@ -101,6 +158,26 @@ priority and resource floors remain in place; only the fairness age restarts.
 The ordinary retry delay is respected and cheaper eligible delivery work can
 proceed. A future starvation window provides another opportunity. Priority,
 scan-lease and fairness deferrals do not themselves reset the baton.
+
+On the ordinary OneBase MERGE queue, set `execution.merge_confirmation` to
+`"bounded-v1"` to confirm an already checked first base-sync. It requires the
+signed recovery election, its matching checkpoint and fresh Source. The executor
+reserves 116 core and 324 GraphQL points, the configured checker allowance
+(`costs.insights.graphql`), and one `costs.insights` Source refresh. With the
+production Source estimate of 50 core/100 GraphQL/0 search the total is
+166 core/524 GraphQL/0 search, before shared floors. Other shapes require fresh
+admission at the configured ordinary fallback price. Native checks the canonical
+lineage, any permitted documentation conflict resolution, and the reviewed
+source's required checks. A verified branch update hands off the new HEAD to
+integration REVIEW even while its own CI runs or fails. Actual merge still
+requires the current protected checks. A change to Source before the HTTP send
+requires a new election and gate. An uncertain POST keeps a durable fence for that PR and
+HEAD. An idle MERGE turn or an affected fallback may reconcile the existing
+comment with a read-only allowance of 8 core/128 GraphQL/0 search. A verified
+readback clears the fence and wakes REVIEW when the PR is open at the
+recorded HEAD, including when the next MERGE election is already idle. While the
+receipt is missing the scheduler reports the unknown outcome for operator
+inspection and performs only readback. A different signed PR can proceed independently.
 
 ## Item-level human handoffs
 

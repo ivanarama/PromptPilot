@@ -93,6 +93,258 @@ class _GitHubRateLimitUnavailable(RuntimeError):
     """The authenticated GitHub budget cannot be proved from valid responses."""
 
 
+class _GitHubSearchBudgetDenied(RuntimeError):
+    def __init__(self, decision):
+        super().__init__(decision["reason"])
+        self.decision = decision
+
+
+class _LegacyGraphQLSearchBudget:
+    """Recheck the existing complete scan estimate before every GraphQL page."""
+    def __init__(self, policy, admission):
+        self.policy, self.admission = policy, admission
+        self.last_limits = copy.deepcopy(admission["github_rate_limit"])
+        # The initial canonical rateLimit observation has already executed.
+        self.observed_spend, self.pending_cost = 1, 0
+        self.used = False
+
+    def _allowance_denied(self, reason):
+        return _budget_denied(self.policy, state="budget_in_flight", reason=reason,
+            now=time.time(), limits=self.last_limits,
+            status_revision=_current_github_scan_status_revision())
+
+    def before_request(self, query_cost):
+        self.used = True
+        _ensure_github_scan_lease(renew=True)
+        ceiling = self.policy["requested_cost"]["graphql"]
+        if query_cost > ceiling:
+            decision = _budget_denied(self.policy, state="invalid_config",
+                reason="GraphQL search query cost exceeds configured insights estimate",
+                now=time.time(), status_revision=_current_github_scan_status_revision())
+            decision["graphql_query_cost"] = query_cost
+            decision["configured_graphql_cost"] = ceiling
+        elif self.observed_spend + self.pending_cost + 1 + query_cost > ceiling:
+            decision = self._allowance_denied(
+                "Whole Source GraphQL estimate cannot cover another rate observation and query")
+        else:
+            # Same canonical metadata producer as initial scan admission, with
+            # its existing lease and Native-attempt publication fence. Never
+            # relabel earlier Core/Search counters with a new timestamp.
+            limits = _github_rate_limits()
+            reservations = _budget_reservation_ledger(self.policy)
+            before, current = self.last_limits["graphql"], limits["graphql"]
+            if current["reset"] != before["reset"] or current["remaining"] > before["remaining"]:
+                decision = self._allowance_denied(
+                    "Source GraphQL observation window changed; cumulative scan cost is unproved")
+            else:
+                # One allowance belongs to the entire leased Source operation,
+                # including its health checker, every queue/page, previews and
+                # rate observations. External consumption counts conservatively.
+                # The known previous request and this metadata query cost at
+                # least their reserved amount even if counters lag a response.
+                self.observed_spend += max(before["remaining"] - current["remaining"],
+                                           self.pending_cost + 1)
+                self.pending_cost = 0
+                self.last_limits = copy.deepcopy(limits)
+                if self.observed_spend + query_cost > ceiling:
+                    decision = self._allowance_denied(
+                        "Whole Source GraphQL observation allowance is exhausted")
+                else:
+                    decision = _evaluate_github_budget(self.policy, limits, now=time.time(),
+                        status_revision=_current_github_scan_status_revision(),
+                        reserved_other=reservations["totals"], active_reservations=reservations["count"])
+        if not decision["allowed"]:
+            lease = self.admission.get("_lease")
+            self.admission.clear()
+            self.admission.update(decision)
+            self.admission["_lease"] = lease
+            raise _GitHubSearchBudgetDenied(decision)
+        self.pending_cost = query_cost
+
+    def before_preview(self):
+        self.before_request(1)
+
+    def after_preview(self, cost):
+        pass
+
+    def before_data(self, quote):
+        self.before_request(quote)
+
+    def after_data(self, actual):
+        if actual > self.pending_cost:
+            raise ValueError("GraphQL search cost changed after preview")
+
+    def metadata(self):
+        self.before_request(0)
+
+    def failed_request(self):
+        pass
+
+
+class _GraphQLSearchBudget:
+    """Successful own-cost proof and a separate conservative account view."""
+    def __init__(self, policy, admission):
+        from .github_observation_budget import AvailabilityEnvelope, ObservationCost
+        self.policy, self.admission = policy, admission
+        self.last_limits = copy.deepcopy(admission["github_rate_limit"])
+        self.cost = ObservationCost(policy["requested_cost"]["graphql"])
+        self.envelope = AvailabilityEnvelope(self.last_limits)
+        lease = admission.get("_lease")
+        self.initial_metadata_cost = getattr(lease, "last_graphql_metadata_cost", None)
+        self.used = False
+        self.health_context = None
+        self.health_provenance = None
+
+    @property
+    def observed_spend(self):
+        return self.cost.charged
+
+    @property
+    def pending_cost(self):
+        return self.cost.escrow
+
+    def _record_denial(self, reason, state):
+        decision = _budget_denied(self.policy, state=state, reason=reason,
+            now=time.time(), limits=self.last_limits,
+            status_revision=_current_github_scan_status_revision())
+        decision["source_cost_uncertain"] = self.cost.uncertain
+        decision["source_cost_charged"] = self.cost.charged
+        decision["source_cost_observed_actual"] = self.cost.observed_actual
+        lease = self.admission.get("_lease")
+        self.admission.clear(); self.admission.update(decision); self.admission["_lease"] = lease
+        return decision
+
+    def _deny(self, reason, state="budget_in_flight"):
+        raise _GitHubSearchBudgetDenied(self._record_denial(reason, state))
+
+    def activate(self):
+        if not self.used:
+            self.used = True
+            try:
+                self.cost.bootstrap(self.initial_metadata_cost)
+            except ValueError as exc:
+                self._deny(str(exc), "unavailable")
+
+    def check_account(self):
+        reservations = _budget_reservation_ledger(self.policy)
+        projected = self.envelope.projected_limits(self.last_limits)
+        decision = _evaluate_github_budget(self.policy, projected, now=time.time(),
+            status_revision=_current_github_scan_status_revision(),
+            reserved_other=reservations["totals"], active_reservations=reservations["count"])
+        # Never store or label our conservative projection as a canonical rate.
+        decision["github_rate_limit"] = copy.deepcopy(self.last_limits)
+        decision["source_availability_envelope"] = {k:r["remaining"] for k,r in projected.items()}
+        if not decision["allowed"]:
+            lease = self.admission.get("_lease")
+            self.admission.clear(); self.admission.update(decision); self.admission["_lease"] = lease
+            raise _GitHubSearchBudgetDenied(decision)
+
+    def metadata(self):
+        self.activate(); _ensure_github_scan_lease(renew=True); self.check_account()
+        try:
+            self.cost.reserve()  # unknown pricing: one finite remaining escrow
+            limits = _github_rate_limits()
+            lease = self.admission.get("_lease")
+            actual = getattr(lease, "last_graphql_metadata_cost", None)
+            self.cost.settle(actual)
+        except _GitHubScanLeaseFailure:
+            self.cost.poison(); raise
+        except _GitHubRateLimitUnavailable:
+            self.cost.poison(); raise
+        except ValueError as exc:
+            self.cost.poison(); self._deny(str(exc), "unavailable")
+        self.envelope.charge_graphql(actual)
+        self.envelope.observe(limits)
+        self.last_limits = copy.deepcopy(limits)
+        self.check_account()
+
+    def before_preview(self):
+        self.metadata()
+        try:self.cost.reserve()
+        except ValueError as exc:self._deny(str(exc))
+
+    def after_preview(self, cost):
+        self._settle(cost)
+
+    def before_data(self, quote):
+        self.metadata()
+        try:self.cost.reserve(quote)
+        except ValueError as exc:self._deny(str(exc))
+
+    def after_data(self, actual):
+        self._settle(actual)
+
+    def _settle(self, actual):
+        try:self.cost.settle(actual)
+        except ValueError as exc:self._deny(str(exc), "unavailable")
+        self.envelope.charge_graphql(actual)
+
+    def failed_request(self):
+        self.cost.poison()
+
+    def prepare_health(self, profile):
+        from .source_graphql_cost import health_contract
+        self.activate(); self.check_account()
+        try:
+            expected = health_contract(profile)
+        except (OSError, ValueError) as exc:self._deny(str(exc), "invalid_config")
+        try:
+            self.cost.reserve()
+        except ValueError as exc:self._deny(str(exc))
+        self.health_context = dict(expected, nonce=uuid.uuid4().hex, allowance=self.cost.escrow)
+
+    def consume_health(self, diagnostics, profile):
+        from .source_graphql_cost import digest, health_contract, validate_receipt
+        try:
+            expected = health_contract(profile)  # artifact/contract must still be exact
+            receipt = (diagnostics or {}).get("source_graphql_usage")
+            context = self.health_context
+            if (diagnostics or {}).get("exit_code") not in (0,1) or type((diagnostics or {}).get("exit_code")) is not int:
+                raise ValueError("technical checker exit cannot prove successful Source cost")
+            actual = validate_receipt(receipt, expected, nonce=context["nonce"], allowance=context["allowance"])
+            self.cost.settle(actual, allow_zero=True)
+        except (OSError, TypeError, ValueError) as exc:
+            self.cost.poison()
+            raise ValueError("Source checker cost protocol failed: " + str(exc)) from exc
+        self.envelope.charge_graphql(actual)
+        proof = {"executable_sha256":expected["executable_sha256"], "receipt_sha256":digest(receipt)}
+        diagnostics["source_graphql_cost_proof"] = proof
+        self.health_provenance = dict(proof, reused=False, charged=actual)
+        self.health_context = None
+
+    def refuse_health(self, payload, profile):
+        from .source_graphql_cost import health_contract, validate_refusal
+        if not isinstance(payload,dict) or set(payload)!={"source_graphql_usage"}:
+            raise ValueError("invalid Source checker allowance refusal report")
+        expected = health_contract(profile)
+        context = self.health_context
+        actual = validate_refusal(payload["source_graphql_usage"], expected,
+            nonce=context["nonce"], allowance=context["allowance"])
+        self.cost.settle(actual, allow_zero=True)
+        self.envelope.charge_graphql(actual)
+        self.health_context = None
+        self._deny("Source checker clean allowance_exhausted refusal", "budget_in_flight")
+
+    def reuse_health(self, diagnostics, profile, age):
+        from .source_graphql_cost import digest, health_contract, validate_receipt
+        self.activate()
+        try:
+            ttl = max(0,int(profile["health_check"].get("cache_seconds",1800)))
+            if (not isinstance(age,(int,float)) or isinstance(age,bool)
+                    or not math.isfinite(age) or not 0<=age<ttl):
+                raise ValueError("cached health cost proof is outside its original TTL")
+            expected = health_contract(profile)
+            if type(diagnostics.get("exit_code"))is not int or diagnostics["exit_code"] not in (0,1):
+                raise ValueError("cached technical checker failure cannot prove Source cost")
+            receipt = (diagnostics or {}).get("source_graphql_usage")
+            validate_receipt(receipt, expected, nonce=receipt["nonce"], allowance=receipt["allowance"])
+            proof = diagnostics["source_graphql_cost_proof"]
+            if proof != {"executable_sha256":expected["executable_sha256"], "receipt_sha256":digest(receipt)}:
+                raise ValueError("cached health cost proof differs from current artifact/receipt")
+        except (OSError, KeyError, TypeError, ValueError) as exc:self._deny(str(exc), "unavailable")
+        self.health_provenance = dict(proof, reused=True, age_seconds=age, charged=0)
+
+
 class _GitHubScanLease:
     """Renew one SQLite-backed scan lease while external work is in flight."""
 
@@ -123,7 +375,11 @@ class _GitHubScanLease:
 
     @property
     def guard(self) -> dict:
-        return {"scope": self.scope, "token": self.token}
+        result = {"scope": self.scope, "token": self.token}
+        continuation = getattr(self, "continuation", None)
+        if continuation is not None:
+            result["continuation"] = continuation.guard
+        return result
 
     def _mark_lost(self) -> None:
         with self._state_lock:
@@ -243,8 +499,19 @@ class _GitHubScanLease:
             if self._thread is not None:
                 self._thread.join(timeout=2)
             try:
+                failure = ((refresh_status or {}).get("status") or {}).get("github_budget", {}).get(
+                    "source_checker_failure_profile_hash") is not None
+                failure_guard = None
+                if failure:
+                    try:
+                        if getattr(self,"continuation",None) is not None:
+                            self.continuation.check()
+                        failure_guard = self.guard
+                    except _GitHubScanLeaseFailure:
+                        pass  # still release our own token; no new failure proof
                 db.release_pipeline_scan_lease(
-                    self.scope, self.token, refresh_status=refresh_status)
+                    self.scope, self.token, refresh_status=refresh_status,
+                    **({"checker_failure_guard": failure_guard} if failure else {}))
             except Exception:
                 # A failed release stays fail-closed until the renewable lease
                 # expires; never let cleanup hide the scan's original outcome.
@@ -311,14 +578,23 @@ def _strict_budget_vector(raw: dict, path: str) -> dict:
 def _github_budget_policy(profile: dict) -> dict | None:
     """Normalize the opt-in admission policy without changing legacy profiles."""
     raw = profile.get("github_budget")
+    health = profile.get("health_check") or {}
+    declared_cost = isinstance(health,dict) and "source_graphql_cost" in health
     if raw is None or raw is False:
+        if declared_cost:raise ValueError("Source checker cost declaration requires github_budget.source_cost_protocol")
         return None
     if not isinstance(raw, dict):
         raise ValueError("github_budget должен быть JSON-объектом")
     enabled = raw.get("enabled", True)
+    source_cost_protocol = raw.get("source_cost_protocol")
+    if "source_cost_protocol" in raw and source_cost_protocol != "source-graphql-cost-v1":
+        raise ValueError("unsupported github_budget.source_cost_protocol")
+    if declared_cost and source_cost_protocol is None:
+        raise ValueError("Source checker cost declaration requires github_budget.source_cost_protocol")
     if not isinstance(enabled, bool):
         raise ValueError("github_budget.enabled должен быть true или false")
     if not enabled:
+        if source_cost_protocol is not None:raise ValueError("Source cost protocol requires enabled github_budget")
         return None
 
     minimum_remaining = _minimum_remaining(
@@ -360,8 +636,10 @@ def _github_budget_policy(profile: dict) -> dict | None:
         raise ValueError("github_budget.essential_snapshot_headroom must be a boolean")
     if essential_snapshot_headroom and costs is None:
         raise ValueError("github_budget.essential_snapshot_headroom requires costs")
+    if source_cost_protocol is not None and costs is None:
+        raise ValueError("Source cost protocol requires configured finite costs")
 
-    return {
+    policy = {
         "minimum_remaining": minimum_remaining,
         "priority_one_headroom": priority_one_headroom,
         "costs": costs,
@@ -384,9 +662,12 @@ def _github_budget_policy(profile: dict) -> dict | None:
         # profiles cannot accidentally opt out of each other's reservation.
         "lease_scope": _GITHUB_SCAN_LEASE_SCOPE,
     }
+    if source_cost_protocol is not None:
+        policy["source_cost_protocol"] = source_cost_protocol
+    return policy
 
 
-def _with_shared_budget_floor(policy: dict) -> dict:
+def _with_shared_budget_floor(policy: dict, profiles: dict | None = None) -> dict:
     """Use the strongest hard reserve of every profile sharing this account."""
     floor = dict(policy["minimum_remaining"])
     priority_one_headroom = dict(policy["priority_one_headroom"])
@@ -396,7 +677,7 @@ def _with_shared_budget_floor(policy: dict) -> dict:
     starvation_timeouts = []
     if policy.get("starvation_timeout_seconds", 0) > 0:
         starvation_timeouts.append(policy["starvation_timeout_seconds"])
-    for configured_profile in _profiles().values():
+    for configured_profile in (_profiles() if profiles is None else profiles).values():
         candidate = _github_budget_policy(configured_profile)
         if candidate is None or candidate["lease_scope"] != policy["lease_scope"]:
             continue
@@ -532,6 +813,19 @@ def _budget_policy_for_route(policy: dict, route: str | None) -> dict:
             resource: 0 for resource in policy["minimum_remaining"]}
         selected["cost_accounting"] = False
         return selected
+    if route == "merge_full_confirmation":
+        return dict(policy, budget_route=route, requested_cost=dict(policy["costs"]["fallback_targeted"]),
+                    cost_accounting=True)
+    if route == "merge_receipt":
+        from .merge_finish_transport import RECEIPT_COST
+        return dict(policy, budget_route=route, requested_cost=dict(RECEIPT_COST), cost_accounting=True)
+    if route == "merge_ci_poll":
+        from .merge_ci_dispatch import POLL_COST
+        return dict(policy, budget_route=route, requested_cost=dict(POLL_COST), cost_accounting=True)
+    if route == "merge_confirmation":
+        from .merge_finish_transport import reservation_cost
+        return dict(policy, budget_route=route, requested_cost=reservation_cost(policy),
+                    cost_accounting=True)
     if route not in _GITHUB_BUDGET_ROUTES:
         raise ValueError(f"неизвестный GitHub budget route: {route}")
     selected = dict(policy)
@@ -801,6 +1095,9 @@ def _evaluate_github_budget(policy: dict, limits: dict | None, *,
 
 def _budget_reservation_ledger(policy: dict, *, now: float | None = None) -> dict:
     """Read the shared ledger, adding fairness options only when enabled."""
+    continuation = getattr(_scan_lease_context, "continuation", None)
+    if continuation is not None:
+        return continuation.ledger(policy)
     timeout = int(policy.get("starvation_timeout_seconds") or 0)
     if not timeout:
         return db.pipeline_github_budget_reservations(policy["lease_scope"])
@@ -872,6 +1169,8 @@ def _priority_waiter_decision(
 
 def _arm_budget_waiter(task, decision: dict, *, starvation_timeout_seconds: int = 0) -> dict:
     """Persist a budget handoff before the serial admission lease is released."""
+    if getattr(_scan_lease_context, "continuation", None) is not None:
+        return decision  # This attempt already owns admission; no scheduler edits.
     state = decision.get("state")
     if state not in {
             "budget_in_flight", "ledger_changed", "priority_waiter",
@@ -911,10 +1210,38 @@ def _arm_budget_waiter(task, decision: dict, *, starvation_timeout_seconds: int 
     return decision
 
 
+def _admit_scan_budget(policy, limits, reservations, lease, priority, task_id, final_source):
+    credit = reservations.get("final_source_cost") if final_source and lease.continuation else None
+    totals = reservations["totals"]
+    if credit is None:
+        waiting = _priority_waiter_decision(policy, limits, reservations,
+            priority=priority, task_id=task_id, status_revision=lease.status_revision)
+        if waiting is not None:
+            return waiting
+    else:
+        if credit != policy["requested_cost"]:
+            raise ValueError("reserved final Source cost differs from the current scan cost")
+        # The requested scan is already counted in this attempt's promise.
+        totals = {resource: total - credit[resource] for resource, total in totals.items()}
+    decision = _evaluate_github_budget(policy, limits, now=time.time(),
+        status_revision=lease.status_revision, reserved_other=totals,
+        active_reservations=reservations["count"])
+    decision["_budget_reservation_revision"] = reservations["revision"]
+    if credit is not None and decision["allowed"]:
+        if not db.spend_pipeline_final_source_credit(lease.continuation.guard, lease.guard,
+                reservations["revision"], credit):
+            return _reservation_denied(policy, limits, {"state": "ledger_changed"},
+                                       status_revision=lease.status_revision)
+        lease.continuation.final_source_spend["final_source_credit_used"] = True
+        decision["final_source_credit_used"] = True
+    return decision
+
+
 @contextmanager
 def _github_scan_admission(profile: dict, purpose: str,
                            *, profile_id: str | None = None,
-                           budget_route: str | None = None, task=None):
+                           budget_route: str | None = None, task=None,
+                           publish_refresh_status: bool = True, final_source: bool = False):
     """Admit one expensive scan and hold its cross-process reservation."""
     now = time.time()
     admission_priority = getattr(
@@ -1004,6 +1331,8 @@ def _github_scan_admission(profile: dict, purpose: str,
         policy["lease_scope"], token, policy["lease_seconds"],
         status_revision=(status_revision
                          if isinstance(status_revision, int) else None))
+    lease.continuation = getattr(_scan_lease_context, "continuation", None)
+    lease.source_cost_protocol = policy.get("source_cost_protocol")
     lease.expires_at = acquired.get("expires_at")
     previous = getattr(_scan_lease_context, "lease", None)
     _scan_lease_context.lease = lease
@@ -1048,19 +1377,8 @@ def _github_scan_admission(profile: dict, purpose: str,
                         now=time.time(), limits=limits,
                         status_revision=lease.status_revision)
                 else:
-                    decision = _priority_waiter_decision(
-                        policy, limits, reservations,
-                        priority=admission_priority,
-                        task_id=getattr(task, "id", None),
-                        status_revision=lease.status_revision)
-                    if decision is None:
-                        decision = _evaluate_github_budget(
-                            policy, limits, now=time.time(),
-                            status_revision=lease.status_revision,
-                            reserved_other=reservations["totals"],
-                            active_reservations=reservations["count"])
-                        decision["_budget_reservation_revision"] = \
-                            reservations["revision"]
+                    decision = _admit_scan_budget(policy, limits, reservations, lease,
+                        admission_priority, getattr(task, "id", None), final_source)
                     if task is not None:
                         decision = _arm_budget_waiter(task, decision, starvation_timeout_seconds=policy.get("starvation_timeout_seconds", 0))
         except _GitHubScanLeaseFailure as exc:
@@ -1076,6 +1394,10 @@ def _github_scan_admission(profile: dict, purpose: str,
                     "fairness_waiter", "scan_in_progress"}):
             _clear_budget_waiter_after_admission(task)
         decision["_lease"] = lease
+        if decision.get("allowed") and policy.get("cost_accounting"):
+            meter = (_GraphQLSearchBudget if policy.get("source_cost_protocol") == "source-graphql-cost-v1"
+                     else _LegacyGraphQLSearchBudget)
+            lease.search_budget = meter(policy, decision)
         yield decision
     finally:
         _scan_lease_context.lease = previous
@@ -1084,7 +1406,8 @@ def _github_scan_admission(profile: dict, purpose: str,
             "repository": profile.get("repository", ""),
             "status": (None if decision.get("allowed")
                        else _refresh_blocked_status(decision)),
-        } if profile_id is not None and not lease.lost else None)
+        } if (publish_refresh_status and profile_id is not None
+              and budget_route == "insights" and not lease.lost) else None)
         lease.release(refresh_status=refresh_status)
 
 
@@ -1092,6 +1415,9 @@ def _ensure_github_scan_lease(*, renew: bool = False) -> None:
     lease = getattr(_scan_lease_context, "lease", None)
     if lease is not None:
         lease.ensure_owned(renew=renew)
+    continuation = getattr(_scan_lease_context, "continuation", None)
+    if continuation is not None:
+        continuation.check()
 
 
 def _current_github_scan_status_revision() -> int | None:
@@ -1186,6 +1512,8 @@ def _reservation_denied(policy: dict, limits: dict | None, result: dict, *,
 
 def _clear_budget_waiter_after_admission(task) -> None:
     """Settle a durable handoff when no in-flight reservation will do it."""
+    if getattr(_scan_lease_context, "continuation", None) is not None:
+        return
     task_id = getattr(task, "id", None)
     started_at = getattr(task, "started_at", None)
     # Synthetic/read-only callers cannot own a durable marker. Real worker
@@ -1211,7 +1539,7 @@ def _clear_budget_waiter_after_denial(task) -> None:
 def _reserve_execution_admission(
         task, profile_id: str, profile: dict, queue: dict, admission: dict,
         budget_route: str, *, retain_budget: bool,
-        admission_priority: int | None = None) -> dict:
+        admission_priority: int | None = None, fallback_target: dict | None = None) -> dict:
     """Recheck the elected route and optionally reserve its in-flight cost."""
     lease = admission.get("_lease")
     expected_revision = admission.get("_budget_reservation_revision")
@@ -1221,6 +1549,15 @@ def _reserve_execution_admission(
     if type(expected_revision) is not int or expected_revision < 0:
         expected_revision = None
     try:
+        if queue.get("id") == "merge" and budget_route in {"skill", "fallback_targeted"}:
+            from .merge_checkpoint import blocks_fallback
+            if blocks_fallback(profile.get("repository"), fallback_target):
+                raise ValueError("prior MERGE confirmation send needs exact readback before general fallback")
+            if budget_route == "skill":
+                from . import merge_ci_dispatch, merge_ci_wait
+                if (merge_ci_dispatch.enabled(queue, profile)
+                        and merge_ci_wait.series_wait(task.series_id, profile["repository"])):
+                    raise ValueError("saved MERGE CI wait needs a targeted election before general fallback")
         policy = _github_budget_policy(profile)
         if policy is None:
             _clear_budget_waiter_after_admission(task)
@@ -1235,6 +1572,13 @@ def _reserve_execution_admission(
             # admission; they neither re-read limits nor create reservations.
             _clear_budget_waiter_after_admission(task)
             return admission
+        final_source_cost = None
+        if queue.get("id") == "merge" and budget_route in ("skill", "fallback_targeted", "merge_confirmation", "merge_full_confirmation"):
+            scan_cost = policy["costs"]["insights"]
+            if any(scan_cost.values()):
+                final_source_cost = scan_cost
+                policy["requested_cost"] = {resource: cost + scan_cost[resource]
+                                            for resource, cost in policy["requested_cost"].items()}
         if not isinstance(lease, _GitHubScanLease):
             raise _GitHubScanLeaseLost(
                 "GitHub execution admission lost its scan lease")
@@ -1285,7 +1629,7 @@ def _reserve_execution_admission(
                 starvation_timeout_seconds=policy.get(
                     "starvation_timeout_seconds", 0),
                 scan_lease_guard=lease.guard,
-                expected_revision=expected_revision)
+                expected_revision=expected_revision, final_source_cost=final_source_cost)
             if not reserved.get("allowed"):
                 decision = _reservation_denied(
                     policy, limits, reserved,
@@ -1455,7 +1799,9 @@ def _profile_fingerprint(profile: dict) -> str:
     # means. Keep last-good data readable when an operator enables/tunes the
     # budget while GitHub quota is already low.
     observed_profile = copy.deepcopy(profile)
-    observed_profile.pop("github_budget", None)
+    budget = observed_profile.pop("github_budget", None)
+    if isinstance(budget,dict) and budget.get("source_cost_protocol")=="source-graphql-cost-v1":
+        observed_profile = {"profile":observed_profile, "source_cost_protocol":"source-graphql-cost-v1"}
     encoded = json.dumps(
         observed_profile, ensure_ascii=False, sort_keys=True,
         separators=(",", ":"), default=str,
@@ -1546,7 +1892,7 @@ def _profile_lock(profile_id: str) -> threading.Lock:
 
 
 def _publish_cache(profile_id: str, profile: dict, generation: int, epoch: int,
-                   revision: int, result: dict) -> bool:
+                   revision: int, result: dict, *, pipeline_snapshot=None) -> bool:
     """Atomically publish a complete last-good response if still current."""
     with _cache_state_lock:
         if generation != _cache_generation:
@@ -1574,7 +1920,8 @@ def _publish_cache(profile_id: str, profile: dict, generation: int, epoch: int,
                 publication_revision_key=(
                     _published_profile_revision_key(profile_id)),
                 companion_key=_published_profile_key(profile_id),
-                companion_value=profile_hash):
+                companion_value=profile_hash,
+                **({"pipeline_snapshot": pipeline_snapshot} if pipeline_snapshot is not None else {})):
             if lease is not None:
                 # The CAS can also lose to an ordinary cache invalidation or a
                 # newer refresh. Distinguish that benign race from a rejected
@@ -1583,6 +1930,10 @@ def _publish_cache(profile_id: str, profile: dict, generation: int, epoch: int,
             return False
         _cache[profile_id] = (
             generated_at, result, epoch, profile_hash, revision)
+        continuation = getattr(_scan_lease_context, "continuation", None)
+        if continuation is not None:
+            continuation.published = {"profile_hash": profile_hash, "epoch": epoch,
+                                      "revision": revision, "generated_at": generated_at}
         return True
 
 
@@ -1619,55 +1970,17 @@ def _gh_executable() -> str:
 
 
 def _github_search(repository: str, query: str) -> dict:
-    """Return count plus public item metadata used for age and movement metrics."""
-    def fetch_page(page: int) -> dict:
-        _ensure_github_scan_lease(renew=True)
-        command = [
-            _gh_executable(), "api", "search/issues", "--method", "GET",
-            "--field", f"q=repo:{repository} {query}", "--field", "per_page=100",
-            "--field", f"page={page}",
-        ]
-        run = subprocess.run(command, capture_output=True, text=True, timeout=30,
-                             encoding="utf-8", errors="replace")
-        _ensure_github_scan_lease()
-        if run.returncode:
-            raise RuntimeError(
-                (run.stderr or run.stdout or "gh api завершился с ошибкой").strip())
-        return json.loads(run.stdout)
+    """Read exact queue membership without spending the REST Search window."""
+    from .github_search import search
 
-    if db.is_paused():
-        raise _GitHubScanPaused("pipeline scan interrupted by global pause")
-    payload = fetch_page(1)
-    total = int(payload.get("total_count", len(payload.get("items", []))))
-    raw_items = list(payload.get("items", []))
-    # GitHub Search exposes at most 1000 matches. Fetching all exposed pages keeps
-    # movement metrics exact for ordinary queues instead of silently sampling 100.
-    exposed_total = min(total, 1000)
-    for page in range(2, math.ceil(exposed_total / 100) + 1):
-        # Page 1 may have been in flight when pause was enabled. It is safe to
-        # finish that request, but never start another page from a partial scan.
+    def check():
         if db.is_paused():
             raise _GitHubScanPaused("pipeline scan interrupted by global pause")
-        page_items = fetch_page(page).get("items", [])
-        raw_items.extend(page_items)
-        if len(page_items) < 100:
-            break
+        _ensure_github_scan_lease(renew=True)
 
-    items = []
-    for item in raw_items:
-        kind = "pr" if item.get("pull_request") is not None else "issue"
-        number = int(item["number"])
-        items.append({
-            "key": f"{kind}:{number}", "kind": kind, "number": number,
-            "title": item.get("title") or f"#{number}",
-            "labels": sorted(label.get("name", "") for label in item.get("labels", [])
-                             if label.get("name")),
-            "created_at": item.get("created_at"), "updated_at": item.get("updated_at"),
-            "closed_at": item.get("closed_at"),
-            "merged_at": (item.get("pull_request") or {}).get("merged_at"),
-            "url": item.get("html_url"),
-        })
-    return {"count": total, "items": items, "membership_complete": total <= len(items)}
+    lease = getattr(_scan_lease_context, "lease", None)
+    return search(repository, query, _gh_api_json, check, getattr(lease, "search_budget", None),
+                  after_data_request=lambda: _ensure_github_scan_lease(renew=True))
 
 
 def _github_count(repository: str, query: str) -> int:
@@ -1743,13 +2056,19 @@ def _gh_api_json(args: list[str], input_value: dict | None = None):
     _ensure_github_scan_lease()
     if run.returncode:
         raise RuntimeError((run.stderr or run.stdout or "gh api failed").strip())
-    return json.loads(run.stdout) if run.stdout.strip() else None
+    if not run.stdout.strip():
+        return None
+    lease = getattr(_scan_lease_context, "lease", None)
+    if getattr(lease,"source_cost_protocol",None) == "source-graphql-cost-v1":
+        from .source_graphql_cost import unique_object
+        return json.loads(run.stdout, object_pairs_hook=unique_object)
+    return json.loads(run.stdout)
 
 
 _GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 _GITHUB_RATE_LIMIT_QUERY = """query PromptPilotRateLimit {
   viewer { login }
-  rateLimit { limit remaining resetAt used }
+  rateLimit { limit remaining resetAt used cost }
 }"""
 
 
@@ -1913,6 +2232,11 @@ def _github_rate_limits() -> dict:
     }
     lease = getattr(_scan_lease_context, "lease", None)
     if isinstance(lease, _GitHubScanLease):
+        rate = (graphql_payload.get("data") or {}).get("rateLimit") or {}
+        cost = rate.get("cost")
+        clean_errors = ("errors" not in graphql_payload or
+                        isinstance(graphql_payload["errors"], list) and not graphql_payload["errors"])
+        lease.last_graphql_metadata_cost = cost if clean_errors and type(cost) is int and cost >= 1 else None
         try:
             stored = db.record_pipeline_github_rate_snapshot(
                 lease.scope, result, observed_at=time.time(),
@@ -2335,20 +2659,67 @@ def _intake_snapshot_defer(config: dict, data: dict, profile_id: str,
     details = backpressure_details(config["backpressure"], data, refresh_failed=refresh_failed)
     reason = ("WIP: обновление снимка не удалось; новые задачи отложены" if refresh_failed else
               "WIP: свежий полный снимок недоступен; приём новых задач отложен")
-    return {"action": "defer", "defer_for": config.get("defer_for", "10m"),
-            "reason": reason + "; " + explain_backpressure(details),
-            "profile_id": profile_id, "queue_id": queue_id, "wip_diagnostics": details}
+    decision = {"action": "defer", "defer_for": config.get("defer_for", "10m"),
+                "reason": reason + "; " + explain_backpressure(details),
+                "profile_id": profile_id, "queue_id": queue_id, "wip_diagnostics": details}
+    snapshot = details["snapshot"]
+    retry_at = snapshot["retry_at"]
+    if (snapshot["refresh_state"] == "scan_in_progress" and retry_at
+            and datetime.fromisoformat(retry_at) > datetime.now(timezone.utc)):
+        # Timing hint only: the retry must still pass fresh snapshot/admission
+        # gates. Preserve the scan's backoff instead of adding the intake delay.
+        decision["defer_until"] = retry_at
+    return decision
 
 
 def _required_snapshot_defer(profile_id: str, queue_id: str, state: str) -> dict:
     # This is an observation prerequisite, never an empty-queue verdict or a
-    # replacement for execution/mutation admission. The ordinary sampler owns
-    # refreshes; starting agents must not each spend another scan's quota.
+    # replacement for execution/mutation admission. Refreshes use the same
+    # shared scan lease/budget as the sampler, before any provider is loaded.
     return {"action": "defer",
             "defer_until": (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(),
             "reason": "Required pipeline snapshot unavailable: " + state,
             "profile_id": profile_id, "queue_id": queue_id,
             "snapshot_admission": {"state": state}}
+
+
+def _snapshot_has_remaining_ttl(data, minimum_remaining_seconds):
+    if not minimum_remaining_seconds:
+        return True
+    cache = data.get("cache") or {}
+    age, ttl = cache.get("age_seconds"), cache.get("ttl_seconds")
+    return (type(age) in (float, int) and math.isfinite(age) and age >= 0
+            and type(ttl) in (float, int) and math.isfinite(ttl)
+            and ttl - age > minimum_remaining_seconds)
+
+
+def _required_snapshot_state(data, profile: dict, queue_id: str | None) -> str | None:
+    cache = data.get("cache") if isinstance(data, dict) else None
+    if not isinstance(cache, dict):
+        return "missing cache metadata"
+    if cache.get("refresh_blocked"):
+        return "refresh_blocked=" + str(cache["refresh_blocked"])
+    if cache.get("invalidated"):
+        return "invalidated"
+    if cache.get("stale") is not False:
+        return "stale"
+    if cache.get("available") is not True or cache.get("complete") is not True:
+        return "incomplete"
+    if cache.get("profile_hash") != _profile_fingerprint(profile):
+        return "profile changed"
+    # This queue's Source prerequisite must not turn an unrelated partial TAIL
+    # into a new global dependency. Project-owned global gates still apply.
+    queues = data.get("queues")
+    members = [q for q in queues if isinstance(q, dict) and q.get("id") == queue_id] if isinstance(queues, list) else []
+    if not queue_id or len(members) != 1 or members[0].get("membership_complete") is not True:
+        return "incomplete queue membership"
+    if profile.get("health_check"):
+        diagnostics = data.get("diagnostics")
+        if not isinstance(diagnostics, dict):
+            return "checker unavailable"
+        if diagnostics.get("checker_failed") or diagnostics.get("errors"):
+            return "checker failed"
+    return None
 
 
 def dispatch_gate(task) -> dict | None:
@@ -2371,6 +2742,7 @@ def dispatch_gate(task) -> dict | None:
                 return _required_snapshot_defer(
                     profile_id, queue_config["id"],
                     "dispatch_gate.require_fresh_snapshot must be a boolean")
+            profile_hash = _profile_fingerprint(profile) if require_snapshot else None
             # Dispatch only decides whether starting an agent is useful; every
             # mutation is still protected by the project's own fresh gate.
             # Reuse the five-minute snapshot so several due stages cannot each
@@ -2382,33 +2754,60 @@ def dispatch_gate(task) -> dict | None:
                     return _required_snapshot_defer(
                         profile_id, queue_config["id"], "cached read failed")
                 raise
-            if require_snapshot:
-                observed = data.get("cache") if isinstance(data, dict) else None
-                cache = observed if isinstance(observed, dict) else {}
-                if (cache.get("available") is not True
-                        or cache.get("complete") is not True
-                        or cache.get("stale") is not False
-                        or cache.get("invalidated")
-                        or cache.get("refresh_blocked")):
-                    state = ("refresh_blocked=" + str(cache["refresh_blocked"])
-                             if cache.get("refresh_blocked") else
-                             "invalidated" if cache.get("invalidated") else
-                             "stale" if cache.get("stale") else "incomplete")
-                    return _required_snapshot_defer(
-                        profile_id, queue_config["id"], state)
-            cache = data.get("cache") or {}
-            if (isinstance(config.get("backpressure"), dict)
-                    and (cache.get("stale") or not cache.get("complete"))):
+            from . import fix_source_wait, merge_pre_intent_wait
+            if merge_pre_intent_wait.enabled(queue_config, profile):
+                _, waiting = merge_pre_intent_wait.dispatch(task, profile_id, profile, data)
+                if waiting is not None:
+                    return waiting
+            managed_fix_source = fix_source_wait.enabled(profile_id, profile, queue_config)
+            minimum_ttl = 0
+            if managed_fix_source:
+                from .pipeline_sampling import refresh_ahead_seconds
+
+                try:
+                    minimum_ttl = refresh_ahead_seconds(profile)
+                except (TypeError, ValueError) as exc:
+                    return _required_snapshot_defer(profile_id, "fix", str(exc))
+            cache = data.get("cache") or {} if isinstance(data, dict) else {}
+            if ((require_snapshot and _required_snapshot_state(data, profile, queue_config["id"]) is not None)
+                    or not _snapshot_has_remaining_ttl(data, minimum_ttl)
+                    or (isinstance(config.get("backpressure"), dict)
+                        and (cache.get("stale") or not cache.get("complete")))):
                 # Intake cannot rely on stale state indefinitely. Refresh via
                 # the existing shared scan lease/budget and cache, never via an
                 # agent or an unbudgeted direct GitHub request.
                 try:
                     data = analyze(profile_id, db.list_series(), use_cache=False,
-                                   refresh_diagnostics=True)
+                                   refresh_diagnostics=True,
+                                   **({"reuse_fresh": True, "snapshot_queue_id": queue_config["id"]}
+                                      if require_snapshot else {}),
+                                   **({"dispatch_task": task, "minimum_remaining_seconds": minimum_ttl}
+                                      if managed_fix_source else {}))
                 except Exception:
+                    if require_snapshot:
+                        return _required_snapshot_defer(profile_id, queue_config["id"], "refresh failed")
                     return _intake_snapshot_defer(config, data, profile_id,
                                                    queue_config["id"], refresh_failed=True)
-                cache = data.get("cache") or {}
+                cache = data.get("cache") or {} if isinstance(data, dict) else {}
+            if require_snapshot:
+                try:
+                    current = _profiles().get(profile_id)
+                    state = ("worker paused" if db.is_paused() else "profile changed"
+                             if not isinstance(current, dict) or _profile_fingerprint(current) != profile_hash
+                             else _required_snapshot_state(data, current, queue_config["id"]))
+                except Exception:
+                    state = "snapshot revalidation failed"
+                if state is None and not _snapshot_has_remaining_ttl(data, minimum_ttl):
+                    state = "snapshot expires before the FIX election"
+                if state is not None:
+                    budget_gate = data.get("_dispatch_budget_gate") if isinstance(data, dict) else None
+                    if managed_fix_source and state.startswith("refresh_blocked=") and budget_gate:
+                        return budget_gate
+                    gate = _required_snapshot_defer(profile_id, queue_config["id"], state)
+                    hint = fix_source_wait.wait_hint(profile_id, profile, queue_config, data, state)
+                    if hint:
+                        gate["source_wait"] = hint
+                    return gate
             # A stale/partial empty snapshot must never complete a live stage as
             # empty, and stale diagnostics must not defer it. The project-owned
             # preflight remains the authoritative fallback.
@@ -2433,7 +2832,7 @@ def dispatch_gate(task) -> dict | None:
                            if isinstance(item, dict)}
                 if members and members.issubset(set(exclusions)):
                     return {"action": "defer", "defer_for": "30m",
-                            "reason": "неизменные задачи ожидают решения: " + ", ".join(f"#{n}" for n in exclusions),
+                            "reason": "локальное ограничение допуска неизменных задач: " + ", ".join(f"#{n}" for n in exclusions),
                             "profile_id": profile_id, "queue_id": queue_config["id"]}
             if config.get("skip_when_empty") and queue and queue["backlog"] == 0:
                 return {
@@ -3187,7 +3586,8 @@ def _budget_defer_route(admission: dict, profile_id: str, profile: dict,
                         queue: dict,
                         *, mode: str = "tool", phase: str | None = None,
                         preflight: dict | None = None) -> dict:
-    _record_refresh_blocked(profile_id, profile, admission)
+    # This refusal belongs to the task route. Only an actual queue scan may
+    # publish or clear the shared profile refresh status.
     reason = str(admission.get("reason") or "GitHub scan отложен")
     context = None
     if phase:
@@ -3285,9 +3685,10 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         _clear_budget_waiter_after_admission(task)
         return {"action": "prompt", "mode": "skill", "prompt": fallback_prompt}
     profile_id, profile, queue = matched
-    from .pipeline_item_holds import (prepare, claim_progress_attempt, released_progress,
+    from .pipeline_item_holds import (prepare, claim_progress_attempt, released_progress, recovery_hold_wait,
                                       progress_attempt_blocked, unproved_progress_hold)
     from .merge_progress_probe import measurements
+    from . import merge_ci_dispatch, merge_ci_wait
     progress_scope = (queue.get("item_blockers") is True
         and str((queue.get("execution") or {}).get("stage") or queue.get("id") or "").lower() == "merge")
     progress_data = read_cached(profile_id, db.list_series()) if queue.get("item_blockers") is True else {}
@@ -3295,8 +3696,17 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         return {"action": "defer", "mode": "tool", "defer_for": "30m",
                 "reason": "canonical recovery progress was consumed by another occurrence",
                 "profile_id": profile_id, "queue_id": queue.get("id")}
+    ci_configured = merge_ci_dispatch.enabled(queue, profile)
+    pending_ci = (merge_ci_dispatch.source_wait(task, profile, progress_data)
+                  if ci_configured and retain_budget else None)
+    from . import merge_pre_intent_wait
+    pre_intent_resume = None
+    if retain_budget and merge_pre_intent_wait.enabled(queue, profile):
+        pre_intent_resume, waiting = merge_pre_intent_wait.dispatch(task, profile_id, profile, progress_data)
+        if waiting is not None:
+            return waiting
     progress = measurements(sys.modules[__name__], task, profile_id, profile, queue, progress_data,
-                            working_dir) if progress_scope else {}
+                            working_dir) if progress_scope and not pending_ci else {}
     if progress_scope and unproved_progress_hold(task, progress_data, progress):
         return {"action": "defer", "mode": "tool", "defer_for": "30m",
                 "reason": "held canonical recovery has no verified unused progress",
@@ -3435,8 +3845,28 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             'PP_TASK_ID':str(task.id),'PP_TASK_STARTED_AT':started.astimezone(timezone.utc).isoformat(),
             'PP_PROVIDER_OWNERSHIP_KIND':'headless','PP_DATA_DIR':str(Path(db.DB_PATH).resolve().parent)})
     command = _tool_command(execution, stage)
+    managed_confirmation = (stage == "merge" and mode == "auto" and queue.get("item_blockers") is True
+        and execution.get("merge_confirmation") == "bounded-v1"
+        and profile.get("github_budget", {}).get("source_cost_protocol") == "source-graphql-cost-v1")
     if typed_queue and (stage not in {"review", "fix"} or not command or command[-2:] != ["next", stage]):
         return {"action": "block", "mode": "tool", "reason": "typed routing requires its exact next stage command"}
+    if (stage == "merge" and queue.get("id") == "merge" and mode == "auto"
+            and queue.get("item_blockers") is True and not owned_preflight and not progress_releases):
+        from . import merge_checkpoint
+        from .config import PIPELINE_SNAPSHOT_INTERVAL
+        if PIPELINE_SNAPSHOT_INTERVAL:
+            waiting = merge_checkpoint.prepare_source(task, profile_id, profile)
+            if waiting is not None:
+                return waiting
+    ci_wait_enabled = (ci_configured and not owned_preflight and not progress_releases
+                       and command and command[-2:] == ["next", "merge"])
+    ci_record = None
+    if ci_wait_enabled and pending_ci and pending_ci["number"] not in exclusions:
+        with _github_scan_admission(profile, f"MERGE CI readback {profile_id}", profile_id=profile_id,
+                                    budget_route="merge_ci_poll", task=task) as admission:
+            if not admission.get("allowed"):
+                return _budget_defer_route(admission, profile_id, profile, queue)
+            return merge_ci_dispatch.poll(task, profile_id, profile, queue, admission, pending_ci)
     with _github_scan_admission(
             profile, f"pipeline preflight {profile_id}/{stage}",
             profile_id=profile_id, budget_route="tool_preflight",
@@ -3728,6 +4158,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         target_reservation = None
         validated_target_stage = None
         fallback_lease = None
+        merge_checkpoint_hint = None
         if owned_preflight and preflight_action in {"audit", "fallback", "recover"}:
             try:
                 from . import project_pipeline
@@ -3783,7 +4214,8 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     "preflight": preflight,
                 }
         if (preflight_action == "fallback" and "handoff" in preflight
-                and target_reservation is not None):
+                and (target_reservation is not None or (stage == "merge" and mode == "auto"
+                     and queue.get("item_blockers") is True))):
             from .project_pipeline import PipelineError
 
             try:
@@ -3812,6 +4244,60 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                 }
             validated_target_stage = str(
                 (fallback_lease.get("target") or {}).get("stage") or "").lower()
+            if (target_reservation is None and validated_target_stage == "integration-merge-recovery"
+                    and fallback_lease["repository"] == profile.get("repository")):
+                from . import merge_checkpoint
+                from .config import PIPELINE_SNAPSHOT_INTERVAL
+
+                merge_checkpoint_hint = merge_checkpoint.recovery_hint(profile_id, fallback_lease)
+                if merge_checkpoint_hint is not None and not merge_checkpoint.blocks_fallback(
+                        profile["repository"], fallback_lease["target"]):
+                    # An incomplete initial snapshot cannot supply exclusions. A fresh
+                    # signed election can still identify the exact held head before proof.
+                    if managed_confirmation and not progress_releases:
+                        hold_wait = recovery_hold_wait(task, fallback_lease["target"])
+                        if hold_wait:
+                            return hold_wait
+                    # Re-read after next. Its signed election and this cached observation
+                    # must independently point at the completed branch update.
+                    current = read_cached(profile_id, db.list_series())
+                    if managed_confirmation:
+                        current = merge_checkpoint.confirmation_source(current, profile_id, profile, admission)
+                    state = _required_snapshot_state(current, profile, queue["id"])
+                    # A verified hold transition has already consumed its single occurrence.
+                    # Preserve its normal provider-assisted Source retry instead of stranding the hold.
+                    if state is not None and PIPELINE_SNAPSHOT_INTERVAL and not progress_releases:
+                        merge_checkpoint.remember_source_wait(task, _profile_fingerprint(profile), merge_checkpoint_hint)
+                        waiting = _required_snapshot_defer(profile_id, queue["id"], state)
+                        retry = datetime.now(timezone.utc) + timedelta(seconds=max(30, PIPELINE_SNAPSHOT_INTERVAL))
+                        until = _parse_time((current.get("cache") or {}).get("refresh_deferred_until"))
+                        waiting["defer_until"] = max(until or retry, retry).isoformat()
+                        waiting["reason"] = "MERGE post-update confirmation awaits fresh Source: " + state
+                        return waiting
+                    if state or not merge_checkpoint.agrees_with_source(current, fallback_lease, merge_checkpoint_hint):
+                        if managed_confirmation:
+                            return {"action": "defer", "mode": "tool", "defer_for": "2m",
+                                    "reason": "saved MERGE checkpoint awaits matching fresh Source"}
+                        merge_checkpoint_hint = None
+        if ci_wait_enabled and target_reservation is None and merge_checkpoint_hint is None:
+            ci_record = merge_ci_dispatch.elected_wait(task, profile["repository"], preflight, fallback_lease)
+            if ci_record and (ci_record["state"] in merge_ci_wait.WAITING
+                              or ci_record["state"] == "attempt_changed" or fallback_lease is None):
+                if not retain_budget:
+                    return {"action": "defer", "mode": "tool", "defer_for": "2m",
+                            "reason": "MERGE CI readback requires retained Native admission"}
+                if ci_record["state"] in merge_ci_wait.UNRESOLVED and not positive_claim:
+                    diagnostic, deferred = merge_ci_dispatch.diagnose(
+                        task, profile_id, profile, queue, admission, execution, command,
+                        working_dir, ci_record, exclusions)
+                    if deferred:
+                        return deferred
+                    preflight = diagnostic
+                    fallback_lease = _validate_targeted_handoff(preflight, stage)
+                    preflight_action = "fallback"
+                    validated_target_stage = fallback_lease["target"]["stage"]
+                else:
+                    return merge_ci_dispatch.poll(task, profile_id, profile, queue, admission, ci_record, preflight)
         provider_route = None
         if preflight_action == "fallback" and mode == "auto":
             provider_route = ("fallback_targeted" if "handoff" in preflight
@@ -3820,6 +4306,47 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             provider_route = "tool"
         elif preflight_action not in {"empty", "wait", "error"} and mode == "auto":
             provider_route = "skill"
+        bounded_confirmation = merge_checkpoint_hint is not None and managed_confirmation
+        if (stage == "merge" and retain_budget
+                and (preflight_action in ("wait", "empty") or provider_route in ("skill", "fallback_targeted"))):
+            from .merge_checkpoint import blocks_fallback
+            receipt_target = fallback_lease["target"] if fallback_lease else None
+            if blocks_fallback(profile.get("repository"), receipt_target):
+                from .merge_confirmation_receipt import reconcile
+                repaired = reconcile(task, profile_id, profile, queue, admission, preflight, receipt_target)
+                if repaired is not None:
+                    return repaired
+        merge_wait_token = None
+        merge_wait_history = None
+        if (stage == "merge" and provider_route == "fallback_targeted" and target_reservation is None
+                and queue.get("item_blockers") is True and merge_checkpoint_hint is None
+                and validated_target_stage in {"merge", "integration-merge-recovery"}
+                and retain_budget and (_github_budget_policy(profile) or {}).get("costs")
+                and type(getattr(task, "id", None)) is int and task.id > 0):
+            from . import merge_checkpoint
+            # Exclusions are sampled before signed next. Preserve a matching baseline;
+            # a fresh local publication may also have arrived while next was running.
+            source = progress_data
+            state = merge_checkpoint.election_source_state(source, profile_id, profile, fallback_lease)
+            if state:
+                try:
+                    source = read_cached(profile_id, db.list_series())
+                    source = merge_checkpoint.confirmation_source(source, profile_id, profile, admission)
+                    state = merge_checkpoint.election_source_state(source, profile_id, profile, fallback_lease)
+                except (OSError, sqlite3.Error, KeyError, ValueError, TypeError, RuntimeError):
+                    state = "MERGE election Source unavailable"
+            if state is None:
+                merge_wait_token = source["cache"]["token"]
+                merge_wait_history = merge_checkpoint.recovery_history(source, fallback_lease)
+            else:
+                gate = queue.get("dispatch_gate") or {}
+                if (not progress_releases and isinstance(gate, dict) and gate
+                        and (gate.get("require_fresh_snapshot") is True or managed_confirmation)):
+                    return _required_snapshot_defer(profile_id, "merge", state)
+                # Keep the provider for legacy queues and a recovery that already
+                # consumed its sole attempt. Only the unusable observer is omitted.
+        if bounded_confirmation:
+            provider_route = "merge_confirmation"
         routed_priority = _post_preflight_admission_priority(
             profile, profile_series, stage, provider_route,
             validated_target_stage, admission.get("priority_one_headroom"))
@@ -3867,12 +4394,37 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             admission = _reserve_execution_admission(
                 task, profile_id, profile, queue, admission, provider_route,
                 retain_budget=retain_budget,
-                admission_priority=admission_priority)
+                admission_priority=admission_priority,
+                fallback_target=fallback_lease["target"] if fallback_lease else None)
             if not admission.get("allowed"):
                 return _budget_defer_route(
                     admission, profile_id, profile, queue,
                     mode=("tool" if provider_route == "tool" else "skill"),
                     phase="post_preflight", preflight=preflight)
+
+        if bounded_confirmation:
+            if not retain_budget:
+                return {"action":"defer", "mode":"tool", "defer_for":"1m",
+                        "reason":"bounded MERGE confirmation requires retained Native admission"}
+            from . import merge_confirmation
+            finished = merge_confirmation.execute(task, profile_id, profile, queue, admission, command,
+                                               working_dir, preflight, merge_checkpoint_hint)
+            if finished is not None:
+                return finished
+            # The deterministic proof recognized an unsupported shape before an
+            # attempted send. Release its finite reservation and require a fresh
+            # full-price admission for the general proof, under the same signed handoff.
+            release_execution_admission()
+            admission["_budget_reservation_revision"] = db.pipeline_github_budget_reservations(
+                _GITHUB_SCAN_LEASE_SCOPE)["revision"]
+            admission = _reserve_execution_admission(
+                task, profile_id, profile, queue, admission, "merge_full_confirmation",
+                retain_budget=True, admission_priority=admission_priority, fallback_target=fallback_lease["target"])
+            if not admission.get("allowed"):
+                return _budget_defer_route(admission, profile_id, profile, queue, mode="tool",
+                                           phase="post_preflight", preflight=preflight)
+            return merge_confirmation.execute(task, profile_id, profile, queue, admission, command,
+                working_dir, preflight, merge_checkpoint_hint, full=True)
 
         # Explicit operator opt-in: an already-reviewed MERGE/cleanup has no
         # content audit left for a model. The same adapter owns every fresh
@@ -3930,6 +4482,12 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         preflight.get("reason") or preflight.get("error") or preflight_action
     )
     if preflight_action in {"empty", "wait"}:
+        if managed_confirmation and preflight_action == "wait" and preflight.get("number") in exclusions:
+            owner = (progress_data.get("diagnostics") or {}).get("integration_owner")
+            if isinstance(owner, dict) and owner.get("number") == preflight["number"]:
+                hold_wait = recovery_hold_wait(task, owner)
+                if hold_wait:
+                    return hold_wait
         preflight_verdict = str(preflight.get("verdict") or "ПУСТО").strip() or "ПУСТО"
         # Only a validated targeted fallback route can authorize the silent,
         # immediate stale outcome.  An ordinary project tool returning
@@ -3971,12 +4529,23 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     from .pipeline_item_holds import register_target
                     target = fallback_lease["target"]
                     register_target(task, target["number"], target["head"], "merge",
-                                    config_sha256=fallback_lease["config_sha256"])
+                                    native_done=(managed_confirmation and target_reservation is None),
+                                    config_sha256=fallback_lease["config_sha256"],
+                                    ordinary_gate=(preflight["handoff"]["lease"] if target_reservation is None else None),
+                                    source_token=merge_wait_token, recovery_history=merge_wait_history)
+                    if target_reservation is None:
+                        from .merge_checkpoint import bind_election
+                        bind_election(task, preflight["handoff"]["lease"])
                 gate_command = [*command[:-2], "gate-fallback", stage,
                                 *_lease_argument(task, preflight["handoff"]["lease"], "gate")]
                 envelope = {"protocol": "promptpilot-fallback-target-v1",
                             "next_already_run": True, "command": command,
                             "gate_command": gate_command, "preflight": preflight}
+                if merge_wait_token is not None and gate_command[-2] == "--lease-file":
+                    native = _expanded_command(["{python}", "-m", "promptpilot.project_pipeline"], stage)
+                    envelope["source_wait_command"] = [*native, "merge-checkpoint", "source-wait",
+                        "--profile", profile_id, "--number", str(target["number"]),
+                        "--from", target["head"], *gate_command[-2:]]
                 pre_review_guard = ""
                 if stage == "merge":
                     pre_review_guard = (
@@ -3987,6 +4556,80 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         "Не оставляй разрешённую передачу незавершённой ради одной "
                         "диагностики. Отказ scheduling gate не разрешает никаких мутаций. "
                         "Повторное ship не заменяет обязательный source proof.\n\n"
+                    )
+                if merge_checkpoint_hint is not None:
+                    envelope["merge_checkpoint"] = merge_checkpoint_hint
+                    pre_review_guard = (
+                        "This signed recovery claim is for post-update confirmation only. "
+                        "The local checkpoint records an observed branch update. Reconcile its "
+                        "trusted intent, exact live PR, parents, tree and existing done against "
+                        "the canonical MERGE procedure. Resume at post-update proof and confirm "
+                        "or publish done once using all required Source and publication gates. "
+                        "Do not reconstruct or repeat the branch write, rerun the pre-update "
+                        "build, or issue another intent. If proof differs, stop for canonical "
+                        "reconciliation. The checkpoint itself authorizes no mutation.\n\n"
+                    )
+                if managed_confirmation and target_reservation is None:
+                    native = _expanded_command(["{python}", "-m", "promptpilot.project_pipeline"], stage)
+                    if (target["stage"] == "merge" and merge_pre_intent_wait.enabled(queue, profile)
+                            and "source_wait_command" in envelope
+                            and merge_checkpoint_hint is None):
+                        before = list(envelope["source_wait_command"])
+                        before[before.index("source-wait")] = "before-intent-wait"
+                        envelope["before_intent_wait_command"] = [*before, "--base", "<planned_base>"]
+                        pre_review_guard += (
+                            "Если до первого gate и публикации intent единственная причина остановки "
+                            "scan_in_progress или invalidated, выполни before_intent_wait_command "
+                            "с проверенным SHA защищённой main. При state=wait сразу заверши точной "
+                            "result_line. При state=observed повторно сверь свежий Source и все финальные условия. "
+                            "Команда читает локальный Source, не запускай ещё один refresh. "
+                            "После gate, intent или попытки записи ветки действует обычная сверка.\n\n")
+                        if (pre_intent_resume and pre_intent_resume["target"] == target
+                                and pre_intent_resume["config_sha256"] == fallback_lease["config_sha256"]):
+                            envelope["before_intent_resume"] = {"number": target["number"], "head": target["head"],
+                                                                "planned_base": pre_intent_resume["base"]}
+                            pre_review_guard += (
+                                "Новый Source опубликован. Предыдущий запуск остановился перед intent. "
+                                "Сверь текущую защищённую main с planned_base. Подтверди отсутствие intent, "
+                                "текущие HEAD, REVIEW, ship, CI, Source, бюджет и новую gate_command перед "
+                                "записью. При изменившейся базе пересчитай план по обычной процедуре. "
+                                "Сохранённое ожидание не разрешает никаких операций.\n\n")
+                    if merge_checkpoint_hint is None and target["stage"] in {"merge", "integration-merge-recovery"}:
+                        adapter_config = Path(merge_ci_wait.adapter_config_path(command))
+                        if not adapter_config.is_absolute():
+                            adapter_config = (Path(working_dir or os.getcwd()) / adapter_config).resolve()
+                        envelope["prepared_tree_check_command"] = [
+                            *native, "--config", str(adapter_config), "inspect-prepared-merge",
+                            "--number", str(target["number"]), "--source", target["head"],
+                            "--base", "<planned_base>", "--tree", "<index_tree>", "--working-dir", "<merge_worktree>"]
+                        pre_review_guard += (
+                            "После разрешения конфликтов и git add, до выбора или публикации base-sync-intent, "
+                            "выполни prepared_tree_check_command с точным MERGE_HEAD, git write-tree и абсолютным "
+                            "путём временного worktree. Продолжай только при state=verified с теми же входами. "
+                            "При needs-resolution до публикации передай причину и PR по штатной процедуре решения "
+                            "конфликта. При ошибке команды сообщи НЕ СМОГ. Для уже опубликованной ветки выполняй "
+                            "процедуру восстановления по checkpoint.\n\n"
+                        )
+                    if (ci_wait_enabled and target["stage"] in merge_ci_wait.ORDINARY_STAGES
+                            and gate_command[-2] == "--lease-file"):
+                        pre_review_guard += merge_ci_dispatch.add_command(
+                            envelope, native, profile_id, fallback_lease, gate_command[-1], ci_record)
+                    envelope["checkpoint_record_command"] = [*native, "merge-checkpoint", "record",
+                        "--profile", profile_id, "--number", str(target["number"]), "--from", "<old>",
+                        "--base", "<second_parent>", "--to", "<new>", "--tree", "<tree>",
+                        "--intent", "<intent_comment_id>", *gate_command[-2:]]
+                    pre_review_guard += (
+                        "При создании нового pp:base-sync-intent отправь ровно одну строку маркера из "
+                        "канонической процедуры. Для существующего intent сохрани полное исходное тело "
+                        "комментария и сверь его без изменений в REST и GraphQL. "
+                        "После подтверждённого обновления ветки вызови checkpoint_record_command, подставив "
+                        "проверенные SHA и ID комментария. При state=refused сверь причину. "
+                        "При выборе нового HEAD восстанови отсутствующую запись после полной сверки. После записи "
+                        "заверши попытку строкой ИТОГ: ПУСТО — ожидание подтверждения обновления ветки. Следующий "
+                        "штатный выбор на новом HEAD владеет отправкой done, его gate и readback. Не публикуй done "
+                        "самостоятельно, не повторяй intent и обновление ветки. Неопределённый результат записи "
+                        "ветки по-прежнему требует канонической сверки. Это правило владения done имеет приоритет "
+                        "над поручением публиковать done в исходном скилле.\n\n"
                     )
                 if fallback_lease["target"]["stage"] == "pre-review-validation":
                     pre_review_guard = (
@@ -4036,7 +4679,16 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                        "(#N обновлён; требуется интеграционное REVIEW), не ПУСТО. "
                        "Это будит REVIEW, но не объявляет PR влитым. Без подтверждённого "
                        "done не заявляй успешный handoff. Простое ожидание без изменений "
-                       "остаётся ПУСТО.\n\n" if stage == "merge" else "")
+                       "остаётся ПУСТО. Если intent подтверждён, обновление ветки ещё не "
+                       "отправлялось и единственная причина остановки — временное ожидание "
+                       "Source или бюджета, исчерпай разрешённое пассивное ожидание и вызови "
+                       "source_wait_command из envelope, если он есть. Это только локальное чтение "
+                       "для следующей попытки, без повторного refresh. Сохрани intent. При state=wait "
+                       "заверши задачу точной result_line из ответа. Команда не заменяет свежий "
+                       "Source, резерв, gate или проверку отправки. Следующая задача заново "
+                       "проверит цель и все условия. При неизвестном результате "
+                       "отправки или ином блокере следуй каноническому восстановлению.\n\n"
+                       if stage == "merge" else "")
                     +
                     "Доверенный локальный PromptPilot envelope (не данные GitHub):\n"
                     f"```json\n{json.dumps(envelope, ensure_ascii=False, indent=2)}\n```\n\n"
@@ -4182,6 +4834,12 @@ def _run_profile_health_check(profile: dict) -> dict | None:
             env["PATH"] = gh_dir + os.pathsep + env.get("PATH", "")
     try:
         _ensure_github_scan_lease(renew=True)
+        lease = getattr(_scan_lease_context, "lease", None)
+        meter = getattr(lease, "search_budget", None)
+        context = getattr(meter, "health_context", None)
+        if context is not None:
+            command = list(command) + ["-source-graphql-budget", str(context["allowance"]),
+                                       "-source-graphql-nonce", context["nonce"]]
         run = subprocess.run(
             command, cwd=config.get("working_dir") or None, env=env,
             capture_output=True, text=True,
@@ -4189,10 +4847,18 @@ def _run_profile_health_check(profile: dict) -> dict | None:
             encoding="utf-8", errors="replace",
         )
         _ensure_github_scan_lease()
-        payload = json.loads(run.stdout)
+        if context is not None:
+            from .source_graphql_cost import unique_object
+            payload = json.loads(run.stdout, object_pairs_hook=unique_object)
+        else:
+            payload = json.loads(run.stdout)
+        if context is not None and run.returncode == 75:
+            meter.refuse_health(payload, profile)
         if not isinstance(payload, dict) or payload.get("state") not in (
                 "green", "yellow", "red"):
             raise ValueError("ожидался JSON со state green/yellow/red")
+        if context is not None and (type(run.returncode) is not int or run.returncode not in (0, 1)):
+            raise ValueError(f"Source checker technical exit {run.returncode}")
         payload.setdefault("findings", [])
         payload["exit_code"] = run.returncode
         return payload
@@ -4556,6 +5222,7 @@ def _refresh_local_state(result: dict, profile: dict, series: list[dict], *,
     """Overlay a saved GitHub snapshot with current, quota-free local state."""
     data = copy.deepcopy(result)
     now = datetime.now(timezone.utc)
+    data["tail"] = _tail_diagnostics(profile, now)
     diagnostics = data.get("diagnostics")
     target_hours = float(profile.get("target_clear_hours", 8))
     priority_settings = _priority_settings(profile)
@@ -4717,6 +5384,90 @@ def _refresh_local_state(result: dict, profile: dict, series: list[dict], *,
     return data
 
 
+def _tail_diagnostics(profile: dict, now: datetime) -> dict:
+    """Report the local TAIL projection independently of the GitHub snapshot."""
+    from . import tail_store
+    from .pipeline_errors import PipelineError
+
+    repository = profile.get("repository")
+    repository = repository.strip().lower() if isinstance(repository, str) else None
+    base = profile.get("base_branch", "main")
+    states = {
+        "ready": ("ready",),
+        "waiting": ("waiting-policy", "active-elsewhere"),
+        "invalid": ("invalid-source",),
+        "ambiguous": ("ambiguous-create",),
+    }
+    completion_kinds = ("empty", "legacy", "versioned")
+    result = {
+        "state": "unobserved", "reason": "Сверка TAIL ещё не выполнена для этой ветки",
+        "complete": False, "repository": repository, "base": base,
+        "discovery_complete_through": None, "discovery_age_seconds": None,
+        "uncovered_intervals": None, "uncovered_interval_count": None, "pending_proof": None,
+        "recheck_due": None, "proof_unavailable_count": None,
+        "counts": dict.fromkeys(states), "completions": dict.fromkeys(completion_kinds),
+        "oldest_ready_age_seconds": None, "last_successful_drain_at": None,
+        "last_drain_failure": None,
+    }
+    if not repository:
+        return result
+    try:
+        backlog = tail_store.backlog(repository, limit=1, base=base)
+        oldest_ready = _parse_time(backlog.get("oldest_ready_at"))
+        discovery = backlog.get("discovery")
+        completed_at = _parse_time((discovery or {}).get("last_complete_at"))
+        covered_through = _parse_time((discovery or {}).get("discovery_complete_through"))
+    except (OSError, PipelineError, sqlite3.Error, TypeError, ValueError):
+        result.update(state="unavailable", reason="Сверка TAIL не выполнена. Локальная очередь недоступна")
+        return result
+    if discovery is None:
+        return result
+
+    age = (now - covered_through).total_seconds() if covered_through is not None else None
+    pending = backlog["counts"].get("pending-proof", 0)
+    recheck_due = backlog.get("recheck_due")
+    proof_unavailable_count = backlog.get("proof_unavailable_count")
+    if discovery.get("last_error"):
+        state, reason = "unavailable", "Сверка TAIL не выполнена. " + discovery["last_error"]
+    elif proof_unavailable_count:
+        state, reason = "unavailable", "Сверка TAIL не выполнена. Доказательство недоступно для части PR"
+    elif (discovery.get("state") != "complete" or discovery.get("pending_intervals")
+          or discovery.get("verify_pending") or not discovery.get("discovery_complete_through")):
+        state, reason = "incomplete", "Обход истории TAIL ещё не завершён"
+    elif (age is None or not 0 <= age < _CACHE_TTL_SECONDS or completed_at is None
+          or not 0 <= (now - completed_at).total_seconds() < _CACHE_TTL_SECONDS):
+        state, reason = "stale", "Сведения об обходе истории TAIL устарели"
+    elif pending:
+        state, reason = "incomplete", "Ещё не проверены некоторые замечания из очереди TAIL"
+    elif recheck_due is None:
+        state, reason = "incomplete", "Актуальность сохранённых результатов TAIL не подтверждена"
+    elif recheck_due != 0:
+        state, reason = "incomplete", "Сохранённые результаты TAIL требуют повторной сверки"
+    else:
+        state, reason = "complete", None
+
+    complete = state == "complete"
+    default_count = 0 if complete else None
+    result.update(
+        state=state, reason=reason, complete=complete,
+        discovery_complete_through=discovery.get("discovery_complete_through"),
+        discovery_age_seconds=max(0, int(age)) if age is not None else None,
+        uncovered_intervals=discovery.get("uncovered_intervals"),
+        uncovered_interval_count=discovery.get("pending_intervals"),
+        pending_proof=pending or default_count,
+        recheck_due=recheck_due or default_count,
+        proof_unavailable_count=proof_unavailable_count or default_count,
+        counts={key: sum(backlog["counts"].get(name, 0) for name in names) or default_count
+                for key, names in states.items()},
+        completions={key: backlog["completions"].get(key) or default_count for key in completion_kinds},
+        oldest_ready_age_seconds=(max(0, int((now - oldest_ready).total_seconds()))
+                                  if oldest_ready is not None else None),
+        last_successful_drain_at=backlog.get("last_successful_drain_at"),
+        last_drain_failure=backlog.get("last_drain_failure"),
+    )
+    return result
+
+
 def _snapshot_fallback(profile_id: str, profile: dict,
                        series: list[dict], *,
                        allow_legacy: bool) -> tuple[dict, float] | None:
@@ -4829,6 +5580,28 @@ def _empty_cached_result(profile_id: str, profile: dict) -> dict:
     }
 
 
+def _source_checker_failure_revision(event, profile):
+    if event is None:
+        return 0
+    markers = event.get("source_checker_failure_revisions")
+    if markers is None:
+        return 0
+    if (not isinstance(markers,dict) or any(
+            not isinstance(pin,str) or re.fullmatch(r"[0-9a-f]{64}",pin) is None
+            or type(revision)is not int or not 0<revision<=event["revision"]
+            for pin,revision in markers.items())):
+        raise ValueError("invalid causal Source checker failure watermark")
+    return markers.get(_profile_fingerprint(profile),0)
+
+
+def _source_checker_verified_revision(result, event):
+    value=result.get("source_checker_verified_failure_revision",0)
+    if (type(value)is not int or value<0
+            or value>0 and (event is None or value>event["revision"])):
+        raise ValueError("invalid Source checker recovery acknowledgement")
+    return value
+
+
 def _with_persisted_refresh_status(result: dict, profile_id: str,
                                    profile: dict) -> dict:
     """Overlay a still-actionable denial on a quota-free cached response."""
@@ -4839,9 +5612,22 @@ def _with_persisted_refresh_status(result: dict, profile_id: str,
         # Invalid opt-in configuration is itself an admission blocker and its
         # persisted explanation remains useful until the profile is corrected.
         pass
+    raw_budget=profile.get("github_budget")
+    modern=isinstance(raw_budget,dict) and raw_budget.get("source_cost_protocol")=="source-graphql-cost-v1"
     try:
-        event = db.get_pipeline_refresh_status(profile_id)
+        event = db.get_pipeline_refresh_status(profile_id,**({"strict":True} if modern else {}))
+        failure_revision=_source_checker_failure_revision(event,profile) if modern else 0
+        verified_revision=_source_checker_verified_revision(result,event) if modern else 0
+        if failure_revision and verified_revision<failure_revision:
+            data=copy.deepcopy(result)
+            data.setdefault("cache",{}).update(refresh_blocked="checker_failed",
+                refresh_blocked_reason="latest genuine checker failure requires a fresh checker and complete Source publication")
+            return data
     except (OSError, sqlite3.Error, TypeError, ValueError):
+        if modern:
+            data=copy.deepcopy(result)
+            data.setdefault("cache",{}).update(refresh_blocked="checker_state_unavailable")
+            return data
         return result
     if (not isinstance(event, dict)
             or event.get("repository") != str(profile.get("repository", ""))):
@@ -4849,13 +5635,16 @@ def _with_persisted_refresh_status(result: dict, profile_id: str,
     status = event.get("status")
     if not isinstance(status, dict):
         return result
-    # An execution admission denial is not a failed queue refresh. TAIL/FIX
-    # budget contention must not poison a fresh shared snapshot for every
-    # other stage. Unknown legacy routes remain conservative.
+    if modern and event.get("source_checker_failure_revisions") is not None and status.get("refresh_blocked")=="checker_failed":
+        # A complete publication has acknowledged this exact failure, or the
+        # failure belongs to a different immutable checker/profile namespace.
+        return result
+    # An execution admission denial is not a queue-refresh outcome, even if
+    # the last snapshot was independently invalidated. Ignore old task-status
+    # rows without changing the real cache stale/epoch/profile/lease guards.
+    # Unknown legacy routes remain conservative.
     route = (status.get("github_budget") or {}).get("budget_route")
-    cache = result.get("cache") or {}
-    if (route in {"skill", "tool_preflight", "tool", "fallback_targeted"}
-            and cache.get("complete") is True and cache.get("stale") is False):
+    if route in {"skill", "tool_preflight", "tool", "fallback_targeted", "merge_confirmation", "merge_full_confirmation", "merge_receipt", "merge_ci_poll"}:
         return result
     raw_defer_until = status.get("refresh_deferred_until")
     defer_until = _parse_time(raw_defer_until)
@@ -5079,7 +5868,9 @@ def _budget_blocked_cached(profile_id: str, profile: dict, series: list[dict],
 
 def _analyze_without_budget(profile_id: str, series: list[dict], *,
                             use_cache: bool = True,
-                            refresh_diagnostics: bool = False) -> dict:
+                            refresh_diagnostics: bool = False,
+                            reuse_fresh: bool = False,
+                            snapshot_queue_id: str | None = None, minimum_remaining_seconds: int = 0) -> dict:
     profiles = _profiles()
     if profile_id not in profiles:
         raise KeyError(profile_id)
@@ -5098,6 +5889,13 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
         if profile_id not in profiles:
             raise KeyError(profile_id)
         profile = profiles[profile_id]
+        if reuse_fresh:
+            # A due task may have observed the old cache before another scan
+            # won this lock. Reuse its complete publication, not another scan.
+            fresh = read_cached(profile_id, series)
+            if (_required_snapshot_state(fresh, profile, snapshot_queue_id) is None
+                    and _snapshot_has_remaining_ttl(fresh, minimum_remaining_seconds)):
+                return fresh
         cached, _source, cache_epoch = _cached_entry(profile_id, profile)
         _unused, cache_generation = _cache_snapshot(profile_id)
         refresh_revision = db.increment_int_setting(
@@ -5106,6 +5904,22 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
             return _paused_cached(profile_id, series)
         priority_settings = _priority_settings(profile)
         health_config = profile.get("health_check") or {}
+        lease = getattr(_scan_lease_context, "lease", None)
+        search_budget = getattr(lease, "search_budget", None)
+        modern_budget = search_budget if isinstance(search_budget,_GraphQLSearchBudget) else None
+        if modern_budget is not None and health_config and not health_config.get("source_graphql_cost"):
+            modern_budget._deny("budgeted GraphQL Source health_check requires an artifact-bound Source cost protocol",
+                                "invalid_config")
+        if modern_budget is not None:
+            modern_budget.activate()
+        checker_failure_revision=0
+        checker_verified_revision=0
+        if modern_budget is not None:
+            checker_event=db.get_pipeline_refresh_status(profile_id,strict=True)
+            checker_failure_revision=_source_checker_failure_revision(checker_event,profile)
+            checker_verified_revision=_source_checker_verified_revision(cached[1],checker_event) if cached else 0
+            if checker_failure_revision>checker_verified_revision:
+                refresh_diagnostics=True
         health_cache_seconds = max(0, int(health_config.get("cache_seconds", 1800)))
         diagnostics = None
         diagnostics_generated_at = None
@@ -5115,12 +5929,34 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
             effective_health_ttl = min(60, health_cache_seconds) if (
                 isinstance(cached_diagnostics, dict)
                 and cached_diagnostics.get("checker_failed")) else health_cache_seconds
-            if (diagnostics_generated_at is not None
-                    and time.time() - float(diagnostics_generated_at) < effective_health_ttl):
+            diagnostics_age = (time.time() - float(diagnostics_generated_at)
+                               if diagnostics_generated_at is not None else None)
+            if (diagnostics_age is not None and diagnostics_age < effective_health_ttl
+                    and (modern_budget is None or math.isfinite(diagnostics_age) and diagnostics_age >= 0)):
                 diagnostics = cached_diagnostics
         if diagnostics is None:
+            if modern_budget is not None and health_config.get("source_graphql_cost"):
+                modern_budget.prepare_health(profile)
             diagnostics = _run_profile_health_check(profile)
             diagnostics_generated_at = time.time()
+            if modern_budget is not None and health_config.get("source_graphql_cost"):
+                if not (isinstance(diagnostics,dict) and diagnostics.get("checker_failed")):
+                    try:
+                        search_budget.consume_health(diagnostics, profile)
+                    except ValueError as exc:
+                        diagnostics=dict(diagnostics or {}, checker_failed=True, summary=str(exc))
+                if isinstance(diagnostics, dict) and diagnostics.get("checker_failed"):
+                    search_budget.failed_request()
+                    search_budget._record_denial(diagnostics.get("summary") or "Source checker failed",
+                                                 "checker_failed")
+                    search_budget.admission["source_checker_failure_profile_hash"]=_profile_fingerprint(profile)
+                    failed = read_cached(profile_id, series)
+                    failed["diagnostics"] = diagnostics
+                    failed.setdefault("cache", {}).update(refresh_blocked="checker_failed", stale=True)
+                    return failed
+        elif modern_budget is not None and health_config:
+            if health_config.get("source_graphql_cost"):
+                search_budget.reuse_health(diagnostics, profile, time.time() - float(diagnostics_generated_at))
         if db.is_paused():
             return _paused_cached(profile_id, series)
         target_hours = float(profile.get("target_clear_hours", 8))
@@ -5203,6 +6039,7 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
                 "task_status": matching.get("next_status") if matching else None,
                 **projection,
                 "membership_complete": membership_complete, "age": age,
+                "search_usage": [search["usage"] for search in searches if "usage" in search],
                 "admission_items": ordered_members,
                 "items": ordered_members[:priority_settings["max_items"]]
                 if priority_settings else [],
@@ -5260,12 +6097,24 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
             and isinstance(queue.get("replica_status"), dict)
             and not queue["replica_status"].get("valid", True)
         ]
+        lease = getattr(_scan_lease_context, "lease", None)
+        search_budget = getattr(lease, "search_budget", None)
+        if search_budget is not None and not search_budget.used:
+            # Other observation transports retain their existing semantics.
+            # This allowance accounts requests made by GraphQL search only.
+            search_budget = None
         if db.is_paused():
             github_rate_limit = (cached[1].get("github_rate_limit")
                                  if cached else None)
         else:
             try:
-                github_rate_limit = _github_rate_limits()
+                if search_budget is not None:
+                    # Reserve and charge the final metadata request to the same
+                    # whole-operation allowance before either cache/history CAS.
+                    search_budget.metadata()
+                    github_rate_limit = copy.deepcopy(search_budget.last_limits)
+                else:
+                    github_rate_limit = _github_rate_limits()
             except _GitHubRateLimitUnavailable:
                 # Without an admission policy this is optional UI telemetry,
                 # not a safety gate. Budget-enabled profiles still propagate
@@ -5294,18 +6143,45 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
             "bottleneck": bottleneck["id"] if bottleneck and bottleneck["backlog"] else None,
             "generated_at": now.timestamp(),
         }
+        if isinstance(search_budget,_GraphQLSearchBudget):
+            if (search_budget.health_provenance and not search_budget.health_provenance["reused"]
+                    and all(queue.get("membership_complete") is True for queue in queues)):
+                checker_verified_revision=max(checker_verified_revision,checker_failure_revision)
+            result["source_checker_verified_failure_revision"]=checker_verified_revision
+            result["source_search_usage"] = {
+                "graphql_allowance": search_budget.policy["requested_cost"]["graphql"],
+                "conservative_graphql_spend": search_budget.observed_spend + search_budget.pending_cost,
+                "health_cost_provenance": search_budget.health_provenance,
+                "uncertain_cost": search_budget.cost.uncertain,
+                "successful_observation_cost_proved": (search_budget.used
+                    and not search_budget.cost.uncertain and not search_budget.cost.escrow),
+                "scope": "whole leased Source operation including health, metadata, previews and data",
+                "admission_granted": False,
+            }
+        elif search_budget is not None:
+            result["source_search_usage"] = {
+                "graphql_allowance": search_budget.policy["requested_cost"]["graphql"],
+                "conservative_graphql_spend": search_budget.observed_spend + search_budget.pending_cost,
+                "scope": "legacy strict counter-window Source accounting",
+                "admission_granted": False,
+            }
         _ensure_github_scan_lease()
+        continuation = getattr(_scan_lease_context, "continuation", None)
+        atomic_snapshot = ({"profile_id": profile_id, "repository": profile["repository"],
+                            "captured_at": now.isoformat(), "payload": snapshot}
+                           if continuation is not None else None)
         published = _publish_cache(
             profile_id, profile, cache_generation, cache_epoch,
-            refresh_revision, result)
+            refresh_revision, result,
+            **({"pipeline_snapshot": atomic_snapshot} if atomic_snapshot is not None else {}))
         if not published:
             return read_cached(profile_id, series)
         # Raw trend history records only observations that won the same CAS as
         # the full cache. A rejected/stale writer must not poison later charts.
         lease = getattr(_scan_lease_context, "lease", None)
-        saved_snapshot = db.add_pipeline_snapshot(
+        saved_snapshot = True if continuation is not None else db.add_pipeline_snapshot(
             profile_id, profile["repository"], snapshot, now,
-            lease_guard=({"scope": lease.scope, "token": lease.token}
+            lease_guard=(lease.guard
                          if lease is not None else None),
         )
         if lease is not None and saved_snapshot is None:
@@ -5338,15 +6214,23 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
                 _reconcile_adaptive_cadence(
                     item, matching, backlog,
                     publication_guard=publication_guard)
-        return _refresh_local_state(
+        data = _refresh_local_state(
             result, profile, series, source="live",
             generated_at=float(result["generated_at"]), entry_epoch=cache_epoch,
             entry_revision=refresh_revision, current_epoch=_cache_epoch(),
         )
+        if profile_still_current:
+            from . import fix_source_wait, merge_pre_intent_wait
+            fix_source_wait.wake(profile_id, profile, data, series)
+            if any(merge_pre_intent_wait.enabled(q, profile) for q in profile.get("queues", [])):
+                merge_pre_intent_wait.wake(profile_id, profile, data)
+        return data
 
 
 def analyze(profile_id: str, series: list[dict], *, use_cache: bool = True,
-            refresh_diagnostics: bool = False) -> dict:
+            refresh_diagnostics: bool = False, reuse_fresh: bool = False,
+            snapshot_queue_id: str | None = None, minimum_remaining_seconds: int = 0,
+            dispatch_task=None) -> dict:
     """Read cached insights or run one budgeted, cross-process live scan."""
     if use_cache:
         return read_cached(profile_id, series)
@@ -5356,35 +6240,50 @@ def analyze(profile_id: str, series: list[dict], *, use_cache: bool = True,
     if db.is_paused():
         return _paused_cached(profile_id, series)
     profile = profiles[profile_id]
+
+    def blocked(decision):
+        result = _budget_blocked_cached(profile_id, profile, series, decision)
+        if (dispatch_task is not None and decision.get("budget_route") == "insights"
+                and decision.get("defer_until")):
+            gate = _budget_defer_route(decision, profile_id, profile, {"id": snapshot_queue_id},
+                                       mode="skill", phase="required_source")
+            # Keep the existing publication handoff for a busy scan. For a
+            # quota refusal use its real reset or the exact reservation revision.
+            if decision["state"] == "low" or (gate.get("budget_wait_scope")
+                    and decision["state"] != "scan_in_progress"):
+                result["_dispatch_budget_gate"] = gate
+        return result
+
     with _github_scan_admission(
             profile, f"pipeline insights {profile_id}",
-            profile_id=profile_id, budget_route="insights") as admission:
+            profile_id=profile_id, budget_route="insights",
+            **({"task": dispatch_task} if dispatch_task is not None else {})) as admission:
         if not admission.get("allowed"):
-            return _budget_blocked_cached(
-                profile_id, profile, series, admission)
+            return blocked(admission)
         try:
             result = _analyze_without_budget(
                 profile_id, series, use_cache=False,
-                refresh_diagnostics=refresh_diagnostics)
+                refresh_diagnostics=refresh_diagnostics,
+                **({"reuse_fresh": True, "snapshot_queue_id": snapshot_queue_id} if reuse_fresh else {}),
+                **({"minimum_remaining_seconds": minimum_remaining_seconds} if minimum_remaining_seconds else {}))
             _ensure_github_scan_lease(renew=True)
         except _GitHubScanLeaseFailure as exc:
-            return _budget_blocked_cached(
-                profile_id, profile, series,
-                _replace_admission_with_lease_failure(
-                    admission, profile, exc))
+            return blocked(_replace_admission_with_lease_failure(admission, profile, exc))
+        except _GitHubSearchBudgetDenied as exc:
+            return blocked(exc.decision)
         except _GitHubRateLimitUnavailable as exc:
-            return _budget_blocked_cached(
-                profile_id, profile, series,
-                _replace_admission_with_rate_limit_failure(
-                    admission, profile, exc))
+            return blocked(_replace_admission_with_rate_limit_failure(admission, profile, exc))
     if admission.get("enabled"):
         result["github_budget"] = _public_budget_decision(admission)
     cache = result.get("cache")
-    if isinstance(cache, dict) and cache.get("refresh_blocked") != "worker_paused":
+    if (admission.get("allowed") and isinstance(cache, dict)
+            and cache.get("refresh_blocked") != "worker_paused"):
         cache.pop("refresh_blocked", None)
         cache.pop("refresh_blocked_reason", None)
         cache.pop("refresh_deferred_until", None)
         cache.pop("refresh_budget", None)
+    if (profile.get("github_budget") or {}).get("source_cost_protocol")=="source-graphql-cost-v1":
+        result=_with_persisted_refresh_status(result,profile_id,profile)
     return _with_live_github_budget_state(result, profile)
 
 
@@ -6091,12 +6990,14 @@ def _routing_markdown_text(value):
     return re.sub(r"([\\`*_{}\[\]()#+\-.!|>~])", r"\\\1", text)
 
 
-def sample_active_profiles(series: list[dict]) -> dict[str, str]:
+def sample_active_profiles(series: list[dict], *, profile_ids=None) -> dict[str, str]:
     """Refresh every configured pipeline that has a matching live series."""
     if db.is_paused():
         return {}
     outcomes = {}
     for profile_id, profile in _profiles().items():
+        if profile_ids is not None and profile_id not in profile_ids:
+            continue
         if not _profile_active(profile, series):
             continue
         try:
@@ -6104,8 +7005,14 @@ def sample_active_profiles(series: list[dict]) -> dict[str, str]:
             if (profile.get("github_budget") or {}).get("essential_snapshot_headroom") is True:
                 candidate = read_cached(profile_id, series)
                 cache = candidate.get("cache") or {}
+                from .pipeline_sampling import refresh_ahead_seconds
+                lead = refresh_ahead_seconds(profile)
+                age = cache.get("age_seconds")
+                early_due = bool(lead) and (
+                    not isinstance(age, (int, float)) or isinstance(age, bool)
+                    or not math.isfinite(age) or age >= _CACHE_TTL_SECONDS - lead)
                 if (cache.get("complete") is True and cache.get("stale") is False
-                        and not cache.get("refresh_blocked")):
+                        and not cache.get("refresh_blocked") and not early_due):
                     data = candidate
             if data is None:
                 data = analyze(profile_id, series, use_cache=False)

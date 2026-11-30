@@ -219,3 +219,29 @@ def test_attestation_rejects_wrong_execution_binding(replay, monkeypatch, capsys
     if binding == "tampered": token = ("A" if token[0] != "A" else "B") + token[1:]
     with pytest.raises(pp.PipelineError):
         progress.VerifiedProgress(token, **arguments)
+
+
+def test_draft_history_reads_use_the_target_and_share_the_progress_budget():
+    from promptpilot.review_routing_draft_edits import QUERY
+
+    class Backend:
+        def json(self, *args, input_value):
+            assert args == ("api", "graphql", "--input", "-")
+            return input_value
+
+    reader = progress._ReadOnly(Backend(), "owner/repo", 42)
+    args = ("api", "graphql", "--input", "-")
+    variables = {"owner": "owner", "name": "repo", "number": 42, "cursor": None}
+    payload = {"query": QUERY, "variables": variables}
+    for changed in (
+        dict(payload, query="mutation { changed }"),
+        dict(payload, variables=dict(variables, name="different")),
+        dict(payload, variables=dict(variables, number=43)),
+    ):
+        with pytest.raises(pp.PipelineError, match="unexpected draft history"):
+            reader.json(*args, input_value=changed)
+    assert reader.reads == 0
+    reader.reads = progress.MAX_READS - 1
+    assert reader.json(*args, input_value=payload) == payload
+    with pytest.raises(pp.PipelineError, match="read bound exceeded"):
+        reader.json(*args, input_value=payload)
