@@ -95,12 +95,13 @@ def pending_merge(task, profile_id, profile, queue):
                 JOIN tasks t ON t.id=w.task_id AND t.series_id=w.series_id
                 JOIN task_series s ON s.id=t.series_id
                 WHERE t.id=? AND t.series_id=? AND t.status='running' AND t.started_at=?
-                AND s.ended_at IS NULL AND NOT s.paused AND w.profile_hash=? AND m.expires_at>?
-                AND t.next_run_at IS NULL AND t.budget_wait_scope IS NULL
+                AND s.ended_at IS NULL AND NOT s.paused AND w.profile_hash=?
+                AND t.next_run_at IS NULL
                 AND t.merge_checkpoint_gate IS NULL AND t.retry_count=0
                 AND t.session_id IS NULL AND t.herdr_pane IS NULL""",
-                (task.id, task.series_id, db._attempt_iso(task.started_at), pi._profile_fingerprint(profile),
-                 time.time())).fetchone()
+                (task.id, task.series_id, db._attempt_iso(task.started_at), pi._profile_fingerprint(profile))).fetchone()
+    if row and row["budget_wait_scope"] and row["budget_wait_scope"] != (pi._github_budget_policy(profile) or {}).get("lease_scope"):
+        return None
     if (row and _execution(row) == row["execution"] and task.priority == row["priority"]
             and task_execution_fingerprint(task) == task_execution_fingerprint(row)):
         try:
@@ -112,6 +113,18 @@ def pending_merge(task, profile_id, profile, queue):
 
 def _execution(row):
     return f"{task_execution_fingerprint(row)}:{row['priority']}"
+
+
+def retain_merge_budget_wait(conn, task_id, reason):
+    """Keep the target for a new election. Budget admission owns the next turn."""
+    changed = conn.execute("""UPDATE pipeline_merge_source_waits SET ready_guard=NULL WHERE task_id=?
+                           AND EXISTS (SELECT 1 FROM tasks WHERE id=? AND status='pending'
+                           AND budget_wait_scope IS NOT NULL AND next_run_at IS NULL
+                           AND merge_checkpoint_gate IS NULL AND retry_count=0
+                           AND session_id IS NULL AND herdr_pane IS NULL)""", (task_id, task_id)).rowcount
+    if changed:
+        conn.execute("UPDATE pipeline_fix_source_waits SET ready_guard=NULL,reason=? WHERE task_id=?", (reason, task_id))
+    return bool(changed)
 
 
 def record(conn, task_id, hint, reason):
@@ -253,16 +266,18 @@ def _wake(profile_id, profile, data, series, *, merge=False):
         return None
     with db._connect(immediate=True) as conn:
         now = db._now()
+        # Expiry limits the old claim preference. A newer publication can
+        # independently confirm the same waiting occurrence after a busy slot.
         rows = conn.execute("""SELECT t.*,w.execution,m.target FROM pipeline_fix_source_waits w
                               LEFT JOIN pipeline_merge_source_waits m ON m.task_id=w.task_id
                               JOIN tasks t ON t.id=w.task_id AND t.series_id=w.series_id
                               JOIN task_series s ON s.id=t.series_id
-                              WHERE (m.task_id IS NOT NULL)=? AND (m.expires_at IS NULL OR m.expires_at>?)
+                              WHERE (m.task_id IS NOT NULL)=?
                               AND w.series_id=? AND w.profile_hash=? AND w.seen_revision<? AND w.seen_epoch<=?
                               AND t.status='pending' AND t.error=w.reason AND t.budget_wait_scope IS NULL
                               AND NOT s.paused AND s.ended_at IS NULL AND (t.next_run_at IS NULL OR t.next_run_at<=?)
                               ORDER BY w.waiting_since,t.priority,t.id""",
-                            (merge, time.time(), series_ids[0], guard["profile_hash"], guard["revision"],
+                            (merge, series_ids[0], guard["profile_hash"], guard["revision"],
                              guard["epoch"], now)).fetchall()
         if not rows:
             return None

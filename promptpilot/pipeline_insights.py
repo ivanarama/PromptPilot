@@ -6257,10 +6257,10 @@ def analyze(profile_id: str, series: list[dict], *, use_cache: bool = True,
                 and decision.get("defer_until")):
             gate = _budget_defer_route(decision, profile_id, profile, {"id": snapshot_queue_id},
                                        mode="skill", phase="required_source")
-            # Keep the existing publication handoff for a busy scan. For a
-            # quota refusal use its real reset or the exact reservation revision.
+            # FIX waits for publication on a busy scan. A deferred MERGE
+            # retains its selected target while the real budget waiter owns its turn.
             if decision["state"] == "low" or (gate.get("budget_wait_scope")
-                    and decision["state"] != "scan_in_progress"):
+                    and (decision["state"] != "scan_in_progress" or snapshot_queue_id == "merge")):
                 result["_dispatch_budget_gate"] = gate
         return result
 
