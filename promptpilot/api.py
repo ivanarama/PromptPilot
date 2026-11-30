@@ -17,15 +17,20 @@ from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Path as PathParam, Query, UploadFile
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 import re as _re
 
 from . import db, epf_tools, flows, workflows
-from . import pipeline_insights
+from . import pipeline_insights, task_sources, external_inbox
+from . import task_feed, task_feed_visibility
+from . import task_source_settings
+from . import agent_admin, agent_mcp
 from .config import ALLOWED_HOSTS, ALLOWED_ORIGINS, API_TOKEN, DB_DIR, DEFAULT_CLI, EFFORT_LEVELS, PIPELINE_SNAPSHOT_INTERVAL, get_provider_models, get_skills, load_providers, mask_secret_value, provider_available, RIGHTS_LEVELS, rights_supported, save_catalog_provider, PROJECTS_ROOT
 from .provider_catalog import CATALOG, catalog_entry, slugify, build_provider_entry
 from .models import (
@@ -52,6 +57,7 @@ from .models import (
     WorkflowDispatchResult,
     WorkflowGateDecision,
     WorkflowGateRecovery,
+    WorkflowReviewRetry,
     WorkflowHistoryImport,
     WorkflowHumanInput,
     WorkflowElicitationAnswer,
@@ -121,6 +127,24 @@ app = FastAPI(title="PromptPilot", version="0.1.0", lifespan=_lifespan)
 
 app.include_router(workorder_router)
 app.include_router(scope_delivery_router)
+app.include_router(external_inbox.router)
+app.include_router(agent_admin.router)
+app.include_router(agent_mcp.router)
+
+
+@app.exception_handler(RequestValidationError)
+async def _source_settings_validation_error(request, exc):
+    # Pydantic's normal details may echo a write-only token from request input.
+    path = request.url.path
+    if path == "/api/task-sources" or path.startswith("/api/task-sources/"):
+        return JSONResponse(status_code=422, content={
+            "detail": "Неверные параметры источника. Проверьте название, адрес и авторизацию.",
+        })
+    if path == "/api/agent-control" or path.startswith("/api/agent-control/"):
+        return JSONResponse(status_code=422, content={
+            "detail": "Неверные настройки проекта или подключения агента.",
+        })
+    return await request_validation_exception_handler(request, exc)
 
 
 _SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
@@ -225,6 +249,13 @@ async def _auth(request, call_next):
     if request.method not in _SAFE_METHODS:
         if request.headers.get("sec-fetch-site") == "cross-site":
             return Response(status_code=403, content="cross-site request refused")
+    if request.url.path == agent_mcp.MCP_PATH:
+        # Only this exact endpoint accepts scoped creator credentials. Its
+        # router authenticates and rechecks project grants. Ordinary REST
+        # mutations still require the administrator's independent token.
+        if not agent_mcp._origin_allowed(request):
+            return Response(status_code=403, content="Origin is not allowed")
+        return await call_next(request)
     if not API_TOKEN:
         host = request.headers.get("host", "")
         if not _trusted_host(host):
@@ -268,6 +299,12 @@ else:
 # for the lifetime of the server; a broken package now also fails at startup
 # instead of surfacing only when somebody opens the dashboard.
 _INDEX_HTML = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+_TASK_FEED_JS = (STATIC_DIR / "task-feed.js").read_text(encoding="utf-8")
+_TASK_SOURCE_SETTINGS_JS = (STATIC_DIR / "task-source-settings.js").read_text(encoding="utf-8")
+_AGENT_CONNECTIONS_JS = (STATIC_DIR / "agent-connections.js").read_text(encoding="utf-8")
+_AGENT_CONNECTIONS_CSS = (STATIC_DIR / "agent-connections.css").read_text(encoding="utf-8")
+_WORKFLOW_PROGRESS_JS = (STATIC_DIR / "workflow-progress.js").read_text(encoding="utf-8")
+_WORKFLOW_PROGRESS_CSS = (STATIC_DIR / "workflow-progress.css").read_text(encoding="utf-8")
 
 
 # --- API ---
@@ -338,6 +375,185 @@ def _attach_workflow_attribution(tasks: list, *, queue_details: bool = True) -> 
             task.queue_position = info["queue_position"]
             task.wait_reason = info["wait_reason"]
     return tasks
+
+
+def _feed_external_activity(items):
+    """Decorate local business rows with observed transport facts, not execution claims."""
+    by_workflow = {}
+    for activity in external_inbox.client_activity():
+        by_workflow[activity["workflow_id"]] = activity
+    for item in items:
+        if item["kind"] != "workflow" or item["source_id"] != "local":
+            continue
+        activity = by_workflow.get(item["object_id"])
+        if activity is None:
+            continue
+        exact = (activity.get("assignment_current") is True
+                 and activity.get("expected_version") == item.get("workflow", {}).get("state_version"))
+        configured = item.get("external_execution")
+        if not exact and (configured is not None or activity["state"] != "submitted"):
+            continue
+        info = {"client_id": activity["client_id"], "client_label": activity["client_id"],
+                "state": activity["state"], "run_id": activity["run_id"],
+                "last_seen_at": activity.get("last_signal_at"),
+                "execution_observed": False, "historical": not exact}
+        info["status_label"] = {
+            "claimed": "Приложение получило задание. Сигнал не доказывает активную работу модели.",
+            "submitted": "Результат передан в процесс. Проверки и приёмка учитываются отдельно.",
+            "submitting": "Передача результата ещё не подтверждена.",
+            "unknown": "Исход сдачи требует сверки. Повторная выдача остановлена.",
+        }.get(activity["state"], "Состояние подключения требует уточнения.")
+        if not exact:
+            info["status_label"] = "Последняя подтверждённая сдача внешнего исполнителя."
+        if exact and activity["state"] == "claimed" and item["status"] == "blocked":
+            item.update(status="active", status_label="Задание получено",
+                        status_reason="Внешнее приложение подтвердило получение текущего задания.")
+        if exact and activity["state"] == "unknown":
+            item.update(status="needs_attention", status_label="Требуется сверка сдачи",
+                        status_reason="Исход отправки неизвестен. Повторная выдача остановлена до сверки.")
+        item["external_execution"] = info
+
+
+class TaskSourceDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: str = Field(min_length=1, max_length=64)
+
+
+class TaskSourceProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source_id: str | None = Field(default=None, min_length=1, max_length=48)
+    draft: task_source_settings.SourceDraft | None = None
+
+
+@app.get("/api/task-sources")
+def api_task_source_settings():
+    try:
+        return task_source_settings.get_settings()
+    except task_source_settings.SettingsError as exc:
+        raise HTTPException(exc.status_code, exc.message) from None
+
+
+@app.post("/api/task-sources/probe")
+def api_task_source_probe(request: TaskSourceProbeRequest):
+    if (request.source_id is None) == (request.draft is None):
+        raise HTTPException(400, "Выберите сохранённый источник или укажите настройки подключения")
+    try:
+        return task_source_settings.probe_source(source_id=request.source_id, draft=request.draft)
+    except task_source_settings.SettingsError as exc:
+        raise HTTPException(exc.status_code, exc.message) from None
+
+
+@app.put("/api/task-sources/{source_id}")
+def api_task_source_save(source_id: str, request: task_source_settings.SourceUpdate):
+    if source_id != request.id:
+        raise HTTPException(400, "Идентификатор источника не совпадает")
+    try:
+        return task_source_settings.upsert_source(source_id, request)
+    except task_source_settings.SettingsError as exc:
+        raise HTTPException(exc.status_code, exc.message) from None
+
+
+@app.delete("/api/task-sources/{source_id}")
+def api_task_source_delete(source_id: str, request: TaskSourceDeleteRequest):
+    try:
+        return task_source_settings.delete_source(source_id, request.revision)
+    except task_source_settings.SettingsError as exc:
+        raise HTTPException(exc.status_code, exc.message) from None
+
+
+@app.get("/api/task-feed")
+def api_task_feed(
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    status: Optional[task_feed.FeedStatus] = None,
+    kind: Optional[task_feed.FeedKind] = None,
+    q: Optional[str] = Query(default=None, max_length=200),
+    local_only: bool = False,
+    include_hidden: bool = False,
+    source_id: Optional[str] = Query(default=None, min_length=1, max_length=64,
+                                     pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$"),
+):
+    # local_only is also the federation recursion boundary for upgraded peers.
+    try:
+        items = task_feed.list_local_items()
+        _feed_external_activity(items)
+    except task_feed.FeedUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    sources = [task_feed.local_source()]
+    errors = []
+    if not local_only:
+        remote = task_sources.list_source_items()
+        items.extend(remote["items"])
+        sources.extend(remote["sources"])
+        errors = remote["errors"]
+        # Preferences belong to this dashboard. Peer exports retain every item.
+        try:
+            items = task_feed_visibility.apply(items, include_hidden=include_hidden)
+        except task_feed.FeedUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
+    if source_id:
+        if source_id not in {source["id"] for source in sources}:
+            raise HTTPException(404, "Источник не зарегистрирован")
+        items = [item for item in items if item["source_id"] == source_id]
+    selected = task_feed.paginate_items(
+        items, limit=limit, offset=offset, status=status, kind=kind, q=q)
+    counted = [item for item in items if (kind is None or item["kind"] == kind)
+               and (not q or q.casefold().strip() in
+                    (item["title"] + " " + item["objective"]).casefold())]
+    counts = {state: sum(item["status"] == state for item in counted)
+              for state in task_feed.STATUSES}
+    return {**selected, "sources": sources, "errors": errors, "counts": counts}
+
+
+class FeedVisibilityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    hidden: bool
+
+
+@app.put("/api/task-feed/{source_id}/{kind}/{object_id}/visibility")
+def api_task_feed_visibility(
+    request: FeedVisibilityRequest,
+    source_id: str = PathParam(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"),
+    kind: task_feed.FeedKind = PathParam(),
+    object_id: str = PathParam(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"),
+):
+    # Only a local preference write; never forwards a mutation to a source.
+    task_feed_visibility.set_hidden(source_id, kind, object_id, request.hidden)
+    return {"ok": True, "hidden": request.hidden}
+
+
+@app.get("/api/task-feed/local/{kind}/{object_id}")
+def api_task_feed_detail(kind: task_feed.FeedKind, object_id: str):
+    try:
+        detail = task_feed.get_detail(kind, object_id)
+        if kind == "workflow":
+            _feed_external_activity([detail["item"]])
+            detail["external_execution"] = detail["item"].get("external_execution")
+            detail["external_result"] = external_inbox.client_result(object_id)
+        return detail
+    except task_feed.ItemNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except task_feed.FeedUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@app.get("/api/task-feed/{source_id}/{kind}/{object_id}")
+def api_task_feed_source_detail(source_id: str, kind: task_feed.FeedKind,
+                                object_id: str):
+    if source_id == "local":
+        return api_task_feed_detail(kind, object_id)
+    if kind == "task":
+        if len(object_id) > 19 or not object_id.isascii() or not object_id.isdecimal():
+            raise HTTPException(404, "Задача источника не найдена")
+        object_id = int(object_id)
+        if object_id < 1 or object_id > 2**63 - 1:
+            raise HTTPException(404, "Задача источника не найдена")
+    detail = task_sources.get_source_detail(source_id, kind, object_id)
+    if detail.get("item") is None:
+        error = detail.get("error", {})
+        code = 404 if error.get("code") in {"source_not_found", "not_found"} else 503
+        raise HTTPException(code, error.get("message", "Источник временно недоступен"))
+    return detail
 
 
 @app.get("/api/tasks")
@@ -887,6 +1103,17 @@ def api_get_workflow(workflow_id: str):
     return workflow
 
 
+@app.get("/api/workflows/{workflow_id}/progress")
+def api_workflow_progress(workflow_id: str):
+    from . import workflow_progress
+    try:
+        return workflow_progress.get_progress(workflow_id)
+    except workflow_progress.ProgressNotFound:
+        raise HTTPException(404, "Workflow not found") from None
+    except workflow_progress.ProgressUnavailable:
+        raise HTTPException(503, "Workflow progress is unavailable") from None
+
+
 @app.patch("/api/workflows/{workflow_id}", response_model=WorkflowInDB)
 def api_update_workflow(workflow_id: str, update: WorkflowUpdate):
     try:
@@ -1259,6 +1486,14 @@ def api_workflow_elicitation(workflow_id: str):
 def api_workflow_elicitation_answer(workflow_id: str, action: WorkflowElicitationAnswer):
     from . import workflow_elicitation
     return _workflow_action(workflow_elicitation.answer, workflow_id, action)
+
+
+@app.post("/api/workflows/{workflow_id}/review-retry", response_model=WorkflowInDB)
+def api_workflow_review_retry(workflow_id: str, action: WorkflowReviewRetry):
+    from . import workflow_review_recovery
+    result = _workflow_action(workflow_review_recovery.retry, workflow_id,
+                              action.expected_version, action.reason)
+    return workflows.advance_workflow(result.id)
 
 
 @app.post(
@@ -2196,6 +2431,42 @@ def api_flow_create_item(name: str, body: FlowItemRequest):
 
 # --- Frontend ---
 
+@app.get("/assets/task-feed.js")
+def task_feed_script():
+    return Response(content=_TASK_FEED_JS, media_type="application/javascript",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/assets/task-source-settings.js")
+def task_source_settings_script():
+    return Response(content=_TASK_SOURCE_SETTINGS_JS, media_type="application/javascript",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/assets/agent-connections.js")
+def agent_connections_script():
+    return Response(content=_AGENT_CONNECTIONS_JS, media_type="application/javascript",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/assets/agent-connections.css")
+def agent_connections_style():
+    return Response(content=_AGENT_CONNECTIONS_CSS, media_type="text/css",
+                    headers={"Cache-Control": "no-store"})
+
+
 @app.get("/")
 def index():
     return Response(content=_INDEX_HTML, media_type="text/html")
+
+
+@app.get("/assets/workflow-progress.js")
+def workflow_progress_script():
+    return Response(content=_WORKFLOW_PROGRESS_JS, media_type="application/javascript",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/assets/workflow-progress.css")
+def workflow_progress_style():
+    return Response(content=_WORKFLOW_PROGRESS_CSS, media_type="text/css",
+                    headers={"Cache-Control": "no-store"})
