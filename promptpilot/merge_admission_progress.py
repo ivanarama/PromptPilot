@@ -115,14 +115,28 @@ class VerifiedProgress:
 
 
 class _ReadOnly:
-    def __init__(self, gh):
+    def __init__(self, gh, repository, number):
         self.gh, self.reads = gh, 0
+        self.owner, self.repo = repository.split("/", 1)
+        self.number = number
 
     def _count(self):
         self.reads += 1
         _need(self.reads <= MAX_READS, "read bound exceeded")
 
     def json(self, *args, input_value=None):
+        if args == ("api", "graphql", "--input", "-"):
+            from .review_routing_draft_edits import QUERY
+            _need(isinstance(input_value, dict) and set(input_value) == {"query", "variables"}
+                  and input_value["query"] == QUERY, "unexpected draft history query")
+            variables = input_value["variables"]
+            _need(isinstance(variables, dict) and set(variables) == {"owner", "name", "number", "cursor"}
+                  and variables["owner"] == self.owner and variables["name"] == self.repo
+                  and type(variables["number"]) is int and variables["number"] == self.number
+                  and (variables["cursor"] is None or isinstance(variables["cursor"], str)),
+                  "unexpected draft history target")
+            self._count()
+            return self.gh.json(*args, input_value=input_value)
         _need(input_value is None and args and args[0] == "api"
               and len(args) == 2 and not args[1].startswith("-"), "non-read request refused")
         self._count()
@@ -149,7 +163,7 @@ def _observe(gh, config, config_path, number, head):
     _need(config["base_branch"] == "main" and config.get("required_checks"),
           "v1 requires main and explicit required checks")
     key = pp.pipeline_lease_key(create=False)  # Inspection must never bootstrap a signing key.
-    reader = _ReadOnly(gh)
+    reader = _ReadOnly(gh, config["repository"], number)
     _need(reader.json("api", "user").get("login") == config["trusted_account"], "wrong GitHub actor")
     snapshot = pp.stable_timeline(reader, config, number)
     pp.validate_common(snapshot, config, {"head": head})
