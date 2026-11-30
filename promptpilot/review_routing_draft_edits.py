@@ -36,7 +36,7 @@ _COMMENT = ("id", "fullDatabaseId", "createdAt", "lastEditedAt", "author", "body
 _EVENTS = {
     "IssueComment", "ReadyForReviewEvent", "PullRequestCommit", "PullRequestReview",
     "LabeledEvent", "UnlabeledEvent", "MergedEvent", "HeadRefDeletedEvent",
-    "ReviewRequestedEvent", "ReviewRequestRemovedEvent",
+    "ReviewRequestedEvent", "ReviewRequestRemovedEvent", "CrossReferencedEvent",
 }
 _PROTOCOL = re.compile(r"<!--|\bpp[:\-]|\b(?:reviewed-sha|outcome-label):", re.I)
 

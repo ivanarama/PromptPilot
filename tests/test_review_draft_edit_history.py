@@ -53,7 +53,11 @@ class HistoryPeer:
         self.comment["userContentEdits"] = self.edits
         self.ready = edge("ready-cursor", "ReadyForReviewEvent", id="ready-node",
                           createdAt=READY, actor={"login": "owner"})
-        self.events = [comment, self.ready]
+        self.events = [
+            edge("initial-commit", "PullRequestCommit", id="commit-node"), comment, self.ready,
+            edge("reference", "CrossReferencedEvent", id="ref-node"),
+        ]
+        self.state = "OPEN"
         self.change_observation = lambda _: None
         self.reads = 0
 
@@ -65,7 +69,7 @@ class HistoryPeer:
             item["node"].pop("userContentEdits", None)
         events.append(edge("anchor", "PullRequestCommit", id="head-commit", commit={"oid": HEAD}))
         pr = {"headRefOid": HEAD, "baseRefOid": "b" * 40, "baseRefName": "main",
-              "state": "OPEN", "isDraft": False,
+              "state": self.state, "isDraft": False,
               "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}},
               "timelineItems": {"pageInfo": {"hasNextPage": False}, "edges": events,
                                 "updatedAt": READY}}
@@ -74,13 +78,18 @@ class HistoryPeer:
     def json(self, *args, input_value):
         assert args == ("api", "graphql", "--input", "-")
         assert "PreReadyEditHistory" in input_value["query"] and "userContentEdits" in input_value["query"]
-        assert input_value["variables"] == {"owner": "owner", "name": "repo", "number": PR, "cursor": None}
+        variables = input_value["variables"]
+        assert (variables["owner"], variables["name"], variables["number"]) == ("owner", "repo", PR)
         self.reads += 1
-        events = copy.deepcopy(self.events)
+        offset = 0 if variables["cursor"] is None else next(
+            i + 1 for i, item in enumerate(self.events) if item["cursor"] == variables["cursor"]
+        )
+        events = copy.deepcopy(self.events[offset:offset + 100])
         pr = {"id": "PR-42", "number": PR, "createdAt": "2026-11-23T08:08:56Z",
-              "headRefOid": HEAD, "state": "OPEN", "isDraft": False,
-              "timelineItems": {"totalCount": len(events), "edges": events,
-                                "pageInfo": {"hasNextPage": False, "endCursor": events[-1]["cursor"]}}}
+              "headRefOid": HEAD, "state": self.state, "isDraft": False,
+              "timelineItems": {"totalCount": len(self.events), "edges": events,
+                                "pageInfo": {"hasNextPage": offset + len(events) < len(self.events),
+                                             "endCursor": events[-1]["cursor"]}}}
         self.change_observation(pr)
         return {"data": {"repository": {"nameWithOwner": "owner/repo", "pullRequest": pr}}}
 
@@ -95,9 +104,10 @@ def peer(tmp_path, monkeypatch):
     return HistoryPeer()
 
 
-def test_test_build_retargeted_in_draft_reaches_independent_content_review(peer):
+def test_draft_build_reference_edit_reaches_independent_content_review(peer):
     selected = pp.next_review(peer, CONFIG)
-    assert (selected["action"], selected["target"]["number"]) == ("audit", PR)
+    assert selected["action"] == "audit", selected
+    assert selected["target"]["number"] == PR
     require_legacy(peer, CONFIG, PR)
     assert peer.reads >= 4  # Admission and the downstream fence each read stable edit evidence.
 
@@ -127,7 +137,7 @@ def test_draft_edit_never_hides_unknown_or_substantive_history(peer, field, valu
 
 @pytest.mark.parametrize("fault", [
     "latest-body-mismatch", "missing-revision", "truncated-revisions",
-    "late-edit", "edit-at-ready", "bad-timestamp", "no-ready", "draft-cycle", "deleted-comment",
+    "late-edit", "edit-at-ready", "bad-timestamp", "no-ready", "draft-cycle", "deleted-comment", "unknown-event",
     "different-head", "different-comment", "unstable-read", "truncated-timeline",
 ])
 def test_only_complete_matching_evidence_from_the_original_draft_is_usable(peer, fault):
@@ -146,17 +156,34 @@ def test_only_complete_matching_evidence_from_the_original_draft_is_usable(peer,
         peer.events.insert(0, edge("back", "ConvertToDraftEvent", id="back", createdAt=CREATED))
     elif fault == "deleted-comment":
         peer.events.append(edge("deleted", "CommentDeletedEvent", id="deleted", createdAt=READY))
+    elif fault == "unknown-event":
+        peer.events.append(edge("unknown", "UnknownEvent", id="unknown"))
     elif fault == "different-head":
         peer.change_observation = lambda pr: pr.update(headRefOid="c" * 40)
     elif fault == "different-comment":
-        peer.change_observation = lambda pr: pr["timelineItems"]["edges"][0]["node"].update(id="swapped")
+        peer.change_observation = lambda pr: pr["timelineItems"]["edges"][1]["node"].update(id="swapped")
     elif fault == "unstable-read":
         def change_second_pass(pr):
             if peer.reads % 2 == 0:
-                pr["timelineItems"]["edges"][0]["node"]["userContentEdits"]["nodes"][1]["id"] = "different-id"
+                pr["timelineItems"]["edges"][1]["node"]["userContentEdits"]["nodes"][1]["id"] = "different-id"
         peer.change_observation = change_second_pass
     elif fault == "truncated-timeline":
         peer.change_observation = lambda pr: pr["timelineItems"].update(totalCount=12)
+    assert_fenced(peer)
+
+
+def test_two_pages_of_complete_history_preserve_the_downstream_merged_fence(peer):
+    peer.state = "MERGED"
+    peer.events[:0] = [edge(f"cursor-{i}", "PullRequestCommit", id=f"commit-{i}") for i in range(100)]
+    require_legacy(peer, CONFIG, PR)
+    assert peer.reads == 4
+
+
+def test_protocol_markers_in_unchanged_prose_cannot_qualify_as_a_build_edit(peer):
+    hint = "\nreviewed-sha: " + HEAD
+    peer.comment["body"] += hint
+    for version in peer.revisions:
+        version["diff"] += hint
     assert_fenced(peer)
 
 
@@ -165,6 +192,7 @@ def test_real_local_typed_journal_keeps_priority_over_proven_build_links(peer):
     Journal(journal_directory(CONFIG)).prepare(owner=record["owner"], phase="publication",
                                                repository="owner/repo", number=PR, body=render(record))
     assert_fenced(peer)
+
 
 def test_draft_build_correction_remains_provable_after_a_later_ordinary_comment(peer):
     later = trusted_comment("more", 7168918625, "Test build on Windows passed.")
