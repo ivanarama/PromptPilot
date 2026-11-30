@@ -198,6 +198,17 @@ def test_missing_copy_of_historical_candidate_is_not_a_measured_wait(
     assert observer(f, monkeypatch, capsys)["state"] == "refused"
 
 
+def test_history_first_seen_after_a_clean_election_requires_reconciliation(
+        merge_dispatch, monkeypatch, capsys):
+    f = merge_dispatch
+    health = elect(f, monkeypatch, OLD, "integration-merge-recovery")
+    start_attempt(f, monkeypatch, health)
+    health["integration_owner"]["base_sync_candidate"] = reviewed_history()
+    health["merge_executable"] = [deepcopy(health["integration_owner"])]
+    f.data["cache"]["invalidated"] = True
+    assert observer(f, monkeypatch, capsys)["state"] == "refused"
+
+
 @pytest.mark.parametrize(("field", "value"), [
     ("current_head_reviewed", False),
     ("current_head_reviewed", 1),
