@@ -193,5 +193,3 @@ def test_cancellation_before_first_round_does_not_imply_plan_was_approved(waitin
     value = progress.get_progress(workflow.id)
     assert value["current"]["round_no"] == 0
     assert [s["state"] for s in value["steps"]] == ["blocked", "waiting", "waiting", "waiting", "waiting"]
-
-
