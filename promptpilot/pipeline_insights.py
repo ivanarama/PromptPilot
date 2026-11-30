@@ -3705,6 +3705,15 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         pre_intent_resume, waiting = merge_pre_intent_wait.dispatch(task, profile_id, profile, progress_data)
         if waiting is not None:
             return waiting
+    previous_source_target = None
+    if ci_configured and retain_budget and not pending_ci and not pre_intent_resume:
+        from . import fix_source_wait, merge_election_source
+        previous_source_target = fix_source_wait.pending_merge(task, profile_id, profile, queue)
+        if previous_source_target:
+            progress_data, waiting = merge_election_source.prepare(
+                task, profile_id, profile, queue, progress_data, previous_source_target)
+            if waiting is not None:
+                return waiting
     progress = measurements(sys.modules[__name__], task, profile_id, profile, queue, progress_data,
                             working_dir) if progress_scope and not pending_ci else {}
     if progress_scope and unproved_progress_hold(task, progress_data, progress):
@@ -4328,7 +4337,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             # a fresh local publication may also have arrived while next was running.
             source = progress_data
             state = merge_checkpoint.election_source_state(source, profile_id, profile, fallback_lease)
-            if state:
+            if state or previous_source_target:
                 try:
                     source = read_cached(profile_id, db.list_series())
                     source = merge_checkpoint.confirmation_source(source, profile_id, profile, admission)
@@ -4342,7 +4351,8 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                 gate = queue.get("dispatch_gate") or {}
                 if (not progress_releases and isinstance(gate, dict) and gate
                         and (gate.get("require_fresh_snapshot") is True or managed_confirmation)):
-                    return _required_snapshot_defer(profile_id, "merge", state)
+                    from . import merge_election_source
+                    return merge_election_source.defer(profile_id, profile, queue, source, state, fallback_lease["target"])
                 # Keep the provider for legacy queues and a recovery that already
                 # consumed its sole attempt. Only the unusable observer is omitted.
         if bounded_confirmation:
