@@ -95,6 +95,13 @@ CREATE TABLE IF NOT EXISTS pipeline_fix_source_waits (
     reason TEXT NOT NULL,
     ready_guard TEXT
 );
+-- Keep MERGE readiness separate: an older worker must never interpret it as a ready FIX.
+CREATE TABLE IF NOT EXISTS pipeline_merge_source_waits (
+    task_id INTEGER PRIMARY KEY REFERENCES pipeline_fix_source_waits(task_id) ON DELETE CASCADE,
+    target TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    ready_guard TEXT
+);
 CREATE TRIGGER IF NOT EXISTS pipeline_fix_source_wait_finished
 AFTER UPDATE OF status ON tasks WHEN NEW.status NOT IN ('pending','running')
 BEGIN
@@ -1555,7 +1562,9 @@ def get_next_runnable(
         # conflicting ones. Rows are materialised before any UPDATE so claiming
         # one doesn't disturb the iteration.
         source_task_id = fix_source_wait.preferred(conn, now)
-        limit_clause = "" if (busy or order_key_fn is not None or source_task_id is not None
+        merge_task_id = fix_source_wait.preferred_merge(conn, now)
+        has_source_waiter = source_task_id is not None or merge_task_id is not None
+        limit_clause = "" if (busy or order_key_fn is not None or has_source_waiter
                               or fairness_task_id is not None) else " LIMIT 1"
         rows = conn.execute(
             f"""SELECT * FROM tasks
@@ -1577,9 +1586,9 @@ def get_next_runnable(
             if order_key_fn is not None and policy_rank is None:
                 continue
             fairness_rank = 0 if task.id == fairness_task_id else 1
-            source_rank = 0 if task.id == source_task_id else 1
+            source_rank = (task.id != merge_task_id, task.id != source_task_id)
             candidates.append(((fairness_rank, source_rank, policy_rank), position, task))
-        if order_key_fn is not None or fairness_task_id is not None or source_task_id is not None:
+        if order_key_fn is not None or fairness_task_id is not None or has_source_waiter:
             candidates.sort(key=lambda item: (item[0], item[1]))
         for _rank, _position, task in candidates:
             started_at = _now()
@@ -1590,6 +1599,8 @@ def get_next_runnable(
                 (started_at, task.id),
             )
             if cur.rowcount:
+                if task.id == merge_task_id:
+                    conn.execute("UPDATE pipeline_merge_source_waits SET ready_guard=NULL WHERE task_id=?", (task.id,))
                 if task.id == source_task_id:
                     conn.execute("UPDATE pipeline_fix_source_waits SET ready_guard=NULL WHERE task_id=?", (task.id,))
                 return get_task(task.id, conn=conn)
@@ -1825,7 +1836,7 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
                budget_wait_scope: str | None = None,
                budget_wait_revision: int | None = None,
                source_wait: dict | None = None,
-               expected_started_at=None) -> bool:
+               expected_started_at=None, honor_cancel: bool = False) -> bool:
     """Return a claimed task to pending without consuming a retry attempt.
 
     Used by deterministic pipeline dependency gates. This is waiting, not a
@@ -1872,6 +1883,9 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
         if attempt is not None:
             where += " AND started_at = ?"
             values.append(attempt)
+        if honor_cancel:
+            where += " AND NOT EXISTS (SELECT 1 FROM settings WHERE key=? AND value='1')"
+            values.append(f"cancel_task:{task_id}")
         cur = conn.execute(
             """UPDATE tasks SET status = 'pending', scheduled_at = ?,
                       next_run_at = ?, started_at = NULL,
