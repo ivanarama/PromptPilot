@@ -138,26 +138,142 @@ def election(attempt, monkeypatch):
     return states, refused, ready, observer, now
 
 
-@pytest.mark.parametrize("reason", ["rate_snapshot_stale", "rate_window_expired"])
+def running_budget_contention(ready):
+    return 3, {**ready, "state": "wait", "ready": False, "read_only": True,
+               "reason": "quota held by another task", "effective_policy_sha256": "pinned",
+               "decision": {"budget_route": "skill", "state": "budget_in_flight", "allowed": False}}
+
+
+@pytest.mark.parametrize("reason", ["rate_snapshot_stale", "rate_window_expired", "budget_in_flight"])
 def test_new_local_sample_recovers_with_original_deadline(attempt, election, reason):
     states, refused, ready, observer, now = election
     # In FIX 27413 the next ready checkpoint was recorded 24 s after refusal.
-    states.extend([refused(reason)] * 5 + [(0, ready)])
+    pending = running_budget_contention(ready) if reason == "budget_in_flight" else refused(reason)
+    states.extend([pending] * 5 + [(0, ready)])
     assert late.main() == 0
     assert now[0] == 125 and observer.call_args.kwargs["deadline"] == 145
     assert len(list(attempt[0].data_dir.rglob("observe.intent.json"))) == 1
 
 
-def test_exhausted_budget_wait_does_not_open_or_restart_source(attempt, election, capsys):
-    states, refused, _, observer, now = election
-    states.append(refused("rate_window_expired"))
+@pytest.mark.parametrize("reason", ["rate_window_expired", "budget_in_flight"])
+def test_exhausted_budget_wait_does_not_open_or_restart_source(attempt, election, capsys, reason):
+    states, refused, ready, observer, now = election
+    states.append(running_budget_contention(ready) if reason == "budget_in_flight" else refused(reason))
     assert late.main() == 3
     assert json.loads(capsys.readouterr().out) == {
-        "state": "wait", "reason": "rate_window_expired", "publication_authorized": False}
+        "state": "wait", "reason": reason, "publication_authorized": False}
     assert now[0] == 145
     assert late.main() == 2
     assert not list(attempt[0].data_dir.rglob("observe.intent.json"))
     observer.assert_not_called()
+
+
+def quota_reports(prior, reason):
+    source = {**prior["cache"], "source": "durable"}
+    token = {**source["token"], "revision": source["token"]["revision"] + 1}
+    return [
+        dict(profile_id="onebase", repository="ivanarama/onebase", diagnostics={"exit_code": 0}, cache=cache)
+        for cache in ({**source, "refresh_blocked": reason, "refresh_budget": {
+            "budget_route": "insights", "state": reason, "allowed": False}},
+            source, {**source, "token": token})
+    ]
+
+
+@pytest.mark.parametrize("reason", ["fairness_waiter", "budget_in_flight"])
+@pytest.mark.parametrize("recheck", ["ready", "lost-reservation"])
+def test_election_waits_for_new_source_then_rechecks_budget(attempt, election, monkeypatch, capsys, reason, recheck):
+    inst, _, prior, ready = attempt
+    states, refused, _, observer, now = election
+    blocked, identical, new = quota_reports(prior, reason)
+    read = Mock(side_effect=[blocked, identical, new])
+    states.extend([(0, ready), (0, ready) if recheck == "ready" else refused("own_reservation_binding_changed")])
+    budget = Mock(wraps=late.current_budget)
+    monkeypatch.setattr(late, "current_budget", budget)
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    observer.side_effect = lambda *a, **kw: post.observe(*a, **kw, read=read, clock=lambda: now[0], sleep=sleep)
+    assert late.main() == (0 if recheck == "ready" else 2)
+    result = json.loads(capsys.readouterr().out)
+    assert read.call_count == 3 and now[0] == 110
+    assert [call.args[2] for call in budget.call_args_list] == [45, 35]
+    if recheck == "ready":
+        assert result["fresh_snapshot"] == new["cache"]["token"]
+        assert result["publication_authorized"] is False
+    else:
+        assert result == {"state": "refused", "reason": "running FIX budget is unavailable: own_reservation_binding_changed"}
+        assert not list(inst.data_dir.rglob("observe.result.json"))
+
+
+def test_election_quota_wait_expiry_keeps_a_single_observation(attempt, election, capsys):
+    inst, _, prior, ready = attempt
+    states, _, _, observer, now = election
+    states.append((0, ready))
+    blocked, _, _ = quota_reports(prior, "fairness_waiter")
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    observer.side_effect = lambda *a, **kw: post.observe(*a, **kw, read=lambda _: blocked,
+                                                       clock=lambda: now[0], sleep=sleep)
+    assert late.main() == 3
+    first = json.loads(capsys.readouterr().out)
+    assert first["state"] == "wait" and first["reason"] == "fairness_waiter"
+    assert first["fresh_snapshot"] is None and first["publication_authorized"] is False
+    assert 100 < now[0] <= 145
+    now[0] = 100
+    assert late.main() == 3
+    assert json.loads(capsys.readouterr().out) == first
+    assert observer.call_count == 1
+    assert len(list(inst.data_dir.rglob("observe.result.json"))) == 1
+
+
+@pytest.mark.parametrize("mode", ["ordinary-passive", "wrong-route", "contradictory-decision", "checker-failed"])
+def test_only_election_can_wait_on_a_verified_scan_deferral(attempt, mode):
+    inst, source, prior, ready = attempt
+    blocked, _, _ = quota_reports(prior, "fairness_waiter")
+    if mode == "wrong-route":
+        blocked["cache"]["refresh_budget"]["budget_route"] = "skill"
+    if mode == "contradictory-decision":
+        blocked["cache"]["refresh_budget"]["allowed"] = True
+    if mode == "checker-failed":
+        blocked["diagnostics"]["checker_failed"] = True
+    read = Mock(return_value=blocked)
+
+    def observe(*a, **kw):
+        return post.observe(*a, **kw, read=read)
+
+    with pytest.raises(ValueError, match="Source refused|checker failed"):
+        late.observe_once(inst, source, 45, budget=lambda *_: ready, observe=observe,
+                          election_budget=mode != "ordinary-passive")
+    assert read.call_count == 1
+    assert not list(inst.data_dir.rglob("observe.result.json"))
+
+
+def test_post_push_cli_stops_on_the_same_scan_deferral(attempt, monkeypatch, capsys):
+    inst, source, prior, _ = attempt
+    blocked, _, _ = quota_reports(prior, "fairness_waiter")
+    read = Mock(return_value=blocked)
+    observe = post.observe
+    monkeypatch.setattr(post, "observe", lambda *a, **kw: observe(*a, **kw, read=read))
+    monkeypatch.setenv("PP_TASK_ID", str(inst.identity()[0]))
+    monkeypatch.setenv("PP_TASK_STARTED_AT", inst.identity()[1])
+
+    assert post.main(["observe", "--source-receipt", str(source), "--seconds", "45"]) == 2
+    assert capsys.readouterr().err.strip() == "Source refused: fairness_waiter"
+    assert read.call_count == 1
+
+
+def test_child_timeout_stays_inside_requested_limit(attempt, monkeypatch):
+    inst, source, _, ready = attempt
+    inst.config = {"cache_native": {"path": str(source)}, "budget_policy_sha256": "pinned"}
+    inst.profiles_path = source
+    monkeypatch.setattr(late, "time", SimpleNamespace(monotonic=lambda: 490.13274336283183))
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(ready).encode()))
+    monkeypatch.setattr(late.subprocess, "run", run)
+    assert late.current_budget(Mock(), inst) == ready
+    assert run.call_args.kwargs["timeout"] == 30
 
 
 @pytest.mark.parametrize("case", ["denied", "policy", "wrong-start", "strict", "lost-reservation"])

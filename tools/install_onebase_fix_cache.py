@@ -472,8 +472,12 @@ def note(cfg, conf, sign):
                 command(FILES[2]) + " --election-budget --source-receipt FILE --seconds N",
                 "Use the remaining task, lease and observation deadline for N. The recorder reads the "
                 "current running budget locally. An expired rate observation may wait for the sampler "
-                "inside the same window. On state=wait solely for rate_snapshot_stale or rate_window_expired, "
+                "inside the same window. The recorder can also wait when the same running budget check "
+                "reports budget_in_flight. On state=wait for either case, "
                 "save its evidence and finish with 'ИТОГ: ПУСТО — нет допуска: REASON' using the returned reason. "
+                "If the background Source scan reports fairness_waiter or budget_in_flight, the recorder can wait "
+                "within the same deadline for a newer unblocked publication and then checks the budget again. "
+                "On state=wait for either Source reason, save the evidence and use the same closing line. "
                 "This wait belongs to the task and leaves the PR eligible for the next ordinary FIX. "
                 "A separate owner, target, checker or budget refusal keeps its original outcome. "
                 "At prepublication use the ordinary command above without the election option.",
