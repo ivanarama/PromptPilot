@@ -1,9 +1,11 @@
 """A fresh Source can wake one MERGE occurrence; only signed next selects its PR."""
 from datetime import datetime, timedelta, timezone
+import json
+import time
 
 import pytest
 
-from promptpilot import config, fallback_handoff, pipeline_insights as pi, worker
+from promptpilot import config, fallback_handoff, fix_source_wait, pipeline_insights as pi, worker
 from promptpilot.models import TaskCreate
 from tests.source_cost_fixtures import checker_receipt
 from tests.test_fallback_handoff import health
@@ -186,3 +188,168 @@ def test_cancel_requested_before_sql_defer_cannot_create_a_waiter(election, monk
     assert f.db.get_task(f.task.id).status.value == "cancelled"
     publish(f)
     assert f.db.get_next_runnable() is None
+
+
+def expire_preparation_window(monkeypatch):
+    # Advance both the reader and publisher beyond the original preparation window.
+    elapsed = 2 * pi._CACHE_TTL_SECONDS + 1
+    real_time = time.time
+
+    class LaterDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(seconds=elapsed)
+
+    monkeypatch.setattr(time, "time", lambda: real_time() + elapsed)
+    monkeypatch.setattr(pi, "datetime", LaterDateTime)
+
+
+@pytest.mark.parametrize("same_head", [True, False], ids=["same-owner", "replaced-head"])
+def test_only_new_matching_publication_renews_an_expired_merge_wait(election, monkeypatch, same_head):
+    f = election
+    first_wait(f)
+    first = publish(f)
+    token = first["cache"]["token"]
+    expire_preparation_window(monkeypatch)
+    assert pi.read_cached("onebase", f.db.list_series())["cache"]["stale"]
+    assert fix_source_wait.wake_cached("onebase") is None
+
+    def ordinary_work_first(task):
+        return int(task.id == f.task.id)
+
+    competitor = f.db.create_task(TaskCreate(prompt="ordinary reviewer"))
+    assert f.db.get_next_runnable(order_key_fn=ordinary_work_first).id == competitor.id
+    assert f.db.get_task(f.task.id).status.value == "pending"
+    f.db.mark_completed(competitor.id, "review complete")
+    if not same_head:
+        f.health["integration_owner"]["head"] = "e" * 40
+    competitor = f.db.create_task(TaskCreate(prompt="another ordinary reviewer"))
+    f.events.clear()
+    fresh = publish(f)
+    assert fresh["cache"]["complete"] and not fresh["cache"]["stale"]
+    assert fresh["cache"]["token"]["revision"] > token["revision"]
+    assert f.events == ["source"]
+    selected = f.db.get_next_runnable(order_key_fn=ordinary_work_first)
+    if not same_head:
+        assert selected.id == competitor.id
+        assert f.db.get_task(f.task.id).status.value == "pending"
+        return
+    assert selected.id == f.task.id and selected.started_at != f.task.started_at
+    route = pi.execution_route(selected, selected.prompt, retain_budget=True)
+    assert route["action"] == "prompt" and route["next_already_run"], route
+    assert route["target"]["head"] == f.health["integration_owner"]["head"]
+    assert route["target"]["number"] == f.health["integration_owner"]["number"]
+    assert f.events == ["source", "next"]
+
+
+def test_ordinary_claim_after_window_prepares_source_before_signed_next(election, monkeypatch):
+    f = election
+    first_wait(f)
+    publish(f)
+    expire_preparation_window(monkeypatch)
+    assert pi.read_cached("onebase", f.db.list_series())["cache"]["stale"]
+    claimed = f.db.get_next_runnable()
+    assert claimed.id == f.task.id
+    f.events.clear()
+    route = pi.execution_route(claimed, claimed.prompt, retain_budget=True)
+    assert f.events == ["source", "next"], (f.events, route["action"], route.get("reason"))
+    assert route["action"] == "prompt" and route["next_already_run"]
+    assert route["target"]["head"] == f.health["integration_owner"]["head"]
+
+
+def merge_wait_state(f):
+    with f.db._connect() as conn:
+        return conn.execute("""SELECT t.budget_wait_scope,m.target,m.ready_guard FROM tasks t
+                            LEFT JOIN pipeline_merge_source_waits m ON m.task_id=t.id WHERE t.id=?""",
+                            (f.task.id,)).fetchone()
+
+
+def test_busy_scan_keeps_only_scheduling_target_until_budget_handoff(election):
+    f = election
+    first_wait(f)
+    original = publish(f)
+    claimed = f.db.get_next_runnable()
+    assert claimed.id == f.task.id
+    scope = pi._GITHUB_SCAN_LEASE_SCOPE
+    assert f.db.acquire_pipeline_scan_lease(scope, "active-observer", 120)["acquired"]
+    try:
+        f.events.clear()
+        worker._execute_task_inner(claimed)
+        pending = f.db.get_task(f.task.id)
+        assert pending.status.value == "pending"
+        assert not f.events
+        hint = merge_wait_state(f)
+        assert hint["budget_wait_scope"] == scope and hint["ready_guard"] is None
+        assert hint["target"] is not None
+        assert json.loads(hint["target"]) == {k: f.health["integration_owner"][k] for k in ("number", "head", "stage")}
+    finally:
+        assert f.db.release_pipeline_scan_lease(scope, "active-observer")
+
+    observer = f.db.create_task(TaskCreate(prompt="observer with normal scan admission", priority=1))
+    running_observer = f.db.get_next_runnable()
+    assert running_observer.id == observer.id
+    fresh = pi.analyze("onebase", f.db.list_series(), use_cache=False, refresh_diagnostics=True,
+                       snapshot_queue_id="merge", dispatch_task=running_observer)
+    assert fresh["cache"]["token"]["revision"] > original["cache"]["token"]["revision"]
+    f.db.mark_completed(observer.id, "observation complete")
+    sleeping = merge_wait_state(f)
+    assert sleeping["budget_wait_scope"] == scope and sleeping["ready_guard"] is None
+    competitor = f.db.create_task(TaskCreate(prompt="ordinary work during budget wait"))
+    assert f.db.get_next_runnable(order_key_fn=lambda task: int(task.id == f.task.id)).id == competitor.id
+    f.db.mark_completed(competitor.id, "ordinary work complete")
+    resumed = f.db.get_next_runnable(budget_wait_scope=scope, budget_starvation_timeout_seconds=1,
+                                     budget_fairness_now=time.time() + 180)
+    assert resumed.id == f.task.id and resumed.started_at != claimed.started_at
+    pi._discard_cache("onebase")
+    f.events.clear()
+    route = pi.execution_route(resumed, resumed.prompt, retain_budget=True)
+    assert f.events == ["source", "next"], (f.events, route["action"], route.get("reason"))
+    assert route["action"] == "prompt" and route["target"]["head"] == f.health["integration_owner"]["head"]
+    assert merge_wait_state(f)["budget_wait_scope"] is None
+
+
+@pytest.mark.parametrize("hard", [False, True], ids=["feature-hold", "hard-not-before"])
+def test_unrelated_dependency_and_hard_deadline_discard_the_scheduling_target(election, hard):
+    f = election
+    first_wait(f)
+    publish(f)
+    claimed = f.db.get_next_runnable()
+    assert claimed.id == f.task.id and merge_wait_state(f)["target"] is not None
+    deadline = datetime.now(timezone.utc) + timedelta(hours=1)
+    reason = "GitHub reset" if hard else "MERGE awaiting owner decision"
+    assert f.db.defer_task(claimed.id, deadline, reason, hard_not_before=hard, expected_started_at=claimed.started_at)
+    assert merge_wait_state(f)["target"] is None
+    publish(f)
+    assert f.db.get_task(claimed.id).scheduled_at == deadline
+    assert f.db.get_next_runnable() is None
+
+@pytest.mark.parametrize("owns_budget", [True, False], ids=["this-merge", "another-waiter"])
+def test_cached_fairness_is_rechecked_against_current_claimant(election, owns_budget):
+    f = election
+    first_wait(f)
+    publish(f)
+    merge = f.db.get_next_runnable()
+    assert merge.id == f.task.id
+    if owns_budget:
+        owner = merge
+    else:
+        competitor = f.db.create_task(TaskCreate(prompt="older budget waiter", priority=1))
+        owner = f.db.get_next_runnable()
+        assert owner.id == competitor.id
+    scope = pi._GITHUB_SCAN_LEASE_SCOPE
+    f.db.arm_pipeline_github_budget_waiter(scope, task_id=owner.id, task_started_at=owner.started_at)
+    since = datetime.now(timezone.utc) - timedelta(minutes=5)
+    with f.db._connect() as conn:
+        conn.execute("UPDATE tasks SET budget_wait_started_at=? WHERE id=?", (since.isoformat(), owner.id))
+    pi._discard_cache("onebase")
+    cached = publish(f)["cache"]
+    assert cached["refresh_blocked"] == "fairness_waiter" and f"#{owner.id}" in cached["refresh_blocked_reason"]
+    f.events.clear()
+    route = pi.execution_route(merge, merge.prompt, retain_budget=True)
+    if owns_budget:
+        assert f.events == ["source", "next"], route
+        assert route["action"] == "prompt" and route["next_already_run"]
+    else:
+        assert route["action"] == "defer" and route["budget_wait_scope"] == scope
+        assert f"#{owner.id}" in route["reason"]
+        assert f.events == []

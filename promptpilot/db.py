@@ -1932,7 +1932,7 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
         if cur.rowcount:
             if source_wait is not None and not hard_not_before and budget_wait_scope is None:
                 fix_source_wait.record(conn, task_id, source_wait, reason)
-            else:
+            elif not (budget_wait_scope and reason and fix_source_wait.retain_merge_budget_wait(conn, task_id, reason)):
                 conn.execute("DELETE FROM pipeline_fix_source_waits WHERE task_id=?", (task_id,))
             _drop_cancel_flag(conn, task_id)
             _release_task_pipeline_targets(conn, task_id, attempt)

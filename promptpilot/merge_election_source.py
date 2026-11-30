@@ -8,6 +8,8 @@ from . import db, fix_source_wait, merge_checkpoint, pipeline_insights as pi
 
 
 _WAITABLE = {"stale", "invalidated", "incomplete", "refresh_blocked=scan_in_progress"}
+_SOFT_BUDGET = {"refresh_blocked=" + state for state in
+                ("budget_in_flight", "priority_waiter", "fairness_waiter", "ledger_changed")}
 
 
 def defer(profile_id, profile, queue, data, state, target):
@@ -48,11 +50,16 @@ def prepare(task, profile_id, profile, queue, data, target):
         state = pi._required_snapshot_state(data, profile, "merge")
         if state is None:
             return data, None
-        if state not in _WAITABLE:
+        if state not in _WAITABLE and state not in _SOFT_BUDGET:
             return data, defer(profile_id, profile, queue, data, state, target)
         policy = pi._github_budget_policy(profile)
         scope = policy["lease_scope"]
-        owner = _scan_owner(scope)
+        # A dashboard refusal can refer to this very task. Let the real
+        # task-attributed admission evaluate the ledger and retain its waiter.
+        with db._connect() as conn:
+            budget_waiting = conn.execute("SELECT 1 FROM tasks WHERE id=? AND budget_wait_scope=?",
+                                          (task.id, scope)).fetchone()
+        owner = _scan_owner(scope) if not budget_waiting and state in _WAITABLE else None
         deadline = time.monotonic() + min(120, policy["busy_retry_seconds"])
         while owner and _scan_owner(scope) == owner:
             if not current():
@@ -63,6 +70,8 @@ def prepare(task, profile_id, profile, queue, data, target):
                 state = pi._required_snapshot_state(data, profile, "merge")
                 if state is None:
                     return data, None
+                if state in _SOFT_BUDGET:
+                    break
                 if state in _WAITABLE:
                     state = "refresh_blocked=scan_in_progress"
                 return data, defer(profile_id, profile, queue, data, state, target)
@@ -72,7 +81,7 @@ def prepare(task, profile_id, profile, queue, data, target):
             return changed()
         data = pi.read_cached(profile_id, db.list_series())
         state = pi._required_snapshot_state(data, profile, "merge")
-        if state and state not in _WAITABLE:
+        if state and state not in _WAITABLE and state not in _SOFT_BUDGET:
             return data, defer(profile_id, profile, queue, data, state, target)
         if state is not None:
             data = pi.analyze(profile_id, db.list_series(), use_cache=False, refresh_diagnostics=True,
