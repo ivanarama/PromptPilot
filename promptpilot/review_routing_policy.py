@@ -17,7 +17,7 @@ def legacy_fence(gh, config, number, *, snapshot=None):
     """Legacy dispatch never erases a trusted v1 lifetime transaction.
 
     No readers, journal creation/migration or wire writes occur here. Edited
-    trusted comments, unavailable actors on typed protocol comments, deletions
+    trusted comments with uncertain or operational history, unavailable actors on typed protocol comments, deletions
     and existing local transactions retain the fence even when their old
     marker text is no longer visible. Unaltered
     ordinary no-v1 legacy bytes remain unchanged.
@@ -29,18 +29,28 @@ def legacy_fence(gh, config, number, *, snapshot=None):
             or not isinstance(config.get('trusted_account'),str) or not config['trusted_account']):
         raise PipelineError('legacy history fence requires repository and trusted account configuration')
     snapshot = pp.stable_timeline(gh, config, number) if snapshot is None else snapshot
-    fenced=Journal.has_existing_history(journal_directory(config),config['repository'],number)
+    from .review_routing_draft_edits import verified_pre_ready_edits
+    directory = journal_directory(config)
+    def has_history():
+        return Journal.has_existing_history(directory, config['repository'], number)
+
+    fenced = has_history()
+    edited_comments = []
     for edge in snapshot['edges']:
         node = edge.get('node') or {}
         author = node.get('author')
         login = author.get('login') if isinstance(author, dict) else None
         known_actor = isinstance(login, str) and bool(login.strip())
-        if (node.get('__typename')=='CommentDeletedEvent'
+        if (node.get('__typename') == 'CommentDeletedEvent'
                 or node.get('__typename') == 'IssueComment'
-                and (('<!-- pp:review-routing-' in (node.get('body') or '')
-                      and (not known_actor or login == config['trusted_account']))
-                     or login == config['trusted_account'] and node.get('lastEditedAt') is not None)):
-            fenced=True
+                and '<!-- pp:review-routing-' in (node.get('body') or '')
+                and (not known_actor or login == config['trusted_account'])):
+            fenced = True
+        if (node.get('__typename') == 'IssueComment' and login == config['trusted_account']
+                and node.get('lastEditedAt') is not None):
+            edited_comments.append(node)
+    if edited_comments and not fenced:
+        fenced = not verified_pre_ready_edits(gh, config, number, snapshot, edited_comments) or has_history()
     if fenced:
         return {'action': 'wait', 'verdict': 'ПУСТО', 'number': number,
                 'reason': 'legacy route has existing or uncertain trusted history; read-only engineering fence'}

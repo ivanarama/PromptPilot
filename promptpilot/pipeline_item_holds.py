@@ -452,7 +452,7 @@ def register_review_target(task, number, head):
 
 
 def register_target(task, number, head, stage, *, config_sha256=None, ordinary_gate=None, source_token=None,
-                    native_done=False):
+                    recovery_history=None, native_done=False):
     """Remember a validated tool election, never an executor's claimed target."""
     if (stage not in {"review", "merge"}
             or not getattr(task, "series_id", None) or type(number) is not int or number <= 0
@@ -478,6 +478,8 @@ def register_target(task, number, head, stage, *, config_sha256=None, ordinary_g
             "head": head.lower(), "number": number, "started_at": started,
             "gate": digest([started, ordinary_gate]), "source_token": source_token,
         }
+        if recovery_history is not None:
+            baseline["merge_source_election"]["recovery_history"] = recovery_history
         if native_done:
             baseline["merge_source_election"]["native_done"] = True
     db.set_setting(MODE + str(task.series_id), "1")
