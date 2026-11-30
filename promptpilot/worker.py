@@ -1571,6 +1571,23 @@ def _defer_task(task, *args, **kwargs):
     return db.defer_task(task.id, *args, **kwargs)
 
 
+def _defer_pipeline_task(task, gate, next_run):
+    hint = gate.get("source_wait")
+    deferred = _retry_sqlite_busy(
+        lambda: _defer_task(task, next_run, gate["reason"], source_wait=hint, honor_cancel=True,
+                            hard_not_before=gate.get("defer_policy") == "hard_not_before",
+                            budget_wait_scope=gate.get("budget_wait_scope"),
+                            budget_wait_revision=gate.get("budget_wait_revision")),
+        f"отложить pipeline-задачу #{task.id}",
+    )
+    if not deferred and db.is_cancel_requested(task.id):
+        _mark_cancelled(task, "Отменена пользователем до запуска исполнителя")
+    elif deferred and hint:
+        from . import fix_source_wait
+        # Catch a publication which arrived between the refusal and its pending CAS.
+        fix_source_wait.wake_cached(gate["profile_id"])
+
+
 def _mark_cancelled(task, *args, **kwargs):
     kwargs["expected_started_at"] = getattr(task, "started_at", None)
     return db.mark_cancelled(task.id, *args, **kwargs)
@@ -1596,20 +1613,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             if gate["action"] == "defer":
                 next_run = _pipeline_defer_time(gate)
                 if next_run:
-                    hint = gate.get("source_wait")
-                    deferred = _retry_sqlite_busy(
-                        lambda: _defer_task(
-                            task, next_run, reason, source_wait=hint,
-                            hard_not_before=gate.get("defer_policy") == "hard_not_before",
-                            budget_wait_scope=gate.get("budget_wait_scope"),
-                            budget_wait_revision=gate.get("budget_wait_revision"),
-                        ),
-                        f"отложить pipeline-задачу #{task.id}",
-                    )
-                    if deferred and hint:
-                        from . import fix_source_wait
-                        # The scan may have published before the waiting task became pending.
-                        fix_source_wait.wake_cached(gate["profile_id"])
+                    _defer_pipeline_task(task, gate, next_run)
                     print(f"  -> Deferred without agent: {reason}")
                     return
                 print("  !! invalid pipeline defer time", flush=True)
@@ -1671,16 +1675,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             reason = route["reason"]
             next_run = _pipeline_defer_time(route)
             if next_run:
-                _retry_sqlite_busy(
-                    lambda: _defer_task(
-                        task, next_run, reason,
-                        hard_not_before=(
-                            route.get("defer_policy") == "hard_not_before"),
-                        budget_wait_scope=route.get("budget_wait_scope"),
-                        budget_wait_revision=route.get("budget_wait_revision"),
-                    ),
-                    f"отложить pipeline-задачу #{task.id}",
-                )
+                _defer_pipeline_task(task, route, next_run)
                 print(f"  -> Pipeline preflight deferred without agent: {reason}")
                 return
             _retry_sqlite_busy(
