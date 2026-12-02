@@ -12,6 +12,9 @@ from . import db, merge_checkpoint, project_pipeline as pp
 from .task_identity import task_execution_fingerprint
 
 
+_PUBLICATION_WAITS = {"scan_in_progress", "invalidated"}
+
+
 def enabled(queue, profile):
     from .config import PIPELINE_SNAPSHOT_INTERVAL
     route = queue.get("execution")
@@ -31,7 +34,7 @@ def _result_line(reason):
 
 
 def observe(conn, task, lease, gate, profile_id, profile, data, base):
-    from . import config, pipeline_insights as pi
+    from . import config, pipeline_insights as pi, pipeline_item_holds as holds
 
     target = lease["target"]
     if (target["stage"] != "merge" or not isinstance(base, str)
@@ -61,10 +64,16 @@ def observe(conn, task, lease, gate, profile_id, profile, data, base):
                 state = "scan_in_progress"
         if state is None:
             return {"state": "observed", "reason": None, "product_mutation_authorized": False}
-        if state not in {"scan_in_progress", "invalidated"}:
-            raise ValueError("no pre-intent Source wait for this election")
+        if state not in holds._SOURCE_WAITS | {"invalidated", "stale"}:
+            raise ValueError("unrecognized pre-intent Source state")
     except (pp.PipelineError, KeyError, ValueError, TypeError) as exc:
         return {"state": "refused", "reason": str(exc), "product_mutation_authorized": False}
+    result = {"state": "wait", "reason": state, "number": target["number"], "head": target["head"],
+              "result_line": _result_line(state), "product_mutation_authorized": False}
+    if state not in _PUBLICATION_WAITS:
+        # A stale snapshot or a budget wait gets an ordinary recurrence. Neither
+        # observation requests a wake or overrides the next budget admission.
+        return result
     receipt = {
         "series_id": task.series_id, "task_id": task.id, "started_at": task.started_at.isoformat(),
         "gate": gate, "execution": task_execution_fingerprint(task), "repository": lease["repository"],
@@ -72,8 +81,7 @@ def observe(conn, task, lease, gate, profile_id, profile, data, base):
         "source": token, "expires_at": min(lease["expires_at"], time.time() + 2 * pi._CACHE_TTL_SECONDS),
     }
     conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)", (key, json.dumps(receipt)))
-    return {"state": "wait", "reason": state, "number": target["number"], "head": target["head"],
-            "result_line": _result_line(state), "product_mutation_authorized": False}
+    return result
 
 
 def _receipt(profile_id, profile):
@@ -96,7 +104,7 @@ def _receipt(profile_id, profile):
                 and all(isinstance(saved[k], str) for k in ("started_at", "gate", "execution", "config_sha256"))
                 and target["stage"] == "merge" and type(target["number"]) is int
                 and merge_checkpoint.SHA.fullmatch(target["head"]) and merge_checkpoint.SHA.fullmatch(saved["base"])
-                and saved["reason"] in {"scan_in_progress", "invalidated"}):
+                and saved["reason"] in _PUBLICATION_WAITS):
             return saved
     except (ValueError, TypeError, KeyError):
         pass
@@ -132,9 +140,11 @@ def _fresh(profile, data, saved):
             and type(token.get("epoch")) is int and token["epoch"] >= previous["epoch"])
 
 
-def catch_up(profile_id):
+def catch_up(profile_id, reason):
     from . import pipeline_insights as pi
 
+    if reason not in _PUBLICATION_WAITS:
+        return
     try:
         profile = pi._profiles().get(profile_id)
         if profile:

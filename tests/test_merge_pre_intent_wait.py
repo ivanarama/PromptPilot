@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -14,8 +15,8 @@ from promptpilot import config, entrypoint, fallback_handoff, merge_pre_intent_w
 from tests.source_cost_fixtures import checker_receipt
 from tests.test_fallback_handoff import health
 from tests.test_merge_checkpoint import BASE, OLD, dispatch, elect
-from tests.test_merge_final_source import merge_dispatch as merge_dispatch
-from tests.test_pipeline_source_refresh import continuation as continuation, targeted_merge as targeted_merge
+from tests.test_merge_final_source import aged_waiter, merge_dispatch as merge_dispatch
+from tests.test_pipeline_source_refresh import continuation as continuation, ledger, targeted_merge as targeted_merge
 
 
 def envelope(route):
@@ -147,9 +148,44 @@ def test_changed_election_or_result_never_receives_old_resume(ordinary, monkeypa
         assert "before_intent_resume" not in envelope(route)
 
 
-def test_observer_rejects_wrong_claim_and_pending_send(ordinary, monkeypatch, capsys):
+@pytest.mark.parametrize("reason", ["stale", "fairness_waiter"])
+def test_changed_source_wait_yields_to_ordinary_recurrence(ordinary, monkeypatch, capsys, reason):
     f = ordinary
     pi._discard_cache("example")
+    assert pi.read_cached("example", f.db.list_series())["cache"]["invalidated"]
+    if reason == "stale":
+        # The sampler publishes during preparation; its replacement expires
+        # before the executor asks the native command to attest the old wait.
+        assert not f.publish()["cache"]["invalidated"]
+        now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now + pi._CACHE_TTL_SECONDS + 1)
+        cache = pi.read_cached("example", f.db.list_series())["cache"]
+        assert cache["stale"] and not cache["invalidated"]
+    else:
+        aged_waiter(f)
+        cache = f.publish()["cache"]
+        assert cache["refresh_blocked"] == reason
+
+    before = ledger(f)
+    result = observe(f, monkeypatch, capsys)
+    assert result == {"state": "wait", "reason": reason, "number": 42, "head": OLD,
+                      "result_line": f"ИТОГ: ПУСТО — нет допуска: {reason}",
+                      "product_mutation_authorized": False}
+    assert ledger(f) == before
+    key = merge_pre_intent_wait._key("example")
+    assert not f.db.get_setting(key)
+    assert not f.db.get_setting(key + ":wake")
+    leave(f, result["result_line"])
+    assert not json.loads(f.db.get_setting(f"pipeline_item_holds:v1:{f.task.series_id}") or "{}")
+
+
+@pytest.mark.parametrize("budget_wait", [False, True])
+def test_observer_rejects_wrong_claim_and_pending_send(ordinary, monkeypatch, capsys, budget_wait):
+    f = ordinary
+    pi._discard_cache("example")
+    if budget_wait:
+        aged_waiter(f)
+        assert f.publish()["cache"]["refresh_blocked"] == "fairness_waiter"
     assert observe(f, monkeypatch, capsys, head="d" * 40)["state"] == "refused"
     assert observe(f, monkeypatch, capsys, base=OLD)["state"] == "refused"
     from promptpilot import merge_checkpoint
