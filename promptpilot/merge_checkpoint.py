@@ -556,7 +556,7 @@ def execute(args):
         result = _apply(args, os.environ)
         if args.operation == "before-intent-wait" and result["state"] == "wait":
             from . import merge_pre_intent_wait
-            merge_pre_intent_wait.catch_up(args.profile)
+            merge_pre_intent_wait.catch_up(args.profile, result["reason"])
     except (pp.PipelineError, ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
         result = {"state": "refused", "reason": str(exc), "product_mutation_authorized": False}
     print(json.dumps(result, ensure_ascii=False))

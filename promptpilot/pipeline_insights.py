@@ -4589,7 +4589,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         envelope["before_intent_wait_command"] = [*before, "--base", "<planned_base>"]
                         pre_review_guard += (
                             "Если до первого gate и публикации intent единственная причина остановки "
-                            "scan_in_progress или invalidated, выполни before_intent_wait_command "
+                            "устаревший или обновляемый Source либо ожидание бюджета, выполни before_intent_wait_command "
                             "с проверенным SHA защищённой main. При state=wait сразу заверши точной "
                             "result_line. При state=observed повторно сверь свежий Source и все финальные условия. "
                             "Команда читает локальный Source, не запускай ещё один refresh. "
