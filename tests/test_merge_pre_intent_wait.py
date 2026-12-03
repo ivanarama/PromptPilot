@@ -243,3 +243,223 @@ def test_pre_intent_command_in_separate_native_process(ordinary, monkeypatch, tm
     observed = json.loads(result.stdout)
     assert observed["reason"] == "invalidated" and observed["product_mutation_authorized"] is False
     assert f.db.get_setting(merge_pre_intent_wait._key("example"))
+
+
+@pytest.fixture
+def prepared(merge_dispatch, monkeypatch, tmp_path):
+    from promptpilot import project_pipeline as project
+    from tests.test_base_sync_carry import commit, git
+
+    f = merge_dispatch
+    f.work = tmp_path / "merge"
+    git(tmp_path, "init", "-qb", "main", str(f.work))
+    commit(f.work, "common", old="common")
+    git(f.work, "checkout", "-qb", "feature")
+    f.head = commit(f.work, "feature", feature="new")
+    git(f.work, "checkout", "-q", "main")
+    f.base = commit(f.work, "base", base="new")
+    git(f.work, "checkout", "-q", "feature")
+    git(f.work, "merge", "--no-commit", "--no-ff", f.base)
+    f.tree = git(f.work, "write-tree")
+    git(f.work, "update-ref", "refs/pull/42/head", f.head)
+    global_config = tmp_path / "test.gitconfig"
+    git(f.work, "config", "--file", str(global_config), f"url.{f.work.as_uri()}.insteadOf", "https://github.com/owner/example.git")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    f.profile["github_budget"].update(essential_snapshot_headroom=True, refresh_ahead_seconds=150)
+    f.profile["github_budget"]["costs"]["insights"]["search"] = 0  # the installed Source meter
+    monkeypatch.setattr(sys.modules[__name__], "OLD", f.head)
+    # The public dispatcher fixture signs this adapter. Use its exact bytes/digest for the CLI.
+    monkeypatch.setattr(project, "load_config", lambda _: {"repository": f.profile["repository"]})
+    start_ordinary(f, monkeypatch)
+    cmd = envelope(f.first)["prepared_source_command"]
+    assert cmd.index("--config") < cmd.index("merge-checkpoint")
+    f.command = [*cmd[cmd.index("--config"):]]
+    for placeholder, value in (("<planned_base>", f.base), ("<index_tree>", f.tree),
+                               ("<merge_worktree>", str(f.work))):
+        f.command[f.command.index(placeholder)] = value
+    return f
+
+
+def prepared_cli(f, monkeypatch, capsys, *options):
+    monkeypatch.setattr(sys, "argv", ["pp", "pipelinectl", *f.command, *options])
+    with pytest.raises(SystemExit) as called:
+        entrypoint.main()
+    result = json.loads(capsys.readouterr().out)
+    assert called.value.code == int(result["state"] == "refused")
+    assert result["product_mutation_authorized"] is False
+    return result
+
+
+def age_snapshot(f, monkeypatch, seconds):
+    published = f.data["cache"]["token"]["generated_at"]
+    # Keep monotonic timers live. Live hydration derives cache age from this clock.
+    current = published + seconds
+    monkeypatch.setattr(time, "time", lambda: current)
+    class SourceClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(current, tz)
+    monkeypatch.setattr(pi, "datetime", SourceClock)
+
+
+@pytest.mark.parametrize("age", [99, 269, 312])
+def test_reserved_pre_intent_source_reuses_worktree_and_one_credit(prepared, monkeypatch, capsys, age):
+    f = prepared
+    before = ledger(f)
+    age_snapshot(f, monkeypatch, age)
+    initial = f.data["cache"]["token"]["revision"]
+    observed = prepared_cli(f, monkeypatch, capsys)
+    assert observed["state"] == "observed", observed
+    assert (observed["head"], observed["base"], observed["tree"]) == (f.head, f.base, f.tree)
+    assert (observed["source_token"]["revision"] > initial) == (age >= 150)
+    assert (ledger(f) != before) == (age >= 150)
+    after = ledger(f)
+    assert prepared_cli(f, monkeypatch, capsys) == observed
+    assert ledger(f) == after
+
+
+@pytest.mark.parametrize("change", ["index", "base", "prior-send", "config", "after-index", "after-owner", "after-main", "after-pr"])
+def test_changed_prepared_facts_refuse_before_gate(prepared, monkeypatch, capsys, change):
+    from promptpilot import project_pipeline as project, merge_checkpoint
+    from tests.test_base_sync_carry import git
+    f = prepared
+    age_snapshot(f, monkeypatch, 269)
+    before = ledger(f)
+
+    def change_index():
+        (f.work / "feature").write_text("new staged content")
+        git(f.work, "add", "feature")
+
+    if change == "index":
+        change_index()
+    elif change == "base":
+        f.command[f.command.index("--base") + 1] = "a" * 40
+    elif change == "prior-send":
+        f.db.set_setting(merge_checkpoint.pending_key(f.profile["repository"], {"number": 42, "head": f.head}), "sent")
+    elif change == "config":
+        monkeypatch.setattr(project, "load_config", lambda _: {"repository": "other/repo"})
+    else:
+        refresh = pipeline_source_refresh.refresh
+        def changed(*args, **kwargs):
+            if change == "after-owner":
+                f.health = health("integration-merge-recovery")
+            result = refresh(*args, **kwargs)
+            if change == "after-index":
+                change_index()
+            if change == "after-main":
+                git(f.work, "update-ref", "refs/heads/main", f.head)
+            if change == "after-pr":
+                git(f.work, "update-ref", "refs/pull/42/head", f.base)
+            return result
+        monkeypatch.setattr(pipeline_source_refresh, "refresh", changed)
+    assert prepared_cli(f, monkeypatch, capsys)["state"] == "refused"
+    if not change.startswith("after-"):
+        assert ledger(f) == before
+
+
+def test_previously_attempted_refresh_is_passive_even_under_contention(prepared, monkeypatch, capsys):
+    f = prepared
+    age_snapshot(f, monkeypatch, 312)
+    aged_waiter(f)
+    before = ledger(f)
+    monkeypatch.setattr(pipeline_source_refresh, "refresh", lambda *_a, **_kw: pytest.fail("unexpected scan"))
+    result = prepared_cli(f, monkeypatch, capsys, "--passive-only")
+    assert result["state"] == "wait" and result["reason"] == "stale"
+    assert ledger(f) == before
+
+
+def test_busy_scanner_publishes_during_prepared_wait(prepared, monkeypatch, capsys):
+    from promptpilot import merge_election_source
+    f = prepared
+    age_snapshot(f, monkeypatch, 269)
+    assert f.db.acquire_pipeline_scan_lease("github-default", "sampler", 120)["acquired"]
+    before = ledger(f)
+    waits = []
+    original = f.data["cache"]["token"]
+
+    def publish(seconds):
+        assert not waits and 0 < seconds <= 3
+        waits.append(seconds)
+        assert f.db.release_pipeline_scan_lease("github-default", "sampler")
+        assert f.publish()["cache"]["token"]["revision"] > original["revision"]
+    monkeypatch.setattr(time, "sleep", publish)
+    monkeypatch.setattr(pipeline_source_refresh, "refresh", lambda *_a, **_kw: pytest.fail("duplicate scan"))
+    result = prepared_cli(f, monkeypatch, capsys)
+    assert waits and result["state"] == "observed" and result["source_token"]["revision"] > original["revision"]
+    assert ledger(f) == before and not merge_election_source._scan_owner("github-default")
+
+
+def test_credit_disappears_after_check_no_unreserved_scan(prepared, monkeypatch, capsys):
+    f = prepared
+    age_snapshot(f, monkeypatch, 269)
+    admit = pi._admit_scan_budget
+    seen = []
+
+    def raced(policy, limits, reservations, lease, priority, task_id, final_source):
+        assert final_source and reservations["final_source_cost"] and lease.continuation.require_final_credit
+        seen.append(True)
+        changed = dict(reservations, final_source_cost=None)
+        return admit(policy, limits, changed, lease, priority, task_id, final_source)
+    monkeypatch.setattr(pi, "_admit_scan_budget", raced)
+    monkeypatch.setattr(pi, "_analyze_without_budget", lambda *_a, **_kw: pytest.fail("unreserved scan"))
+    before = ledger(f)
+    result = prepared_cli(f, monkeypatch, capsys)
+    assert seen == [True] and result["state"] == "wait" and result["reason"] == "ledger_changed"
+    assert ledger(f) == before
+    prepared_cli(f, monkeypatch, capsys)
+    assert seen == [True]  # a lost admission cannot request a second refresh in this execution
+
+
+def test_hard_floor_defers_prepared_source(prepared, monkeypatch, capsys):
+    from tests.source_cost_fixtures import observed_rates
+    from tests.test_github_budget import _limits
+    f = prepared
+    age_snapshot(f, monkeypatch, 269)
+    before = ledger(f)
+    monkeypatch.setattr(pi, "_github_rate_limits", lambda: observed_rates(_limits(core=1)))
+    monkeypatch.setattr(pi, "_analyze_without_budget", lambda *_a, **_kw: pytest.fail("scan below floor"))
+    result = prepared_cli(f, monkeypatch, capsys)
+    assert result["state"] == "wait" and result["reason"] == "low"
+    assert ledger(f) == before
+
+
+@pytest.mark.parametrize("age", [269, 312])
+def test_cached_fairness_wait_uses_only_own_reserved_credit(prepared, monkeypatch, capsys, age):
+    f = prepared
+    age_snapshot(f, monkeypatch, age)
+    other_task, waiting_since = aged_waiter(f)
+    assert f.publish()["cache"]["refresh_blocked"] == "fairness_waiter"
+    original = f.data["cache"]["token"]["revision"]
+    result = prepared_cli(f, monkeypatch, capsys)
+    assert result["state"] == "observed" and result["source_token"]["revision"] > original
+    with f.db._connect() as conn:
+        waiter = conn.execute("SELECT budget_wait_scope,budget_wait_started_at FROM tasks WHERE id=?", (other_task,))
+        assert tuple(waiter.fetchone()) == ("github-default", waiting_since)
+
+
+def test_prepared_observation_must_include_its_new_publication(prepared, monkeypatch, capsys):
+    f = prepared
+    age_snapshot(f, monkeypatch, 269)
+    refresh = pipeline_source_refresh.refresh
+    def newer_receipt(*args, **kwargs):
+        result = refresh(*args, **kwargs)
+        assert result["state"] == "refreshed"
+        return dict(result, snapshot_token=dict(result["snapshot_token"], revision=result["snapshot_token"]["revision"] + 1))
+    monkeypatch.setattr(pipeline_source_refresh, "refresh", newer_receipt)
+    result = prepared_cli(f, monkeypatch, capsys)
+    assert result["state"] == "refused" and "differs from the reserved publication" in result["reason"]
+
+
+def test_unfinished_competing_scan_yields_with_old_wait_receipt(prepared, monkeypatch, capsys):
+    f = prepared
+    age_snapshot(f, monkeypatch, 312)
+    before = ledger(f)
+    assert f.db.acquire_pipeline_scan_lease("github-default", "sampler", 300)["acquired"]
+    clock = [0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(pipeline_source_refresh, "refresh", lambda *_a, **_kw: pytest.fail("duplicate scan"))
+    result = prepared_cli(f, monkeypatch, capsys)
+    assert (result["state"], result["reason"]) == ("wait", "scan_in_progress")
+    assert 0 < clock[0] <= 120 and ledger(f) == before
+    assert f.db.get_setting(merge_pre_intent_wait._key("example"))

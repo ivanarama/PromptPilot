@@ -5,6 +5,7 @@ product checks still authorize every publication.
 """
 import json
 import logging
+from pathlib import Path
 import sqlite3
 import time
 
@@ -82,6 +83,140 @@ def observe(conn, task, lease, gate, profile_id, profile, data, base):
         "source": token, "expires_at": min(lease["expires_at"], time.time() + 2 * pi._CACHE_TTL_SECONDS),
     }
     conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)", (key, json.dumps(receipt)))
+    return result
+
+
+def prepared_state(conn, task, lease, gate, args, profile, data, ledger, *, claim_scan):
+    """A local checkpoint read or one scan claim. Neither operation grants a product write."""
+    from . import fallback_handoff, pipeline_insights as pi, pipeline_sampling
+
+    target = lease["target"]
+    if (target["stage"] != "merge" or not merge_checkpoint.SHA.fullmatch(args.base)
+            or args.base == args.old or not merge_checkpoint.SHA.fullmatch(args.tree)
+            or not Path(args.working_dir).is_absolute() or not Path(args.config).is_absolute()):
+        raise ValueError("prepared Source requires the exact ordinary MERGE tree and absolute paths")
+    adapter = pp.load_config(args.config)
+    if fallback_handoff.config_digest(adapter) != lease["config_sha256"]:
+        raise ValueError("prepared MERGE adapter differs from the signed election")
+    records = merge_checkpoint._election_records(conn, task, lease, gate)
+    reason, token = merge_checkpoint._bound_source_state(conn, records, lease, args.profile, profile, data)
+    health = data["diagnostics"]
+    if (health.get("integration_owner") is not None
+            or health["merge_executable"][0].get("base_ref_oid") not in (None, args.base)):
+        raise ValueError("prepared MERGE owner or protected base changed")
+    published = token.get("generated_at")
+    if type(published) not in (int, float) or not 0 <= time.time() - published:
+        raise ValueError("prepared MERGE Source has no valid publication time")
+    age = time.time() - published
+    if reason is None and age >= pi._CACHE_TTL_SECONDS:
+        reason = "stale"
+    if reason is None and not db._pipeline_cache_guard_matches(conn, pi._wake_cache_guard(args.profile, profile, data["cache"])):
+        reason = "invalidated"
+    ahead = not pi._snapshot_has_remaining_ttl(data, pipeline_sampling.refresh_ahead_seconds(profile))
+    need_scan = reason in {"stale", "invalidated", "scan_in_progress", "priority_waiter",
+                           "fairness_waiter", "budget_in_flight", "ledger_changed"} or (reason is None and ahead)
+    inputs = {"base": args.base, "tree": args.tree}
+    previous = [row["merge_source_election"].get("pre_intent_scan") for row in records.values()]
+    if any(record is not None and record != inputs for record in previous):
+        raise ValueError("checked MERGE tree changed since the final Source attempt")
+    credit = ledger["final_source_cost"]
+    allowed = (need_scan and not any(previous) and not args.passive_only
+               and credit is not None and credit == pi._github_budget_policy(profile)["costs"]["insights"])
+    if claim_scan and allowed:
+        for key, record in records.items():
+            record["merge_source_election"]["pre_intent_scan"] = inputs
+            conn.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(record), key))
+    return {"reason": reason, "need_scan": need_scan, "claimed": claim_scan and allowed, "guard": ledger["guard"],
+            "source": token, "adapter": adapter, "can_scan": allowed,
+            "busy": min(120, pi._github_budget_policy(profile)["busy_retry_seconds"])}
+
+
+def prepare_source(args, env):
+    """Reuse the checked worktree in this occurrence, up to its single reserved final refresh."""
+    from . import merge_done_proof, merge_election_source, pipeline_source_refresh
+
+    def check_index(facts):
+        merge_done_proof._prepared_index(facts["adapter"], args.working_dir, args.old, args.base, args.tree, local_only=True)
+
+    first = merge_checkpoint._apply(args, env)
+    check_index(first)
+    guard = first["guard"]
+
+    def observed(*, claim=False):
+        return merge_checkpoint._apply(args, env, claim_prepared_scan=claim, expected_guard=guard)
+
+    deadline = time.monotonic() + first["busy"]
+
+    def await_publication():
+        scope = guard["scope"]
+        owner = merge_election_source._scan_owner(scope)
+        while owner and merge_election_source._scan_owner(scope) == owner:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(3, remaining))
+        return True
+
+    facts = first
+    denied = None
+    receipt = None
+    if facts["need_scan"]:
+        if not await_publication():
+            denied = "scan_in_progress"
+        facts = observed()
+        if not denied and facts["can_scan"]:
+            facts = observed(claim=True)
+            if facts["claimed"]:
+                refreshed = pipeline_source_refresh.refresh(args.profile, env, final=True, reserved_merge_guard=guard)
+                if refreshed.get("state") == "refreshed":
+                    receipt = refreshed.get("snapshot_token")
+                    if (refreshed.get("budget", {}).get("final_source_credit_used") is not True
+                            or refreshed.get("source_refreshed") is not True or not isinstance(receipt, dict)):
+                        raise ValueError("prepared MERGE refresh has no reserved publication receipt")
+                elif refreshed.get("state") == "wait":
+                    denied = refreshed.get("reason") or (refreshed.get("budget") or {}).get("state")
+                    from .pipeline_item_holds import _SOURCE_WAITS
+                    if denied not in _SOURCE_WAITS:
+                        raise ValueError(f"reserved Source could not publish: {denied}")
+                    if denied == "scan_in_progress":
+                        await_publication()
+                else:
+                    raise ValueError("reserved pre-intent Source refresh failed")
+    final = observed()
+    wait = final["reason"] or denied
+    if denied == "scan_in_progress" and final["source"]["revision"] > first["source"]["revision"]:
+        wait = final["reason"]
+    if wait is None:
+        # Older project health rows omit the protected base OID. Observe both GitHub refs
+        # in one transport from the signed adapter repository before the final cache fence.
+        adapter = final["adapter"]
+        repo = adapter["repository"]
+        if not merge_done_proof._REMOTE_NAME.fullmatch(repo) or adapter.get("base_branch", "main") != "main":
+            raise ValueError("prepared MERGE requires the signed repository and protected main")
+        refs = {"refs/heads/main": args.base, f"refs/pull/{args.number}/head": args.old}
+        # Run outside the proposed checkout; its repository-specific remotes do not select the source.
+        lines = merge_done_proof.narrow._git(adapter, Path(db.DB_PATH).resolve().parent, "ls-remote", "--refs",
+                                              f"https://github.com/{repo}.git", *refs).splitlines()
+        if sorted(lines) != sorted(oid + "\t" + name for name, oid in refs.items()):
+            raise ValueError("protected main or remote PR HEAD changed")
+    check_index(facts)
+    final = observed()
+    token = final["source"]
+    if (token["profile_hash"] != first["source"]["profile_hash"]
+            or token["revision"] < first["source"]["revision"] or token["epoch"] < first["source"]["epoch"]):
+        raise ValueError("prepared Source publication changed identity")
+    if receipt is not None and (token["revision"] <= first["source"]["revision"]
+            or token["profile_hash"] != receipt.get("profile_hash")
+            or type(receipt.get("epoch")) is not int or type(receipt.get("revision")) is not int
+            or token["revision"] < receipt["revision"] or token["epoch"] < receipt["epoch"]):
+        raise ValueError("prepared Source differs from the reserved publication")
+    reason = final["reason"] or wait
+    result = {"state": "wait" if reason else "observed", "reason": reason, "number": args.number,
+              "head": args.old, "base": args.base, "tree": args.tree, "product_mutation_authorized": False}
+    if reason:
+        result["result_line"] = _result_line(reason)
+    else:
+        result["source_token"] = final["source"]
     return result
 
 

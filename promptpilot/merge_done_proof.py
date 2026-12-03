@@ -746,8 +746,8 @@ def _history(gh, config, cp, pr, main, resolution):
     return snap, chain, intent_base, body, pp.comment_id(done) if done else None
 
 
-def _prepared_index(config, working_dir, source, base, tree):
-    git = lambda *args: narrow._git(config, working_dir, *args)
+def _prepared_index(config, working_dir, source, base, tree, *, local_only=False):
+    git = lambda *args: narrow._git(config, working_dir, *args, local_only=local_only)
     merge_head_path = Path(
         git("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")
     )

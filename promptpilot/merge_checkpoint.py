@@ -3,6 +3,7 @@
 A checkpoint records the GitHub identities the project procedure observed. It
 never authorizes a GitHub write, consumes a gate, or declares a PR completed.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -457,7 +458,7 @@ def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
     return result
 
 
-def _apply(args, env):
+def _apply(args, env, *, claim_prepared_scan=False, expected_guard=None):
     raw = env.get("PP_TASK_ID", "")
     marker = env.get("PP_TASK_STARTED_AT")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", raw) or int(raw) >= 2**63 or not marker:
@@ -475,7 +476,7 @@ def _apply(args, env):
         raise ValueError("MERGE checkpoint requires costed Native admission")
     lease, token = _gate_file(task_id, args.lease_file)
     target = lease["target"]
-    passive = args.operation in {"source-wait", "before-intent-wait"}
+    passive = args.operation in {"source-wait", "before-intent-wait", "before-intent-source"}
     if (lease.get("target_reservation") or lease["repository"] != profile.get("repository")
             or target["number"] != args.number or not SHA.fullmatch(args.old if passive else args.to)):
         raise ValueError("MERGE checkpoint target differs from the signed ordinary election")
@@ -495,16 +496,22 @@ def _apply(args, env):
     with db._connect(immediate=not reading) as conn:
         if reading:
             conn.execute("BEGIN")
-        guard = db._pipeline_source_refresh_state(
-            conn, policy["lease_scope"], task_id, args.profile, "merge", policy["costs"])["guard"]
+        ledger = db._pipeline_source_refresh_state(
+            conn, policy["lease_scope"], task_id, args.profile, "merge", policy["costs"])
+        guard = ledger["guard"]
+        if expected_guard is not None and guard != expected_guard:
+            raise ValueError("prepared MERGE reservation changed")
         row = conn.execute("SELECT merge_checkpoint_gate FROM tasks WHERE id=?", (task_id,)).fetchone()
         if (guard["route"] != "fallback_targeted" or guard["started_at"] != marker
                 or row["merge_checkpoint_gate"] != pp.digest([marker, token])):
             raise ValueError("checkpoint requires this attempt's admitted gate lease")
-        if args.operation == "before-intent-wait":
+        if args.operation in {"before-intent-wait", "before-intent-source"}:
             from . import merge_pre_intent_wait
             if not merge_pre_intent_wait.enabled(matched[2], profile):
                 raise ValueError("pre-intent Source waiting is not enabled for this queue")
+            if args.operation == "before-intent-source":
+                return merge_pre_intent_wait.prepared_state(conn, task, lease, row["merge_checkpoint_gate"],
+                    args, profile, data, ledger, claim_scan=claim_prepared_scan)
             return merge_pre_intent_wait.observe(conn, task, lease, row["merge_checkpoint_gate"],
                                                  args.profile, profile, data, args.base)
         if passive:
@@ -574,7 +581,7 @@ def handed_off(conn, series_id, task_id, raw):
 
 def add_arguments(parser):
     operations = parser.add_subparsers(dest="operation", required=True)
-    for name in ("record", "read", "source-wait", "before-intent-wait"):
+    for name in ("record", "read", "source-wait", "before-intent-wait", "before-intent-source"):
         op = operations.add_parser(name)
         op.add_argument("--profile", required=True)
         op.add_argument("--number", required=True, type=int)
@@ -583,17 +590,31 @@ def add_arguments(parser):
             op.add_argument("--to", required=True)
         if name != "read":
             op.add_argument("--from", dest="old", required=True)
-        if name in {"record", "before-intent-wait"}:
+        if name in {"record", "before-intent-wait", "before-intent-source"}:
             op.add_argument("--base", required=True)
-        if name == "record":
+        if name in {"record", "before-intent-source"}:
             op.add_argument("--tree", required=True)
+        if name == "before-intent-source":
+            op.add_argument("--working-dir", required=True)
+            op.add_argument("--passive-only", action="store_true")
+        if name == "record":
             op.add_argument("--intent", required=True, type=int)
 
 
 def execute(args):
     try:
-        result = _apply(args, os.environ)
-        if args.operation == "before-intent-wait" and result["state"] == "wait":
+        if args.operation == "before-intent-source":
+            from . import merge_pre_intent_wait
+            result = merge_pre_intent_wait.prepare_source(args, os.environ)
+            if result["state"] == "wait":
+                # Retain the same durable publication wake/passive wait as an ordinary refusal.
+                passive_args = argparse.Namespace(**dict(vars(args), operation="before-intent-wait"))
+                passive = _apply(passive_args, os.environ)
+                if passive["state"] in {"refused", "wait"}:
+                    result = passive
+        else:
+            result = _apply(args, os.environ)
+        if args.operation in {"before-intent-wait", "before-intent-source"} and result["state"] == "wait":
             from . import merge_pre_intent_wait
             merge_pre_intent_wait.catch_up(args.profile, result["reason"])
     except (pp.PipelineError, ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:

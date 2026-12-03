@@ -71,6 +71,29 @@ retry after a failed observation, goes through ordinary admission. Older
 attempts without a reservation also use ordinary admission.
 
 
+### Checked worktree before the first intent
+
+For an ordinary signed MERGE, the Native handoff can supply `prepared_source_command`.
+After `prepared_tree_check_command` verifies the staged plan and the expensive checks
+finish, execute the command once on the same worktree, old HEAD, protected base and
+index tree. If an active Source refresh was already attempted during this execution,
+append `--passive-only`. This command takes the place of the execution's final
+refresh, including `GET ?refresh=true` and `source-refresh --final`.
+
+A current Source with the configured remaining TTL is reused. A competing scanner
+can finish within the existing busy wait window. If necessary, the same admitted
+attempt can claim its unspent final Source credit once under the ordinary scan
+lease and live floors. A missing credit never starts a separately charged scan.
+Before returning `observed`, the command checks the staged Git inputs and reads
+`refs/heads/main` and `refs/pull/<number>/head` together from the signed
+repository. The result includes the exact head, base, tree and current Source
+token. Recheck the live Source, project authority, budget, absence of a prior
+send and all product conditions, then use the original signed scheduling gate.
+
+On `wait`, yield the exact `result_line`. On `refused`, stop before writing. If
+Source expires again, observe `before_intent_wait_command` passively. An uncertain
+intent or branch write follows the existing reconciliation procedure.
+
 ## Resuming a confirmed branch update in MERGE
 
 A targeted MERGE using the ordinary signed fallback and item blockers can
