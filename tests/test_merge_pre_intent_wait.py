@@ -17,6 +17,7 @@ from tests.test_fallback_handoff import health
 from tests.test_merge_checkpoint import BASE, OLD, dispatch, elect
 from tests.test_merge_final_source import aged_waiter, merge_dispatch as merge_dispatch
 from tests.test_pipeline_source_refresh import continuation as continuation, ledger, targeted_merge as targeted_merge
+from tests.test_merge_source_wait import rolling_tail as rolling_tail, rotate_tail
 
 
 def envelope(route):
@@ -25,7 +26,10 @@ def envelope(route):
 
 @pytest.fixture
 def ordinary(merge_dispatch, monkeypatch):
-    f = merge_dispatch
+    return start_ordinary(merge_dispatch, monkeypatch)
+
+
+def start_ordinary(f, monkeypatch):
     monkeypatch.setattr(config, "PIPELINE_SNAPSHOT_INTERVAL", 120)
     q = f.profile["queues"][0]
     q["item_blockers"] = True
@@ -177,6 +181,21 @@ def test_changed_source_wait_yields_to_ordinary_recurrence(ordinary, monkeypatch
     assert not f.db.get_setting(key + ":wake")
     leave(f, result["result_line"])
     assert not json.loads(f.db.get_setting(f"pipeline_item_holds:v1:{f.task.series_id}") or "{}")
+
+
+def test_replaced_source_profile_before_intent_stops_before_the_gate(rolling_tail, monkeypatch, capsys):
+    f = start_ordinary(rolling_tail, monkeypatch)
+    initial_hash = envelope(f.first)["elected_source_profile_hash"]
+    assert "Перед первым gate и intent также сверь" in f.first["prompt"]
+    rotate_tail(f.profile)
+    fresh = f.publish()
+    assert fresh["cache"]["profile_hash"] != initial_hash
+    assert not fresh["cache"]["stale"] and not fresh["cache"].get("refresh_blocked")
+    budget = ledger(f)
+    wait = observe(f, monkeypatch, capsys)
+    assert (wait["state"], wait["reason"]) == ("wait", "election_profile_changed")
+    assert ledger(f) == budget
+    assert not f.db.get_setting(merge_pre_intent_wait._key("example"))
 
 
 @pytest.mark.parametrize("budget_wait", [False, True])
