@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 
 from . import (
@@ -35,7 +36,7 @@ def _proven(condition, message):
         raise UnsupportedProof(message)
 
 
-def _git_bytes(config, working_dir, *args, accepted=(0,)):
+def _git_bytes(config, working_dir, *args, accepted=(0,), local_only=False):
     try:
         result = subprocess.run(
             [
@@ -48,6 +49,7 @@ def _git_bytes(config, working_dir, *args, accepted=(0,)):
                 *args,
             ],
             capture_output=True,
+            env=narrow._local_git_env() if local_only else None,
             timeout=60,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -98,7 +100,18 @@ def _document_checker(config, working_dir, base, path, only_conflict):
     return _CHECKER, modes
 
 
-def _check_document(config, working_dir, stages, result_oid, checker, modes):
+def _bounded_checker(config, working_dir, base):
+    # Compile only our audited sources. Require the protected package to contain those same
+    # sources; a changed or additional production file belongs to ordinary recovery.
+    _, listing = _git_bytes(config, working_dir, "ls-tree", "-z", base + ":tools/mergecheck", local_only=True)
+    entries = {entry for entry in listing.rstrip(b"\0").split(b"\0")
+               if not (entry.startswith(b"100644 blob ") and entry.endswith((b"_test.go", b".md")))}
+    expected = {f"100644 blob {oid}\t{name}".encode("ascii") for name, (oid, _) in _PLACEHOLDER_CHECKER.items()}
+    _proven(entries == expected, "unsupported protected mergecheck sources")
+    return _PLACEHOLDER_CHECKER
+
+
+def _check_document(config, working_dir, stages, result_oid, checker, modes, *, unresolved=None):
     go = shutil.which("go")
     git = shutil.which(base_sync_carry.git_bin(config))
     _need(go and git, "the trusted mergecheck requires Go and Git")
@@ -114,10 +127,11 @@ def _check_document(config, working_dir, stages, result_oid, checker, modes):
         GOSUMDB="off",
         PATH=str(Path(git).parent) + os.pathsep + os.environ.get("PATH", ""),
     )
+    git_bytes = partial(_git_bytes, config, working_dir, local_only=unresolved is not None)
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         for name, (oid, expected) in checker.items():
-            data = _git_bytes(config, working_dir, "cat-file", "blob", oid)[1]
+            data = git_bytes("cat-file", "blob", oid)[1]
             _need(
                 hashlib.sha256(data).hexdigest() == expected,
                 "trusted mergecheck source differs",
@@ -125,14 +139,24 @@ def _check_document(config, working_dir, stages, result_oid, checker, modes):
             (directory / name).write_bytes(data)
         inputs = []
         for name, oid in zip(
-            ("base", "ours", "theirs", "result"), (*stages, result_oid)
+            ("base", "ours", "theirs", "result"), (*stages, unresolved or result_oid)
         ):
-            data = _git_bytes(config, working_dir, "cat-file", "blob", oid)[1]
+            data = git_bytes("cat-file", "blob", oid)[1]
             file = directory / name
             file.write_bytes(data)
             inputs.extend(("-" + name, str(file)))
         executable = directory / ("mergecheck.exe" if os.name == "nt" else "mergecheck")
         try:
+            if unresolved is not None:
+                # The pinned entries resolver accepts multiple insertion conflicts. This lane
+                # admits one. Ask the same git merge-file for its documented conflict count.
+                conflict_count = subprocess.run(
+                    [git, "merge-file", "-p", "--diff3", "--marker-size=32",
+                     "-L", "ours", "-L", "base", "-L", "theirs", "--", "ours", "base", "theirs"],
+                    cwd=temp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                )
+                _proven(conflict_count.returncode == 1 and not conflict_count.stderr,
+                        "bounded proof requires one conflicting entries block")
             build = subprocess.run(
                 [go, "build", "-o", str(executable), *checker],
                 cwd=temp,
@@ -142,14 +166,21 @@ def _check_document(config, working_dir, stages, result_oid, checker, modes):
             )
             _need(build.returncode == 0, "trusted mergecheck could not be built")
             for mode in modes:
+                args = [str(executable), "-kind", mode]
+                if unresolved is not None:
+                    args.append("-resolve")
                 check = subprocess.run(
-                    [str(executable), "-kind", mode, *inputs],
+                    [*args, *inputs],
                     cwd=temp,
                     env=env,
                     capture_output=True,
                     timeout=60,
                 )
                 if check.returncode == 0:
+                    if unresolved is not None:
+                        published = git_bytes("cat-file", "blob", result_oid)[1]
+                        _proven((directory / "result").read_bytes() == published,
+                                "pushed CHANGELOG differs from canonical entries resolution")
                     return
                 _need(
                     check.returncode == 1
@@ -309,10 +340,9 @@ def _tree(config, working_dir, old, base, head, tree, resolution=None):
     _tree_contents(config, working_dir, old, base, tree, resolution)
 
 
-def _tree_contents(config, working_dir, old, base, tree, resolution):
-    rc, data = _git_bytes(
-        config,
-        working_dir,
+def _tree_contents(config, working_dir, old, base, tree, resolution, *, changelog_entries_only=False):
+    git_bytes = partial(_git_bytes, config, working_dir, local_only=changelog_entries_only)
+    rc, data = git_bytes(
         "merge-tree",
         "--write-tree",
         "--no-messages",
@@ -341,21 +371,29 @@ def _tree_contents(config, working_dir, old, base, tree, resolution):
         stage = int(match[2])
         _proven(stage not in group, "duplicate conflict stage")
         group[stage] = match[1].decode("ascii")
-    _, delta = _git_bytes(
-        config,
-        working_dir,
-        "diff-tree",
-        "-r",
-        "--name-only",
-        "--no-renames",
-        "-z",
-        automatic,
-        tree,
-    )
-    _proven(
-        conflicts and set(delta.rstrip(b"\0").split(b"\0")) == set(conflicts),
-        "pushed tree changes paths outside the exact conflict set",
-    )
+    if changelog_entries_only:
+        _proven(set(conflicts) == {b"CHANGELOG.md"}, "bounded proof requires one CHANGELOG conflict")
+        # A root CHANGELOG has no parent directories to rebuild. Exact equality of the
+        # other root entries proves every nested subtree, gitlink, mode and filename.
+        def other_entries(revision):
+            listing = git_bytes("ls-tree", "-z", revision)[1]
+            return [entry for entry in listing.split(b"\0") if entry.partition(b"\t")[2] != b"CHANGELOG.md"]
+
+        _proven(other_entries(automatic) == other_entries(tree), "pushed tree changes paths outside the exact conflict set")
+    else:
+        _, delta = git_bytes(
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            automatic,
+            tree,
+        )
+        _proven(
+            conflicts and set(delta.rstrip(b"\0").split(b"\0")) == set(conflicts),
+            "pushed tree changes paths outside the exact conflict set",
+        )
     observed = {}
     for path, group in conflicts.items():
         _proven(set(group) == {1, 2, 3}, "incomplete conflict stages")
@@ -365,9 +403,7 @@ def _tree_contents(config, working_dir, old, base, tree, resolution):
             raise UnsupportedProof("unsupported conflict filename encoding") from exc
 
         def blob_at(revision):
-            _, entry = _git_bytes(
-                config,
-                working_dir,
+            _, entry = git_bytes(
                 "ls-tree",
                 "-z",
                 revision,
@@ -381,13 +417,14 @@ def _tree_contents(config, working_dir, old, base, tree, resolution):
         match = blob_at(tree)
         _proven(match, "changed file mode or missing conflict result")
         result_oid = match[1].decode("ascii")
-        if resolution is not None:
+        if resolution is not None or changelog_entries_only:
             for parent, stage in ((old, 2), (base, 3)):
                 entry = blob_at(parent)
                 _proven(
                     entry and entry[1].decode("ascii") == group[stage],
                     "conflict stage differs from regular file at parent path",
                 )
+        if resolution is not None:
             observed[name] = {
                 key: "100644 blob " + oid
                 for key, oid in (
@@ -396,7 +433,16 @@ def _tree_contents(config, working_dir, old, base, tree, resolution):
                     ("resolved", result_oid),
                 )
             }
-        if path in _DOCS:
+        if changelog_entries_only:
+            _, ancestors = git_bytes("merge-base", "--all", old, base)
+            ancestor = ancestors.decode("ascii").strip()
+            _proven(_SHA.fullmatch(ancestor), "bounded proof requires one merge base")
+            entry = blob_at(ancestor)
+            _proven(entry and entry[1].decode("ascii") == group[1], "conflicting path changed at merge base")
+            _check_document(config, working_dir, [group[i] for i in (1, 2, 3)], result_oid,
+                            _bounded_checker(config, working_dir, base), ("entries",),
+                            unresolved=automatic + ":" + name)
+        elif path in _DOCS:
             _check_document(
                 config,
                 working_dir,

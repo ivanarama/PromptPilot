@@ -6,6 +6,7 @@ the command, endpoints, body, or target. A failed or ambiguous send never retrie
 """
 
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -50,7 +51,12 @@ def _need(ok, reason):
         raise pp.PipelineError(reason)
 
 
-def _git(config, working_dir, *args):
+def _local_git_env():
+    # A missing promisor object cannot add an unaccounted network read.
+    return dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+
+
+def _git(config, working_dir, *args, local_only=False):
     try:
         result = subprocess.run(
             [
@@ -63,6 +69,7 @@ def _git(config, working_dir, *args):
                 *args,
             ],
             capture_output=True,
+            env=_local_git_env() if local_only else None,
             text=True,
             encoding="utf-8",
             timeout=30,
@@ -70,8 +77,6 @@ def _git(config, working_dir, *args):
     except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         raise pp.PipelineError("git could not verify the base-sync") from exc
     if result.returncode:
-        if args[0] == "merge-tree" and result.returncode in (1, 129):
-            raise OutsideScope("git cannot reproduce this conflict-free tree")
         raise pp.PipelineError(f"git {args[0]} could not verify the base-sync")
     return result.stdout.strip()
 
@@ -100,12 +105,17 @@ def _tree_proof(config, working_dir, branch, checkpoint):
         "refs/heads/" + branch,
     )
     _need(
-        _git(config, working_dir, "rev-list", "-n", "1", "--parents", head).split() == [head, old, base],
+        _git(config, working_dir, "rev-list", "-n", "1", "--parents", head, local_only=True).split() == [head, old, base],
         "local commit parents differ",
     )
-    _need(_git(config, working_dir, "rev-parse", head + "^{tree}") == tree, "local tree differs")
-    if _git(config, working_dir, "merge-tree", "--write-tree", "--no-messages", old, base) != tree:
-        raise OutsideScope("base-sync required substantive conflict resolution")
+    _need(_git(config, working_dir, "rev-parse", head + "^{tree}", local_only=True) == tree, "local tree differs")
+    from . import merge_done_proof
+
+    try:
+        merge_done_proof._tree_contents(config, working_dir, old, base, tree, None, changelog_entries_only=True)
+    except (pp.PipelineError, OSError, UnicodeError) as exc:
+        # Ordinary recovery independently handles unsupported local proofs before the final gate.
+        raise OutsideScope(str(exc)) from exc
 
 
 def _identity(pr, checkpoint):
