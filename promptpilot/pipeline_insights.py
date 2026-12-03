@@ -1214,6 +1214,9 @@ def _admit_scan_budget(policy, limits, reservations, lease, priority, task_id, f
     credit = reservations.get("final_source_cost") if final_source and lease.continuation else None
     totals = reservations["totals"]
     if credit is None:
+        if final_source and getattr(lease.continuation, "require_final_credit", False):
+            return _reservation_denied(policy, limits, {"state": "ledger_changed",
+                "reason": "pre-intent final Source credit unavailable"}, status_revision=lease.status_revision)
         waiting = _priority_waiter_decision(policy, limits, reservations,
             priority=priority, task_id=task_id, status_revision=lease.status_revision)
         if waiting is not None:
@@ -4589,8 +4592,9 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         before[before.index("source-wait")] = "before-intent-wait"
                         envelope["before_intent_wait_command"] = [*before, "--base", "<planned_base>"]
                         pre_review_guard += (
-                            "Если до первого gate и публикации intent единственная причина остановки "
-                            "устаревший или обновляемый Source либо ожидание бюджета, выполни before_intent_wait_command "
+                            "Для уже проверенного дерева сначала выполни prepared_source_command согласно правилам ниже. "
+                            "До подготовки дерева или если после этой команды до первого gate и intent единственная "
+                            "причина остановки — устаревший/обновляемый Source либо бюджет, выполни before_intent_wait_command "
                             "с проверенным SHA защищённой main. Перед первым gate и intent также сверь "
                             "cache.token.profile_hash финального Source с elected_source_profile_hash. "
                             "При расхождении вызови эту же команду до любых записей. При state=wait сразу заверши точной "
@@ -4615,6 +4619,23 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                             *native, "--config", str(adapter_config), "inspect-prepared-merge",
                             "--number", str(target["number"]), "--source", target["head"],
                             "--base", "<planned_base>", "--tree", "<index_tree>", "--working-dir", "<merge_worktree>"]
+                        if "before_intent_wait_command" in envelope:
+                            before = list(envelope["before_intent_wait_command"])
+                            before[before.index("before-intent-wait")] = "before-intent-source"
+                            envelope["prepared_source_command"] = [*native, "--config", str(adapter_config),
+                                *before[before.index("merge-checkpoint"):], "--tree", "<index_tree>",
+                                "--working-dir", "<merge_worktree>"]
+                            pre_review_guard += (
+                                "После успешной prepared_tree_check_command и всей долгой подготовки один раз выполни "
+                                "prepared_source_command с тем же деревом и worktree непосредственно перед финальными "
+                                "сверками и первым gate для intent. Это единственный активный финальный refresh за "
+                                "попытку. Если в запуске уже была попытка активного refresh, добавь --passive-only. "
+                                "После команды не вызывай повторно GET ?refresh=true или source-refresh --final. "
+                                "При wait заверши точной result_line, при refused остановись до любых записей. "
+                                "При observed пассивно перепроверь актуальность Source, HEAD, защищённую main, индекс, "
+                                "REVIEW, ship, CI, бюджет, отсутствие intent или неопределённой отправки и все штатные "
+                                "условия перед исходным gate. Если Source вновь истёк, вызови before_intent_wait_command "
+                                "без нового refresh.\n\n")
                         pre_review_guard += (
                             "После разрешения конфликтов и git add, до выбора или публикации base-sync-intent, "
                             "выполни prepared_tree_check_command с точным MERGE_HEAD, git write-tree и абсолютным "

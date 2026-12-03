@@ -79,13 +79,13 @@ def _refusal(error):
 
 
 def refresh(profile_id, environ=None, *, budget_only=False, final=False, reuse_fix_cache_only=False,
-            allow_deferred_insights_read=False):
+            allow_deferred_insights_read=False, reserved_merge_guard=None):
     # The Source meter can replace its decision after a committed debit.
     # Keep the actual spend independent of that later observation outcome.
     final_source_spend = {}
     try:
         result = _refresh(profile_id, environ, budget_only, final, final_source_spend, reuse_fix_cache_only,
-                          allow_deferred_insights_read)
+                          allow_deferred_insights_read, reserved_merge_guard)
     except _REFRESH_ERRORS as error:
         if not final_source_spend:
             raise
@@ -96,7 +96,10 @@ def refresh(profile_id, environ=None, *, budget_only=False, final=False, reuse_f
 
 
 def _refresh(profile_id, environ, budget_only, final, final_source_spend, reuse_fix_cache_only,
-             allow_deferred_insights_read):
+             allow_deferred_insights_read, reserved_merge_guard):
+    if reserved_merge_guard is not None and (not final or reserved_merge_guard["route"] != "fallback_targeted"
+                                              or reserved_merge_guard["queue_id"] != "merge"):
+        raise ValueError("reserved pre-intent Source requires a final targeted MERGE")
     if allow_deferred_insights_read and not reuse_fix_cache_only:
         raise ValueError("a deferred insights read requires --reuse-fix-cache-only")
     if reuse_fix_cache_only and (budget_only or final):
@@ -130,6 +133,10 @@ def _refresh(profile_id, environ, budget_only, final, final_source_spend, reuse_
     expected_attempt["execution_sha256"] = task_execution_fingerprint(task)
     continuation = _Continuation(db, pi, profiles, profile_id, str(matched[2]["id"]),
                                  task.id, marker, expected_attempt, final_source_spend)
+    if reserved_merge_guard is not None:
+        if continuation.guard != reserved_merge_guard:
+            raise ValueError("pre-intent MERGE attempt or reservation changed")
+        continuation.require_final_credit = True
     previous = getattr(pi._scan_lease_context, "continuation", None)
     if previous is not None:
         raise ValueError("nested Native source refresh is forbidden")
