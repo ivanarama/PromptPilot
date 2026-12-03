@@ -16,6 +16,7 @@ from . import fallback_handoff, project_pipeline as pp
 
 RECOVERY = "integration-merge-recovery"
 NEXT_STEP = "confirm-base-sync-done"
+PROFILE_CHANGED = "election_profile_changed"
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -372,7 +373,7 @@ def _passive_source_state(conn, lease, profile_id, profile, data, *, elected_his
     return state, token
 
 
-def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
+def _election_records(conn, task, lease, gate):
     from . import pipeline_item_holds as holds
 
     target = lease["target"]
@@ -389,20 +390,57 @@ def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
                 records[key] = baseline
     if not records:
         raise ValueError("ordinary MERGE election baseline is absent")
+    return records
+
+
+def election_scope_hash(profile):
+    """Keep the MERGE/REVIEW contracts, checker and profile settings bound to the election."""
+    from . import pipeline_insights as pi
+
+    queues = [queue if queue["id"] in {"merge", "review"} else
+              {key: value for key, value in queue.items() if key != "query"}
+              for queue in profile["queues"]]
+    return pi._profile_fingerprint({**profile, "queues": queues})
+
+
+def _bound_source_state(conn, records, lease, profile_id, profile, data):
+    from . import db, pipeline_insights as pi
+
+    first = next(iter(records.values()))["merge_source_election"]
+    history = first.get("recovery_history")
+    initial = first.get("source_token") or {}
+    state, token = _passive_source_state(conn, lease, profile_id, profile, data, elected_history=history)
+    for baseline in records.values():
+        proof = baseline["merge_source_election"]
+        if proof.get("recorded_head") or proof.get("handoff"):
+            raise ValueError("a recorded MERGE send requires canonical reconciliation")
+        if (proof.get("recovery_history") != history or proof.get("source_token") != initial
+                or type(initial.get("revision")) is not int or initial["revision"] > token["revision"]
+                or type(initial.get("epoch")) is not int or initial["epoch"] > token["epoch"]):
+            raise ValueError("Source is outside this ordinary election")
+    if initial.get("profile_hash") != token["profile_hash"]:
+        # Only retire this attempt. A later publication cannot transfer the
+        # signed election, reservation or authority to the replacement profile.
+        old_hash = initial.get("profile_hash")
+        issued, published = initial.get("generated_at"), token.get("generated_at")
+        if (not isinstance(old_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", old_hash)
+                or initial.get("scope_hash") != election_scope_hash(profile)
+                or data["cache"].get("profile_hash") != token["profile_hash"]
+                or not 0 <= initial["revision"] < token["revision"] or initial["epoch"] < 0
+                or type(issued) not in (int, float) or type(published) not in (int, float)
+                or not 0 < issued <= published or not 0 <= time.time() - published < pi._CACHE_TTL_SECONDS
+                or any(row["number"] == lease["target"]["number"] for row in
+                       db.list_pipeline_target_reservations(repository=lease["repository"]))):
+            raise ValueError("Source is outside this ordinary election")
+        return PROFILE_CHANGED, token
+    return state, token
+
+
+def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
+    records = _election_records(conn, task, lease, gate)
     state, error = None, None
     try:
-        first = next(iter(records.values()))["merge_source_election"]
-        history = first.get("recovery_history")
-        state, token = _passive_source_state(conn, lease, profile_id, profile, data, elected_history=history)
-        for baseline in records.values():
-            proof = baseline["merge_source_election"]
-            if proof.get("recorded_head") or proof.get("handoff"):
-                raise ValueError("a recorded MERGE send requires canonical reconciliation")
-            initial = proof.get("source_token") or {}
-            if (proof.get("recovery_history") != history or initial.get("profile_hash") != token["profile_hash"]
-                    or type(initial.get("revision")) is not int or initial["revision"] > token["revision"]
-                    or type(initial.get("epoch")) is not int or initial["epoch"] > token["epoch"]):
-                raise ValueError("Source is outside this ordinary election")
+        state, _ = _bound_source_state(conn, records, lease, profile_id, profile, data)
     except (pp.PipelineError, ValueError, TypeError, KeyError, AttributeError) as exc:
         state, error = None, str(exc)
     # An authenticated later refusal also invalidates an earlier wait receipt.
@@ -411,6 +449,7 @@ def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
         conn.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(baseline), key))
     if error is not None:
         return {"state": "refused", "reason": error, "product_mutation_authorized": False}
+    target = lease["target"]
     result = {"state": "wait" if state else "observed", "reason": state,
               "number": target["number"], "head": target["head"], "product_mutation_authorized": False}
     if state:

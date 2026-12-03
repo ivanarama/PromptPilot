@@ -163,6 +163,113 @@ def test_two_verified_waits_keep_series_active_and_elect_again(attempt, monkeypa
             monkeypatch.setenv("PP_TASK_STARTED_AT", f.task.started_at.isoformat())
 
 
+@pytest.fixture
+def rolling_tail(merge_dispatch):
+    f = merge_dispatch
+    f.profile["queues"].append({"id": "tail", "title": "Tail", "query": "is:pr is:merged merged:>=2026-11-18"})
+    return f
+
+
+@pytest.fixture
+def tail_election(rolling_tail, monkeypatch):
+    return start_attempt(rolling_tail, monkeypatch, elect(rolling_tail, monkeypatch, OLD, "merge"))
+
+
+def rotate_tail(profile):
+    next(queue for queue in profile["queues"] if queue["id"] == "tail")["query"] = "is:pr is:merged merged:>=2026-11-19"
+
+
+def replace_source_profile(f):
+    old = f.data["cache"]["token"]
+    rotate_tail(f.profile)
+    current = pi._profile_fingerprint(f.profile)
+    assert current != old["profile_hash"]
+    f.data["cache"] = pi._cache_metadata("durable", time.time(), old["epoch"] + 1,
+                                         old["revision"] + 1, old["epoch"] + 2, current)
+    return old
+
+
+def test_new_source_profile_after_intent_retires_claim_and_reelects_recovery(tail_election, monkeypatch, capsys):
+    f = tail_election
+    first_gate = f.envelope["gate_command"]
+    old = replace_source_profile(f)
+    assert f.envelope["elected_source_profile_hash"] == old["profile_hash"]
+    assert "перед отправкой сверь" in f.route["prompt"]
+    f.data["diagnostics"] = elect(f, monkeypatch, OLD, "integration-merge-recovery")
+    sid = f.task.series_id
+    hold_key = holds.PREFIX + str(sid)
+    unrelated = json.dumps({"99": {"stage": "merge", "at": time.time(), "head": OLD,
+                                   "reason": "human decision", "task_id": 91}})
+    f.db.set_setting(hold_key, unrelated)
+    budget = f.db.pipeline_github_budget_reservations("github-default")
+    result = observer(f, monkeypatch, capsys)
+    assert result == {"state": "wait", "reason": "election_profile_changed", "number": 42, "head": OLD,
+                      "result_line": "ИТОГ: ПУСТО — нет допуска: election_profile_changed",
+                      "product_mutation_authorized": False}
+    assert f.db.pipeline_github_budget_reservations("github-default") == budget
+    assert not f.db.get_setting("pipeline_merge_before_intent_wait:v1:example")
+    pi.release_execution_admission()
+    f.db.mark_completed(f.task.id, result["result_line"], verdict="ПУСТО")
+    assert f.db.repair_active_series_occurrences(repeat_guard_series_ids=[sid]) == [sid]
+    assert f.db.get_setting(hold_key) == unrelated
+    # Simulate only the normal recurrence becoming due, with the unrelated hold intact.
+    with f.db._connect() as conn:
+        conn.execute("UPDATE tasks SET scheduled_at=NULL WHERE series_id=? AND status='pending'", (sid,))
+    successor = f.db.get_next_runnable()
+    assert successor.id != f.task.id and successor.series_id == sid
+    f.db.set_session_id(successor.id, "new-session")
+    f.data["cache"]["invalidated"] = f.data["cache"]["stale"] = False
+    route = pi.execution_route(f.db.get_task(successor.id), successor.prompt, retain_budget=True)
+    envelope = json.loads(route["prompt"].split("```json\n")[-1].split("\n```")[0])
+    assert route["action"] == "prompt" and route["next_already_run"]
+    assert envelope["gate_command"] != first_gate
+    assert envelope["elected_source_profile_hash"] == pi._profile_fingerprint(f.profile)
+    assert route["target"]["stage"] == "integration-merge-recovery"
+
+
+@pytest.mark.parametrize("fault", ["head", "owner", "foreign-repo", "same-revision", "epoch-rollback",
+                                   "expired", "malformed-token", "changed-checker", "changed-merge",
+                                   "reservation", "pending-send", "recorded-head"])
+def test_profile_change_cannot_hide_an_unresolved_or_divergent_election(tail_election, monkeypatch, capsys, fault):
+    from promptpilot import merge_checkpoint
+    from promptpilot.models import TaskCreate
+
+    f = tail_election
+    old = replace_source_profile(f)
+    diag = f.data["diagnostics"]
+    if fault == "head":
+        diag["merge_executable"][0]["head"] = "f" * 40
+    elif fault == "owner":
+        f.data["diagnostics"] = elect(f, monkeypatch, OLD, "integration-merge-recovery")
+        f.data["diagnostics"]["integration_owner"]["number"] = 51
+    elif fault == "foreign-repo":
+        f.data["repository"] = "another/repository"
+    elif fault == "same-revision":
+        f.data["cache"]["token"]["revision"] = old["revision"]
+    elif fault == "epoch-rollback":
+        f.data["cache"]["token"]["epoch"] = old["epoch"] - 1
+    elif fault == "expired":
+        monkeypatch.setattr(time, "time", lambda: f.data["cache"]["token"]["generated_at"] + pi._CACHE_TTL_SECONDS)
+    elif fault == "malformed-token":
+        f.data["cache"]["token"]["generated_at"] = None
+    elif fault in {"changed-checker", "changed-merge"}:
+        if fault == "changed-checker":
+            f.profile["health_check"]["command"] = ["changed-checker"]
+        else:
+            f.profile["queues"][0]["query"] = "is:pr is:open"
+        fingerprint = pi._profile_fingerprint(f.profile)
+        f.data["cache"]["profile_hash"] = f.data["cache"]["token"]["profile_hash"] = fingerprint
+    elif fault == "reservation":
+        f.db.create_task(TaskCreate(prompt="another worker"))
+        other = f.db.get_next_runnable()
+        assert f.db.reserve_pipeline_target(f.profile["repository"], "merge", 42, OLD, other.id, 300)
+    elif fault == "pending-send":
+        f.db.set_setting(merge_checkpoint.pending_key(f.profile["repository"], {"number": 42, "head": OLD}), "pending")
+    else:
+        assert run_cli(monkeypatch, capsys, f, f.route, "record", old=OLD, head="e" * 40)["state"] == "recorded"
+    assert observer(f, monkeypatch, capsys)["state"] == "refused"
+
+
 def reviewed_history():
     # The two parents of the already-reviewed source in OneBase #2786.
     previous = "dce36bd2819947c28a8babd15ea50321b6b891ce"

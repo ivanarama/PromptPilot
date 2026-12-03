@@ -51,7 +51,8 @@ def observe(conn, task, lease, gate, profile_id, profile, data, base):
         if old_task == task.id:
             conn.execute("DELETE FROM settings WHERE key=?", (key,))
     try:
-        state, token = merge_checkpoint._passive_source_state(conn, lease, profile_id, profile, data)
+        records = merge_checkpoint._election_records(conn, task, lease, gate)
+        state, token = merge_checkpoint._bound_source_state(conn, records, lease, profile_id, profile, data)
         if data["diagnostics"].get("integration_owner") is not None:
             raise ValueError("integration recovery has its own Source protocol")
         if state in (None, "stale"):
@@ -64,7 +65,7 @@ def observe(conn, task, lease, gate, profile_id, profile, data, base):
                 state = "scan_in_progress"
         if state is None:
             return {"state": "observed", "reason": None, "product_mutation_authorized": False}
-        if state not in holds._SOURCE_WAITS | {"invalidated", "stale"}:
+        if state not in holds._SOURCE_WAITS | {"invalidated", "stale", merge_checkpoint.PROFILE_CHANGED}:
             raise ValueError("unrecognized pre-intent Source state")
     except (pp.PipelineError, KeyError, ValueError, TypeError) as exc:
         return {"state": "refused", "reason": str(exc), "product_mutation_authorized": False}

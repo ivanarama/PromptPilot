@@ -4345,7 +4345,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                 except (OSError, sqlite3.Error, KeyError, ValueError, TypeError, RuntimeError):
                     state = "MERGE election Source unavailable"
             if state is None:
-                merge_wait_token = source["cache"]["token"]
+                merge_wait_token = {**source["cache"]["token"], "scope_hash": merge_checkpoint.election_scope_hash(profile)}
                 merge_wait_history = merge_checkpoint.recovery_history(source, fallback_lease)
             else:
                 gate = queue.get("dispatch_gate") or {}
@@ -4553,6 +4553,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                             "gate_command": gate_command, "preflight": preflight}
                 if merge_wait_token is not None and gate_command[-2] == "--lease-file":
                     native = _expanded_command(["{python}", "-m", "promptpilot.project_pipeline"], stage)
+                    envelope["elected_source_profile_hash"] = merge_wait_token["profile_hash"]
                     envelope["source_wait_command"] = [*native, "merge-checkpoint", "source-wait",
                         "--profile", profile_id, "--number", str(target["number"]),
                         "--from", target["head"], *gate_command[-2:]]
@@ -4590,7 +4591,9 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         pre_review_guard += (
                             "Если до первого gate и публикации intent единственная причина остановки "
                             "устаревший или обновляемый Source либо ожидание бюджета, выполни before_intent_wait_command "
-                            "с проверенным SHA защищённой main. При state=wait сразу заверши точной "
+                            "с проверенным SHA защищённой main. Перед первым gate и intent также сверь "
+                            "cache.token.profile_hash финального Source с elected_source_profile_hash. "
+                            "При расхождении вызови эту же команду до любых записей. При state=wait сразу заверши точной "
                             "result_line. При state=observed повторно сверь свежий Source и все финальные условия. "
                             "Команда читает локальный Source, не запускай ещё один refresh. "
                             "После gate, intent или попытки записи ветки действует обычная сверка.\n\n")
@@ -4690,7 +4693,9 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                        "Это будит REVIEW, но не объявляет PR влитым. Без подтверждённого "
                        "done не заявляй успешный handoff. Простое ожидание без изменений "
                        "остаётся ПУСТО. Если intent подтверждён, обновление ветки ещё не "
-                       "отправлялось и единственная причина остановки — временное ожидание "
+                       "отправлялось, перед отправкой сверь cache.token.profile_hash финального Source "
+                       "с elected_source_profile_hash, если он есть. При расхождении вызови source_wait_command "
+                       "сразу и при state=wait закончи точной result_line. Если причина остановки — временное ожидание "
                        "Source или бюджета, исчерпай разрешённое пассивное ожидание и вызови "
                        "source_wait_command из envelope, если он есть. Это только локальное чтение "
                        "для следующей попытки, без повторного refresh. Сохрани intent. При state=wait "
