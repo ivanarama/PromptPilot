@@ -29,13 +29,13 @@ def ordinary(merge_dispatch, monkeypatch):
     return start_ordinary(merge_dispatch, monkeypatch)
 
 
-def start_ordinary(f, monkeypatch):
+def start_ordinary(f, monkeypatch, stage="merge"):
     monkeypatch.setattr(config, "PIPELINE_SNAPSHOT_INTERVAL", 120)
     q = f.profile["queues"][0]
     q["item_blockers"] = True
     q["dispatch_gate"] = {"require_fresh_snapshot": True}
     q["execution"]["merge_confirmation"] = "bounded-v1"
-    f.health = elect(f, monkeypatch, OLD, "merge")
+    f.health = elect(f, monkeypatch, OLD, stage)
     monkeypatch.setattr(pi, "_run_profile_health_check", lambda *_: checker_receipt(f.health))
     def publish():
         return pi.analyze("example", f.db.list_series(), use_cache=False, refresh_diagnostics=True)
@@ -246,11 +246,14 @@ def test_pre_intent_command_in_separate_native_process(ordinary, monkeypatch, tm
 
 
 @pytest.fixture
-def prepared(merge_dispatch, monkeypatch, tmp_path):
+def prepared(merge_dispatch, monkeypatch, tmp_path, request):
     from promptpilot import project_pipeline as project
     from tests.test_base_sync_carry import commit, git
 
     f = merge_dispatch
+    intent_mode = getattr(request, "param", None)
+    if intent_mode:
+        f.profile["repository"] = "ivanarama/onebase"
     f.work = tmp_path / "merge"
     git(tmp_path, "init", "-qb", "main", str(f.work))
     commit(f.work, "common", old="common")
@@ -263,19 +266,22 @@ def prepared(merge_dispatch, monkeypatch, tmp_path):
     f.tree = git(f.work, "write-tree")
     git(f.work, "update-ref", "refs/pull/42/head", f.head)
     global_config = tmp_path / "test.gitconfig"
-    git(f.work, "config", "--file", str(global_config), f"url.{f.work.as_uri()}.insteadOf", "https://github.com/owner/example.git")
+    git(f.work, "config", "--file", str(global_config), f"url.{f.work.as_uri()}.insteadOf",
+        "https://github.com/" + f.profile["repository"] + ".git")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
     f.profile["github_budget"].update(essential_snapshot_headroom=True, refresh_ahead_seconds=150)
     f.profile["github_budget"]["costs"]["insights"]["search"] = 0  # the installed Source meter
     monkeypatch.setattr(sys.modules[__name__], "OLD", f.head)
     # The public dispatcher fixture signs this adapter. Use its exact bytes/digest for the CLI.
     monkeypatch.setattr(project, "load_config", lambda _: {"repository": f.profile["repository"]})
-    start_ordinary(f, monkeypatch)
-    cmd = envelope(f.first)["prepared_source_command"]
+    start_ordinary(f, monkeypatch, intent_mode or "merge")
+    cmd = envelope(f.first)["resume_intent_source_command" if intent_mode else "prepared_source_command"]
     assert cmd.index("--config") < cmd.index("merge-checkpoint")
     f.command = [*cmd[cmd.index("--config"):]]
     for placeholder, value in (("<planned_base>", f.base), ("<index_tree>", f.tree),
-                               ("<merge_worktree>", str(f.work))):
+                               ("<merge_worktree>", str(f.work)), ("<original_intent_id>", "168")):
+        if placeholder not in f.command:
+            continue
         f.command[f.command.index(placeholder)] = value
     return f
 
@@ -316,6 +322,79 @@ def test_reserved_pre_intent_source_reuses_worktree_and_one_credit(prepared, mon
     after = ledger(f)
     assert prepared_cli(f, monkeypatch, capsys) == observed
     assert ledger(f) == after
+
+
+@pytest.mark.parametrize(
+    "prepared,age,refreshed",
+    [("integration-merge-recovery", 312, True), ("merge", 312, True), ("merge", 99, False)],
+    indirect=["prepared"],
+)
+def test_published_intent_reuses_prepared_tree_with_the_correct_credit(
+        prepared, monkeypatch, capsys, age, refreshed):
+    from promptpilot import merge_branch_plan, project_pipeline
+
+    f = prepared
+    seen = []
+    monkeypatch.setattr(project_pipeline, "GitHub", lambda: object())
+
+    def read_intent(gh, adapter, number, intent, old, base):
+        assert (adapter["repository"], number, intent, old, base) == (
+            "ivanarama/onebase", 42, 168, f.head, f.base)
+        seen.append(intent)
+
+    monkeypatch.setattr(merge_branch_plan, "read_intent", read_intent)
+    age_snapshot(f, monkeypatch, age)
+    before = ledger(f)
+    if refreshed:
+        aged_waiter(f)
+    observed = prepared_cli(f, monkeypatch, capsys)
+    assert observed["state"] == "observed", observed
+    assert observed["intent"] == 168 and seen == [168, 168]
+    assert observed["tree"] == f.tree
+    assert (ledger(f) != before) is refreshed
+    assert (observed["source_token"]["revision"] > f.data["cache"]["token"]["revision"]) is refreshed
+
+
+@pytest.mark.parametrize("prepared", ["integration-merge-recovery"], indirect=True)
+def test_changed_existing_intent_does_not_spend_refresh(prepared, monkeypatch, capsys):
+    from promptpilot import merge_branch_plan, project_pipeline
+
+    monkeypatch.setattr(project_pipeline, "GitHub", lambda: object())
+
+    def changed(*_args):
+        raise ValueError("edited incident intent")
+
+    monkeypatch.setattr(merge_branch_plan, "read_intent", changed)
+    age_snapshot(prepared, monkeypatch, 312)
+    before = ledger(prepared)
+    result = prepared_cli(prepared, monkeypatch, capsys)
+    assert result["state"] == "refused" and result["reason"] == "edited incident intent"
+    assert ledger(prepared) == before
+
+
+@pytest.mark.parametrize("prepared", ["integration-merge-recovery"], indirect=True)
+@pytest.mark.parametrize("invalidate", [False, True])
+def test_cli_checks_source_again_after_readonly_send_plan(prepared, monkeypatch, capsys, invalidate):
+    from promptpilot import merge_branch_plan, project_pipeline
+
+    f = prepared
+    cmd = envelope(f.first)["branch_send_plan_command"]
+    cmd = [*cmd[cmd.index("--config"):]]
+    for token, value in (("<planned_base>", f.base), ("<index_tree>", f.tree),
+                         ("<merge_worktree>", str(f.work)), ("<original_intent_id>", "168"),
+                         ("<prepared_commit>", "a" * 40)):
+        cmd[cmd.index(token)] = value
+    f.command = cmd
+    monkeypatch.setattr(project_pipeline, "GitHub", lambda: object())
+
+    def read_plan(gh, adapter, args):
+        assert (args.old, args.base, args.tree, args.intent) == (f.head, f.base, f.tree, 168)
+        if invalidate:
+            pi._discard_cache("example")
+        return {"state": "planned", "product_mutation_authorized": False}
+
+    monkeypatch.setattr(merge_branch_plan, "prepare", read_plan)
+    assert prepared_cli(f, monkeypatch, capsys)["state"] == ("wait" if invalidate else "planned")
 
 
 @pytest.mark.parametrize("change", ["index", "base", "prior-send", "config", "after-index", "after-owner", "after-main", "after-pr"])

@@ -4636,6 +4636,35 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                                 "REVIEW, ship, CI, бюджет, отсутствие intent или неопределённой отправки и все штатные "
                                 "условия перед исходным gate. Если Source вновь истёк, вызови before_intent_wait_command "
                                 "без нового refresh.\n\n")
+                        if ("source_wait_command" in envelope and merge_wait_history is None
+                                and profile.get("repository") == "ivanarama/onebase"):
+                            checked = [*native, "--config", str(adapter_config), "merge-checkpoint"]
+                            exact = ["--profile", profile_id, "--number", str(target["number"]),
+                                     "--from", target["head"], "--base", "<planned_base>",
+                                     "--tree", "<index_tree>", "--working-dir", "<merge_worktree>",
+                                     "--intent", "<original_intent_id>", *gate_command[-2:]]
+                            envelope["branch_send_plan_command"] = [
+                                *checked, "branch-send-plan", *exact, "--to", "<prepared_commit>"]
+                            if merge_pre_intent_wait.enabled(queue, profile):
+                                envelope["resume_intent_source_command"] = [
+                                    *checked, "resume-intent-source", *exact]
+                                pre_review_guard += (
+                                    "Если точный существующий intent подтверждён, обе ветки прежние и PUSH "
+                                    "заведомо не отправлялся, после проверок staged-дерева используй "
+                                    "resume_intent_source_command перед финальной сверкой и отправкой. "
+                                    "Это тот же единственный финальный refresh задачи и он доступен только "
+                                    "за счёт её неиспользованного резерва. Уже работающий scan можно дождаться. "
+                                    "Если refresh уже запускался, используй --passive-only. При observed закончи "
+                                    "прежние финальные проверки; при wait используй точную result_line. "
+                                    "Команда не даёт права публикации и не создаёт intent.\n\n")
+                            pre_review_guard += (
+                                "Перед base-sync push одного проверенного коммита выполни "
+                                "branch_send_plan_command с полными SHA, уже подтверждённым intent и "
+                                "абсолютным merge worktree. На state=planned отправляй только "
+                                "полученный массив push_command целиком после штатных гейтов. "
+                                "В нём полный SHA коммита и git -C, не заменяй их на HEAD или origin. "
+                                "При wait используй source_wait_command, при refused остановись. "
+                                "Сохрани штатные one-send и readback.\n\n")
                         pre_review_guard += (
                             "После разрешения конфликтов и git add, до выбора или публикации base-sync-intent, "
                             "выполни prepared_tree_check_command с точным MERGE_HEAD, git write-tree и абсолютным "
