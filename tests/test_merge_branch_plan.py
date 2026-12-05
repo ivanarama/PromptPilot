@@ -27,7 +27,7 @@ class PublicGitHubReadback:
         self.pr = {
             "number": NUMBER, "state": "open", "draft": False,
             "head": {"repo": {"full_name": REPO}, "sha": args.old, "ref": "feature"},
-            "base": {"repo": {"full_name": REPO}, "sha": args.base, "ref": "main"},
+            "base": {"repo": {"full_name": REPO}, "sha": "a" * 40, "ref": "main"},
             "labels": [{"name": "ship"}, {"name": "reviewed"}],
         }
 

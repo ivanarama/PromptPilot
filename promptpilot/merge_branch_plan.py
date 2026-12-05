@@ -44,7 +44,7 @@ def prepare(gh, config, args):
         pr["number"] != args.number or pr["state"] != "open" or pr["draft"]
         or pr["head"]["repo"]["full_name"] != repo or pr["head"]["sha"] != old
         or pr["base"]["repo"]["full_name"] != repo or pr["base"]["ref"] != "main"
-        or pr["base"]["sha"] != base or branch == "main"
+        or branch == "main"
         or "ship" not in labels or labels & {"hold", "manual", "needs-decision"}
     ):
         raise ValueError("base-sync PR, ref or publication labels changed")
@@ -58,6 +58,8 @@ def prepare(gh, config, args):
     if min(map(int, git("show", "-s", "--format=%at%n%ct", head).split())) <= stamp.timestamp():
         raise ValueError("prepared commit predates its intent")
     remote = f"https://github.com/{repo}.git"
+    # An open conflicted PR can retain its historical REST base SHA. This ref
+    # read checks the protected branch itself together with the feature branch.
     refs = narrow._git(config, working_dir, "ls-remote", "--refs", remote, "refs/heads/main", ref).splitlines()
     if sorted(refs) != sorted([base + "\trefs/heads/main", old + "\t" + ref]):
         raise ValueError("remote base or branch changed before the planned send")
