@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from . import base_sync_carry, merge_finish_proof as narrow, merge_ship_authorization as lineage
+from .merge_done_proof import _REMOTE_NAME
 
 
 def read_intent(gh, config, number, intent, old, base):
@@ -38,13 +39,18 @@ def prepare(gh, config, args):
     stamp = read_intent(gh, config, args.number, args.intent, old, base)
     repo = config["repository"]
     pr = gh.json("api", f"repos/{repo}/pulls/{args.number}")
+    head_repo = (pr["head"]["repo"] or {}).get("full_name", "")
+    same_repo = head_repo == repo
     branch = pr["head"]["ref"]
     labels = {item["name"] for item in pr["labels"]}
     if (
         pr["number"] != args.number or pr["state"] != "open" or pr["draft"]
-        or pr["head"]["repo"]["full_name"] != repo or pr["head"]["sha"] != old
+        or not _REMOTE_NAME.fullmatch(head_repo)
+        or head_repo.rsplit("/", 1)[-1] in (".", "..")
+        or (not same_repo and pr.get("maintainer_can_modify") is not True)
+        or pr["head"]["sha"] != old
         or pr["base"]["repo"]["full_name"] != repo or pr["base"]["ref"] != "main"
-        or branch == "main"
+        or (same_repo and branch == "main")
         or "ship" not in labels or labels & {"hold", "manual", "needs-decision"}
     ):
         raise ValueError("base-sync PR, ref or publication labels changed")
@@ -57,16 +63,21 @@ def prepare(gh, config, args):
         raise ValueError("prepared commit parents or tree differ")
     if min(map(int, git("show", "-s", "--format=%at%n%ct", head).split())) <= stamp.timestamp():
         raise ValueError("prepared commit predates its intent")
-    remote = f"https://github.com/{repo}.git"
+    base_remote = f"https://github.com/{repo}.git"
+    head_remote = f"https://github.com/{head_repo}.git"
     # An open conflicted PR can retain its historical REST base SHA. This ref
     # read checks the protected branch itself together with the feature branch.
-    refs = narrow._git(config, working_dir, "ls-remote", "--refs", remote, "refs/heads/main", ref).splitlines()
-    if sorted(refs) != sorted([base + "\trefs/heads/main", old + "\t" + ref]):
+    base_ref = "refs/heads/main"
+    public_head = ref if same_repo else f"refs/pull/{args.number}/head"
+    refs = narrow._git(config, working_dir, "ls-remote", "--refs", base_remote, base_ref, public_head).splitlines()
+    if sorted(refs) != sorted([base + "\t" + base_ref, old + "\t" + public_head]):
         raise ValueError("remote base or branch changed before the planned send")
+    if not same_repo and narrow._git(config, working_dir, "ls-remote", "--refs", head_remote, ref) != old + "\t" + ref:
+        raise ValueError("fork branch changed before the planned send")
     return {
         "state": "planned", "number": args.number, "intent": args.intent,
         "head": head, "base": base, "tree": tree,
         "push_command": [base_sync_carry.git_bin(config), "--no-replace-objects", "-C", working_dir,
-                         "push", "--force-with-lease=" + ref + ":" + old, remote, head + ":" + ref],
+                         "push", "--force-with-lease=" + ref + ":" + old, head_remote, head + ":" + ref],
         "product_mutation_authorized": False,
     }

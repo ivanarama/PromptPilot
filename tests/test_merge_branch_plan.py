@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -81,6 +82,23 @@ def test_checked_refspec_uses_commit_not_wrong_checkout_head(prepared):
     subprocess.run(plan["push_command"], cwd=wrong_checkout, check=True, capture_output=True)
     assert git(external, "rev-parse", "refs/heads/feature") == args.to
     assert git(external, "rev-parse", "refs/heads/main") == args.base
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_fork_needs_permission_and_uses_its_explicit_remote(prepared, allowed):
+    work, remote, config, args, gh = prepared
+    gh.pr["head"]["repo"]["full_name"] = "contributor/onebase"
+    gh.pr["maintainer_can_modify"] = allowed
+    git(remote, "update-ref", f"refs/pull/{NUMBER}/head", args.old)
+    fork = "https://github.com/contributor/onebase.git"
+    git(work, "config", "--file", os.environ["GIT_CONFIG_GLOBAL"], "--add",
+        f"url.{remote.as_uri()}.insteadOf", fork)
+    if not allowed:
+        with pytest.raises(ValueError, match="publication labels changed"):
+            merge_branch_plan.prepare(gh, config, args)
+        return
+    plan = merge_branch_plan.prepare(gh, config, args)
+    assert plan["push_command"][-2] == fork
 
 
 @pytest.mark.parametrize("case", ["head-token", "main-commit", "wrong-tree", "edited-intent",
