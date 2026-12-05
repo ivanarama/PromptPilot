@@ -2928,8 +2928,9 @@ def worker_lane_policy() -> dict | None:
     """Load generic, profile-owned worker lanes.
 
     A lane is one concurrency slot with an ordered list of preferred queues.
-    ``borrow`` lets its idle slot execute work from another lane.  Profiles
-    without this opt-in retain the historical global priority/FIFO scheduler.
+    ``borrow`` lets its idle slot execute work from another lane. An exclusive
+    lane reserves its slot and confines its queues to their exclusive lanes.
+    Profiles without lanes retain the historical global priority/FIFO scheduler.
     """
     profiles = _profiles()
     lanes = []
@@ -2950,12 +2951,13 @@ def worker_lane_policy() -> dict | None:
             if isinstance(queue, dict) and queue.get("id") is not None
         }
         for raw in configured:
-            if not isinstance(raw, dict) or set(raw) - {"id", "queues", "borrow"}:
+            if not isinstance(raw, dict) or set(raw) - {"id", "queues", "borrow", "exclusive"}:
                 raise ValueError(
-                    "каждая scheduler lane допускает только id, queues и borrow")
+                    "каждая scheduler lane допускает только id, queues, borrow и exclusive")
             lane_id = raw.get("id")
             queues = raw.get("queues")
-            borrow = raw.get("borrow", True)
+            exclusive = raw.get("exclusive", False)
+            borrow = raw.get("borrow", not exclusive)
             if (not isinstance(lane_id, str) or not lane_id.strip()
                     or not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id)):
                 raise ValueError("scheduler lane id должен быть непустым safe-id")
@@ -2977,9 +2979,12 @@ def worker_lane_policy() -> dict | None:
                     f"очереди: {', '.join(unknown)}")
             if not isinstance(borrow, bool):
                 raise ValueError(f"scheduler lane {qualified}.borrow должен быть boolean")
+            if not isinstance(exclusive, bool) or (exclusive and borrow):
+                raise ValueError(
+                    f"scheduler lane {qualified}.exclusive должен быть boolean и исключает borrow:true")
             lanes.append({
                 "id": qualified, "profile_id": profile_id,
-                "queues": list(queues), "borrow": borrow,
+                "queues": list(queues), "borrow": borrow, "exclusive": exclusive,
                 "order": len(lanes),
             })
         for queue in profile.get("queues", []):
@@ -2987,10 +2992,9 @@ def worker_lane_policy() -> dict | None:
             if replicas <= 1:
                 continue
             queue_id = str(queue.get("id"))
-            eligible = sum(
-                lane["profile_id"] == profile_id and queue_id in lane["queues"]
-                for lane in lanes
-            )
+            homes = [lane for lane in lanes
+                     if lane["profile_id"] == profile_id and queue_id in lane["queues"]]
+            eligible = sum(lane["exclusive"] for lane in homes) or len(homes)
             if eligible < replicas:
                 raise ValueError(
                     f"очередь {profile_id}/{queue_id} настроена на {replicas} "
@@ -3037,12 +3041,14 @@ def worker_budget_fairness_policy() -> dict | None:
 def worker_lane_rank(task, policy: dict, busy_lane_ids=()) -> tuple[tuple, str] | None:
     """Return the best free lane and deterministic rank for one task.
 
-    Preferred work always beats borrowed work in a free slot.  Within a lane,
+    Preferred work always beats borrowed work in a free slot. A queue with an
+    exclusive home waits for that home even when another lane is idle. Within a lane,
     the configured queue order is authoritative; ordinary task priority and
     FIFO order break ties.  ``None`` means no configured slot can claim now.
     """
     busy = set(busy_lane_ids or ())
-    free = [lane for lane in policy.get("lanes", []) if lane["id"] not in busy]
+    lanes = policy.get("lanes", [])
+    free = [lane for lane in lanes if lane["id"] not in busy]
     if not free:
         return None
     title = (getattr(task, "series_title", None)
@@ -3061,10 +3067,15 @@ def worker_lane_rank(task, policy: dict, busy_lane_ids=()) -> tuple[tuple, str] 
     created = str(getattr(task, "created_at", ""))
     task_id = int(getattr(task, "id", 0))
     preferred = []
+    exclusive = False
     if matched:
         profile_id, queue_id = matched
-        for lane in free:
-            if lane["profile_id"] != profile_id or queue_id not in lane["queues"]:
+        homes = [lane for lane in lanes
+                 if lane["profile_id"] == profile_id and queue_id in lane["queues"]]
+        exclusive_homes = [lane for lane in homes if lane.get("exclusive")]
+        exclusive = bool(exclusive_homes)
+        for lane in exclusive_homes or homes:
+            if lane["id"] in busy:
                 continue
             preferred.append((
                 (0, lane["queues"].index(queue_id), lane["order"],
@@ -3073,6 +3084,8 @@ def worker_lane_rank(task, policy: dict, busy_lane_ids=()) -> tuple[tuple, str] 
             ))
     if preferred:
         return min(preferred, key=lambda item: item[0])
+    if exclusive:
+        return None
     borrowing = [lane for lane in free if lane["borrow"]]
     if not borrowing:
         return None
