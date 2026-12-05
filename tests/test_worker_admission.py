@@ -99,6 +99,53 @@ def test_lane_claim_is_atomic_and_queue_order_beats_fifo(
     assert lane == "repo:integration"
 
 
+def test_exclusive_integration_slot_survives_an_unrelated_running_task(isolated_db, monkeypatch):
+    from promptpilot import pipeline_insights
+
+    profile = {
+        "queues": [{"id": stage.lower(), "series_contains": f" - {stage}"}
+                   for stage in ("MERGE", "REVIEW", "PLAN")],
+        "scheduler": {"lanes": [
+            {"id": "integration", "queues": ["merge", "review"], "exclusive": True},
+            {"id": "intake", "queues": ["plan"]},
+        ]},
+    }
+    monkeypatch.setattr(pipeline_insights, "_profiles", lambda: {"repo": profile})
+    plan = isolated_db.create_task(TaskCreate(prompt="Repo - PLAN", recurrence="1h", worktree=True))
+    followup = isolated_db.create_task(TaskCreate(prompt="Other background work"))
+
+    claimed, lane = worker._claim_next_task()
+    assert (claimed.id, lane) == (plan.id, "repo:intake")
+    assert worker._claim_next_task(busy_lane_ids=[lane]) == (None, None)
+
+    merge = isolated_db.create_task(TaskCreate(prompt="Repo - MERGE", recurrence="1h", worktree=True))
+    review = isolated_db.create_task(TaskCreate(prompt="Repo - REVIEW", recurrence="1h", worktree=True))
+    claimed, integration = worker._claim_next_task(busy_lane_ids=[lane])
+    assert (claimed.id, integration) == (merge.id, "repo:integration")
+
+    assert isolated_db.mark_completed(plan.id, "done")
+    claimed, ordinary = worker._claim_next_task(busy_lane_ids=[integration])
+    assert (claimed.id, ordinary) == (followup.id, "repo:intake")
+    assert isolated_db.mark_completed(followup.id, "done")
+    assert worker._claim_next_task(busy_lane_ids=[integration]) == (None, None)
+    assert isolated_db.mark_completed(merge.id, "done")
+    claimed, lane = worker._claim_next_task()
+    assert (claimed.id, lane) == (review.id, "repo:integration")
+
+
+def test_exclusive_lane_rejects_borrowing(monkeypatch):
+    from promptpilot import pipeline_insights
+
+    monkeypatch.setattr(pipeline_insights, "_profiles", lambda: {"repo": {
+        "queues": [{"id": "merge"}],
+        "scheduler": {"lanes": [
+            {"id": "integration", "queues": ["merge"], "exclusive": True, "borrow": True},
+        ]},
+    }})
+    with pytest.raises(ValueError, match=r"exclusive.*borrow:true"):
+        pipeline_insights.worker_lane_policy()
+
+
 def test_malformed_optional_profile_falls_back_to_legacy_fifo(
         isolated_db, monkeypatch, capsys):
     from promptpilot import pipeline_insights
