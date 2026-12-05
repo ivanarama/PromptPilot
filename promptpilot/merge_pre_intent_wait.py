@@ -91,7 +91,10 @@ def prepared_state(conn, task, lease, gate, args, profile, data, ledger, *, clai
     from . import fallback_handoff, pipeline_insights as pi, pipeline_sampling
 
     target = lease["target"]
-    if (target["stage"] != "merge" or not merge_checkpoint.SHA.fullmatch(args.base)
+    resuming = args.operation == "resume-intent-source"
+    initial_attempt = resuming and target["stage"] == "merge"
+    stage = merge_checkpoint.RECOVERY if resuming and not initial_attempt else "merge"
+    if (target["stage"] != stage or not merge_checkpoint.SHA.fullmatch(args.base)
             or args.base == args.old or not merge_checkpoint.SHA.fullmatch(args.tree)
             or not Path(args.working_dir).is_absolute() or not Path(args.config).is_absolute()):
         raise ValueError("prepared Source requires the exact ordinary MERGE tree and absolute paths")
@@ -101,7 +104,10 @@ def prepared_state(conn, task, lease, gate, args, profile, data, ledger, *, clai
     records = merge_checkpoint._election_records(conn, task, lease, gate)
     reason, token = merge_checkpoint._bound_source_state(conn, records, lease, args.profile, profile, data)
     health = data["diagnostics"]
-    if (health.get("integration_owner") is not None
+    owner = health.get("integration_owner")
+    if (resuming and (not initial_attempt and owner is None
+                      or merge_checkpoint.recovery_history(data, lease) is not None)
+            or not resuming and owner is not None
             or health["merge_executable"][0].get("base_ref_oid") not in (None, args.base)):
         raise ValueError("prepared MERGE owner or protected base changed")
     published = token.get("generated_at")
@@ -116,6 +122,8 @@ def prepared_state(conn, task, lease, gate, args, profile, data, ledger, *, clai
     need_scan = reason in {"stale", "invalidated", "scan_in_progress", "priority_waiter",
                            "fairness_waiter", "budget_in_flight", "ledger_changed"} or (reason is None and ahead)
     inputs = {"base": args.base, "tree": args.tree}
+    if resuming and not initial_attempt:
+        inputs["intent"] = args.intent
     previous = [row["merge_source_election"].get("pre_intent_scan") for row in records.values()]
     if any(record is not None and record != inputs for record in previous):
         raise ValueError("checked MERGE tree changed since the final Source attempt")
@@ -133,13 +141,17 @@ def prepared_state(conn, task, lease, gate, args, profile, data, ledger, *, clai
 
 def prepare_source(args, env):
     """Reuse the checked worktree in this occurrence, up to its single reserved final refresh."""
-    from . import merge_done_proof, merge_election_source, pipeline_source_refresh
+    from . import merge_branch_plan, merge_done_proof, merge_election_source, pipeline_source_refresh
 
     def check_index(facts):
         merge_done_proof._prepared_index(facts["adapter"], args.working_dir, args.old, args.base, args.tree, local_only=True)
 
     first = merge_checkpoint._apply(args, env)
     check_index(first)
+    resuming = args.operation == "resume-intent-source"
+    if resuming:
+        gh = pp.GitHub()
+        merge_branch_plan.read_intent(gh, first["adapter"], args.number, args.intent, args.old, args.base)
     guard = first["guard"]
 
     def observed(*, claim=False):
@@ -199,6 +211,8 @@ def prepare_source(args, env):
                                               f"https://github.com/{repo}.git", *refs).splitlines()
         if sorted(lines) != sorted(oid + "\t" + name for name, oid in refs.items()):
             raise ValueError("protected main or remote PR HEAD changed")
+        if resuming:
+            merge_branch_plan.read_intent(gh, adapter, args.number, args.intent, args.old, args.base)
     check_index(facts)
     final = observed()
     token = final["source"]
@@ -217,6 +231,8 @@ def prepare_source(args, env):
         result["result_line"] = _result_line(reason)
     else:
         result["source_token"] = final["source"]
+    if resuming:
+        result["intent"] = args.intent
     return result
 
 

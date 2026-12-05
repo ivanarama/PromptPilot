@@ -476,7 +476,8 @@ def _apply(args, env, *, claim_prepared_scan=False, expected_guard=None):
         raise ValueError("MERGE checkpoint requires costed Native admission")
     lease, token = _gate_file(task_id, args.lease_file)
     target = lease["target"]
-    passive = args.operation in {"source-wait", "before-intent-wait", "before-intent-source"}
+    passive = args.operation in {"source-wait", "before-intent-wait", "before-intent-source",
+                                 "resume-intent-source", "branch-send-plan"}
     if (lease.get("target_reservation") or lease["repository"] != profile.get("repository")
             or target["number"] != args.number or not SHA.fullmatch(args.old if passive else args.to)):
         raise ValueError("MERGE checkpoint target differs from the signed ordinary election")
@@ -505,11 +506,26 @@ def _apply(args, env, *, claim_prepared_scan=False, expected_guard=None):
         if (guard["route"] != "fallback_targeted" or guard["started_at"] != marker
                 or row["merge_checkpoint_gate"] != pp.digest([marker, token])):
             raise ValueError("checkpoint requires this attempt's admitted gate lease")
-        if args.operation in {"before-intent-wait", "before-intent-source"}:
+        if args.operation == "branch-send-plan":
+            from . import fallback_handoff
+            adapter = pp.load_config(args.config)
+            if (target["stage"] not in {"merge", RECOVERY}
+                    or not Path(args.config).is_absolute()
+                    or fallback_handoff.config_digest(adapter) != lease["config_sha256"]):
+                raise ValueError("branch send plan differs from the exact signed adapter")
+            records = _election_records(conn, task, lease, row["merge_checkpoint_gate"])
+            state, source = _bound_source_state(conn, records, lease, args.profile, profile, data)
+            if state is None and not db._pipeline_cache_guard_matches(
+                    conn, pi._wake_cache_guard(args.profile, profile, data["cache"])):
+                state = "invalidated"
+            if state:
+                return {"state": "wait", "reason": state, "product_mutation_authorized": False}
+            return {"adapter": adapter, "guard": guard, "source": source}
+        if args.operation in {"before-intent-wait", "before-intent-source", "resume-intent-source"}:
             from . import merge_pre_intent_wait
             if not merge_pre_intent_wait.enabled(matched[2], profile):
                 raise ValueError("pre-intent Source waiting is not enabled for this queue")
-            if args.operation == "before-intent-source":
+            if args.operation in {"before-intent-source", "resume-intent-source"}:
                 return merge_pre_intent_wait.prepared_state(conn, task, lease, row["merge_checkpoint_gate"],
                     args, profile, data, ledger, claim_scan=claim_prepared_scan)
             return merge_pre_intent_wait.observe(conn, task, lease, row["merge_checkpoint_gate"],
@@ -581,32 +597,54 @@ def handed_off(conn, series_id, task_id, raw):
 
 def add_arguments(parser):
     operations = parser.add_subparsers(dest="operation", required=True)
-    for name in ("record", "read", "source-wait", "before-intent-wait", "before-intent-source"):
+    source_ops = {"before-intent-source", "resume-intent-source"}
+    for name in ("record", "read", "source-wait", "before-intent-wait", "before-intent-source",
+                 "resume-intent-source", "branch-send-plan"):
         op = operations.add_parser(name)
         op.add_argument("--profile", required=True)
         op.add_argument("--number", required=True, type=int)
         op.add_argument("--lease-file", required=True)
-        if name in {"record", "read"}:
+        if name in {"record", "read", "branch-send-plan"}:
             op.add_argument("--to", required=True)
         if name != "read":
             op.add_argument("--from", dest="old", required=True)
-        if name in {"record", "before-intent-wait", "before-intent-source"}:
+        if name in {"record", "before-intent-wait", "branch-send-plan"} | source_ops:
             op.add_argument("--base", required=True)
-        if name in {"record", "before-intent-source"}:
+        if name in {"record", "branch-send-plan"} | source_ops:
             op.add_argument("--tree", required=True)
-        if name == "before-intent-source":
+        if name in source_ops | {"branch-send-plan"}:
             op.add_argument("--working-dir", required=True)
+        if name in source_ops:
             op.add_argument("--passive-only", action="store_true")
-        if name == "record":
+        if name in {"record", "resume-intent-source", "branch-send-plan"}:
             op.add_argument("--intent", required=True, type=int)
 
 
 def execute(args):
     try:
-        if args.operation == "before-intent-source":
+        if args.operation == "branch-send-plan":
+            from . import merge_branch_plan
+            start = _apply(args, os.environ)
+            if start.get("state") == "wait":
+                result = start
+            else:
+                result = merge_branch_plan.prepare(pp.GitHub(), start["adapter"], args)
+                final = _apply(args, os.environ, expected_guard=start["guard"])
+                if final.get("state") == "wait":
+                    result = final
+                elif (final["source"]["profile_hash"] != start["source"]["profile_hash"]
+                        or final["source"]["revision"] < start["source"]["revision"]
+                        or final["source"]["epoch"] < start["source"]["epoch"]):
+                    raise ValueError("branch send plan lost its Source observation")
+        elif args.operation in {"before-intent-source", "resume-intent-source"}:
             from . import merge_pre_intent_wait
             result = merge_pre_intent_wait.prepare_source(args, os.environ)
-            if result["state"] == "wait":
+            if result["state"] == "wait" and args.operation == "resume-intent-source":
+                passive_args = argparse.Namespace(**dict(vars(args), operation="source-wait"))
+                passive = _apply(passive_args, os.environ)
+                if passive["state"] in {"refused", "wait"}:
+                    result = passive
+            elif result["state"] == "wait":
                 # Retain the same durable publication wake/passive wait as an ordinary refusal.
                 passive_args = argparse.Namespace(**dict(vars(args), operation="before-intent-wait"))
                 passive = _apply(passive_args, os.environ)
