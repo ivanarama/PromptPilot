@@ -4622,8 +4622,9 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                             "прежние финальные проверки и единственный gate. Разрешение на локальную подготовку "
                             "не разрешает запись. При state=wait закончи точной строкой result_line, "
                             "при state=refused остановись. Для уже подготовленного дерева используй "
-                            "prepared_source_command сразу. Если после неё перед первым gate Source опять истёк "
-                            "либо изменился profile_hash относительно elected_source_profile_hash, вызови "
+                            "prepared_source_command сразу. Перед первым gate и intent также сверь "
+                            "cache.token.profile_hash финального Source с elected_source_profile_hash. "
+                            "Если они различаются или Source опять истёк, вызови "
                             "before_intent_wait_command. При state=wait закончи точной строкой result_line, "
                             "при state=observed перепроверь свежесть Source и остальные финальные условия. "
                             "После gate, intent или попытки записи ветки действует обычная сверка.\n\n")
