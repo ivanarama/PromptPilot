@@ -4611,15 +4611,21 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         before = list(envelope["source_wait_command"])
                         before[before.index("source-wait")] = "before-intent-wait"
                         envelope["before_intent_wait_command"] = [*before, "--base", "<planned_base>"]
+                        envelope["prepare_local_tree_command"] = [
+                            *envelope["before_intent_wait_command"], "--prepare-local"]
                         pre_review_guard += (
-                            "Для уже проверенного дерева сначала выполни prepared_source_command согласно правилам ниже. "
-                            "До подготовки дерева или если после этой команды до первого gate и intent единственная "
-                            "причина остановки — устаревший/обновляемый Source либо бюджет, выполни before_intent_wait_command "
-                            "с проверенным SHA защищённой main. Перед первым gate и intent также сверь "
-                            "cache.token.profile_hash финального Source с elected_source_profile_hash. "
-                            "При расхождении вызови эту же команду до любых записей. При state=wait сразу заверши точной "
-                            "result_line. При state=observed повторно сверь свежий Source и все финальные условия. "
-                            "Команда читает локальный Source, не запускай ещё один refresh. "
+                            "До первого gate или intent сверь HEAD, защищённую main, REVIEW, ship и остальные "
+                            "условия обычной подготовки. Вызови prepare_local_tree_command с проверенным SHA main. "
+                            "При state=prepare или state=observed закончи локальную подготовку, включая проверку дерева "
+                            "и тесты. Истёкший снимок или идущий scan могут совпасть с локальной подготовкой. "
+                            "До любых внешних записей обязателен prepared_source_command со свежим Source, "
+                            "прежние финальные проверки и единственный gate. Разрешение на локальную подготовку "
+                            "не разрешает запись. При state=wait закончи точной строкой result_line, "
+                            "при state=refused остановись. Для уже подготовленного дерева используй "
+                            "prepared_source_command сразу. Если после неё перед первым gate Source опять истёк "
+                            "либо изменился profile_hash относительно elected_source_profile_hash, вызови "
+                            "before_intent_wait_command. При state=wait закончи точной строкой result_line, "
+                            "при state=observed перепроверь свежесть Source и остальные финальные условия. "
                             "После gate, intent или попытки записи ветки действует обычная сверка.\n\n")
                         if (pre_intent_resume and pre_intent_resume["target"] == target
                                 and pre_intent_resume["config_sha256"] == fallback_lease["config_sha256"]):

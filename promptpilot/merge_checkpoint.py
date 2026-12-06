@@ -545,8 +545,10 @@ def _apply(args, env, *, claim_prepared_scan=False, expected_guard=None):
             if args.operation in {"before-intent-source", "resume-intent-source"}:
                 return merge_pre_intent_wait.prepared_state(conn, task, lease, row["merge_checkpoint_gate"],
                     args, profile, data, ledger, claim_scan=claim_prepared_scan)
+            prepare_local = (getattr(args, "prepare_local", False)
+                             and ledger["final_source_cost"] == policy["costs"]["insights"])
             return merge_pre_intent_wait.observe(conn, task, lease, row["merge_checkpoint_gate"],
-                                                 args.profile, profile, data, args.base)
+                                                 args.profile, profile, data, args.base, prepare_local=prepare_local)
         if passive:
             return _pre_send_wait(conn, task, lease, row["merge_checkpoint_gate"], args.profile, profile, data)
         saved = _load(conn, args.profile, lease, args.number, args.to)
@@ -627,6 +629,9 @@ def add_arguments(parser):
             op.add_argument("--from", dest="old", required=True)
         if name in {"record", "before-intent-wait", "branch-send-plan"} | source_ops:
             op.add_argument("--base", required=True)
+        if name == "before-intent-wait":
+            op.add_argument("--prepare-local", action="store_true",
+                            help="allow local tree preparation with an unused final Source reserve")
         if name in {"record", "branch-send-plan"} | source_ops:
             op.add_argument("--tree", required=True)
         if name in source_ops | {"branch-send-plan"}:

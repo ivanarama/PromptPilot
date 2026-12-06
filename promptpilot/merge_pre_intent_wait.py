@@ -14,6 +14,9 @@ from .task_identity import task_execution_fingerprint
 
 
 _PUBLICATION_WAITS = {"scan_in_progress", "invalidated"}
+_RESERVED_REFRESH_WAITS = _PUBLICATION_WAITS | {
+    "stale", "priority_waiter", "fairness_waiter", "budget_in_flight", "ledger_changed",
+}
 
 
 def enabled(queue, profile):
@@ -34,7 +37,8 @@ def _result_line(reason):
     return f"ИТОГ: ПУСТО — нет допуска: {reason}"
 
 
-def observe(conn, task, lease, gate, profile_id, profile, data, base):
+def observe(conn, task, lease, gate, profile_id, profile, data, base, *, prepare_local=False):
+    """Classify Source for an exact election with optional local preparation."""
     from . import config, pipeline_insights as pi, pipeline_item_holds as holds
 
     target = lease["target"]
@@ -56,6 +60,8 @@ def observe(conn, task, lease, gate, profile_id, profile, data, base):
         state, token = merge_checkpoint._bound_source_state(conn, records, lease, profile_id, profile, data)
         if data["diagnostics"].get("integration_owner") is not None:
             raise ValueError("integration recovery has its own Source protocol")
+        if prepare_local and data["diagnostics"]["merge_executable"][0].get("base_ref_oid") not in (None, base):
+            raise ValueError("protected base changed before local MERGE preparation")
         if state in (None, "stale"):
             # A task-bound final refresh can return busy before the sampler
             # publishes a refresh status. Read the active lease in this transaction.
@@ -64,6 +70,10 @@ def observe(conn, task, lease, gate, profile_id, profile, data, base):
             if scan and db._pipeline_scan_lease_guard_matches(
                     conn, {"scope": scope, "token": json.loads(scan["value"])["token"]}):
                 state = "scan_in_progress"
+        if prepare_local and (state is None or state in _RESERVED_REFRESH_WAITS):
+            # Keep the unused credit for the checked tree and final Source.
+            return {"state": "prepare", "reason": state, "number": target["number"], "head": target["head"],
+                    "base": base, "product_mutation_authorized": False}
         if state is None:
             return {"state": "observed", "reason": None, "product_mutation_authorized": False}
         if state not in holds._SOURCE_WAITS | {"invalidated", "stale", merge_checkpoint.PROFILE_CHANGED}:
@@ -119,8 +129,7 @@ def prepared_state(conn, task, lease, gate, args, profile, data, ledger, *, clai
     if reason is None and not db._pipeline_cache_guard_matches(conn, pi._wake_cache_guard(args.profile, profile, data["cache"])):
         reason = "invalidated"
     ahead = not pi._snapshot_has_remaining_ttl(data, pipeline_sampling.refresh_ahead_seconds(profile))
-    need_scan = reason in {"stale", "invalidated", "scan_in_progress", "priority_waiter",
-                           "fairness_waiter", "budget_in_flight", "ledger_changed"} or (reason is None and ahead)
+    need_scan = reason in _RESERVED_REFRESH_WAITS or (reason is None and ahead)
     inputs = {"base": args.base, "tree": args.tree}
     if resuming and not initial_attempt:
         inputs["intent"] = args.intent
