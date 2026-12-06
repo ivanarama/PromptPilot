@@ -293,33 +293,50 @@ def _gate_file(task_id, path):
     return lease, token
 
 
+def _reviewed_parent_hint(candidate, head):
+    if (not isinstance(candidate, dict)
+            or set(candidate) != {"from", "base", "to", "source", "current_head_reviewed",
+                                  "from_review", "consumer_must_verify"}):
+        return False
+    old, base, tip = (candidate[k] for k in ("from", "base", "to"))
+    former_review = candidate["from_review"]
+    return (all(isinstance(s, str) and SHA.fullmatch(s) for s in (old, base, tip))
+            and len({old, base, tip}) == 3 and tip == head
+            and candidate["source"] == "head_parents" and candidate["current_head_reviewed"] is True
+            and isinstance(former_review, dict) and former_review.get("sha") == old
+            and candidate["consumer_must_verify"] == ["base_ancestry", "merge_tree", "required_checks", "timeline_epoch"])
+
+
 def recovery_history(data, lease):
     """Fingerprint reviewed parents already present at election, only for passive waiting.
 
-    None means no candidate. False means one was present but cannot be bound.
-    Neither parentage nor this fingerprint proves a branch write or its outcome.
+    None means no recovery history. False means candidate evidence is inconsistent.
+    Parentage never proves a branch write or its outcome.
     """
     health = data.get("diagnostics") or {}
     target = lease["target"]
     owner = health.get("integration_owner") or {}
     rows = health.get("merge_executable") or []
     candidate = owner.get("base_sync_candidate")
-    row_candidates = [row.get("base_sync_candidate") for row in rows if row.get("number") == target["number"]]
+    matching = [row for row in rows if row.get("number") == target["number"]]
+    row_candidates = [row.get("base_sync_candidate") for row in matching]
     if candidate is None and all(value is None for value in row_candidates):
         return None
-    if (target["stage"] != RECOVERY or data.get("repository") != lease["repository"]
+    if data.get("repository") != lease["repository"]:
+        return False
+    if target["stage"] == "merge" and health.get("integration_owner") is None:
+        # Health also reports parentage for an ordinary, independently
+        # reviewed merge commit. Only an integration owner gives it a recovery
+        # role. Actual local checkpoint and pending-send checks are separate.
+        if (len(matching) == 1 and all(matching[0].get(k) == v for k, v in target.items())
+                and _reviewed_parent_hint(row_candidates[0], target["head"])):
+            return None
+        return False
+    if (target["stage"] != RECOVERY
             or any(owner.get(k) != v for k, v in target.items())
             or len(rows) != 1 or any(rows[0].get(k) != v for k, v in target.items())
-            or not isinstance(candidate, dict)
-            or set(candidate) != {"from", "base", "to", "source", "current_head_reviewed",
-                                  "from_review", "consumer_must_verify"}):
-        return False
-    old, base, head = (candidate.get(k) for k in ("from", "base", "to"))
-    if (not all(isinstance(s, str) and SHA.fullmatch(s) for s in (old, base, head))
-            or len({old, base, head}) != 3 or head != target["head"]
-            or candidate.get("source") != "head_parents" or candidate.get("current_head_reviewed") is not True
-            or candidate.get("from_review") != {"state": "missing", "sha": old}
-            or candidate.get("consumer_must_verify") != ["base_ancestry", "merge_tree", "required_checks", "timeline_epoch"]):
+            or not _reviewed_parent_hint(candidate, target["head"])
+            or candidate["from_review"] != {"state": "missing", "sha": candidate["from"]}):
         return False
     fingerprint = pp.digest(candidate)
     return fingerprint if pp.digest(row_candidates[0]) == fingerprint else False
