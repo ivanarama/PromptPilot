@@ -11,6 +11,28 @@ from .merge_admission_progress import MAX_READS, PROTOCOL, VerifiedProgress, val
 CACHE = "pipeline_merge_progress:v1:"
 
 
+def native_adapter_path(pi, execution, command, working_dir):
+    """Identify the built-in adapter and resolve its config without invoking it."""
+    if not command or command[-2:] != ["next", "merge"]:
+        return None
+    prefix = command[:-2]
+    if prefix[:3] == [sys.executable, "-m", "promptpilot.project_pipeline"]:
+        options = prefix[3:]
+    elif (prefix[:2] == [sys.executable, "pipelinectl"]
+          or len(prefix) >= 2 and Path(prefix[0]).name.lower() in
+          {"pp", "pp.exe", "promptpilot", "promptpilot.exe"} and prefix[1] == "pipelinectl"):
+        options = prefix[2:]
+    else:
+        return None
+    if options and (len(options) != 2 or options[0] != "--config"):
+        return None
+    configured_probe = execution.get("probe_command")
+    if (configured_probe is not None and pi._expanded_command(configured_probe, "merge")
+            != prefix + ["capabilities"]):
+        return None
+    return (Path(working_dir or ".") / (options[1] if options else "pipelinectl.json")).resolve()
+
+
 def _target(queue, data, holds, task, *, legacy_migration=False):
     cache = data.get("cache") or {}
     age, ttl = cache.get("age_seconds"), cache.get("ttl_seconds")
@@ -79,38 +101,12 @@ def measurements(pi, task, profile_id, profile, queue, data, working_dir=None):
         if not isinstance(holds, dict):
             return {}
         command = pi._tool_command(execution, "merge")
-        if not command or command[-2:] != ["next", "merge"] or command.count("--config") > 1:
-            return {}
-        # Only the built-in adapter has the read-only inspection contract.
-        # Do not append a new verb to an arbitrary wrapper or configured shell.
-        prefix = command[:-2]
-        if prefix[:3] == [sys.executable, "-m", "promptpilot.project_pipeline"]:
-            options = prefix[3:]
-        elif (prefix[:2] == [sys.executable, "pipelinectl"]
-              or len(prefix) >= 2 and Path(prefix[0]).name.lower() in
-              {"pp", "pp.exe", "promptpilot", "promptpilot.exe"} and prefix[1] == "pipelinectl"):
-            options = prefix[2:]
-        else:
-            return {}
-        if options and (len(options) != 2 or options[0] != "--config"):
-            return {}
-        configured_probe = execution.get("probe_command")
-        if (configured_probe is not None and pi._expanded_command(configured_probe, "merge")
-                != prefix + ["capabilities"]):
-            return {}
         series = db.get_series(task.series_id) or {}
         root = Path(working_dir or getattr(task, "working_dir", None)
                     or series.get("working_dir") or "").resolve()
-        if not root.is_dir():
+        path = native_adapter_path(pi, execution, command, root)
+        if path is None or not root.is_dir():
             return {}
-        if "--config" in command:
-            index = command.index("--config")
-            if index >= len(command) - 3:
-                return {}
-            path = Path(command[index + 1])
-        else:
-            path = Path("pipelinectl.json")
-        path = (path if path.is_absolute() else root / path).resolve()
         config = pp.load_config(str(path))
         if (config.get("fallback_handoff") != "target-v1"
                 or config["repository"] != profile.get("repository")

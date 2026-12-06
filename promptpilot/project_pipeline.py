@@ -1147,6 +1147,19 @@ def _pending_from_merge_comment_index(state: dict) -> list[dict]:
     )
 
 
+def recent_quiet_merge_comment_index(config: dict, *, max_age_seconds: int) -> bool:
+    """Back off polling only after a recent complete scan with no open intent."""
+    path = _merge_comment_index_path(config)
+    if not path.is_absolute():
+        return False
+    state = _load_merge_comment_index(path, config)
+    if not state["initialized"] or state["checkpoint"] is None:
+        return False
+    checkpoint = _parse_github_timestamp(state["checkpoint"], field="checkpoint")
+    return (0 <= (_utc_now() - checkpoint).total_seconds() < max_age_seconds
+            and not _pending_from_merge_comment_index(state))
+
+
 def _sync_merge_comment_index(gh: GitHub, config: dict, state: dict) -> None:
     # Capture the watermark before issuing the first page.  A full backfill can
     # take many minutes; advancing to max(updated_at) from its eventual result

@@ -2819,8 +2819,11 @@ def dispatch_gate(task) -> dict | None:
                 if isinstance(config.get("backpressure"), dict):
                     return _intake_snapshot_defer(config, data, profile_id, queue_config["id"])
                 return None
-            from .pipeline_item_holds import complete_members, prepare
+            from .pipeline_item_holds import complete_members, ordinary_merge_hold, prepare
             from .merge_progress_probe import measurements
+            ordinary_held, waiting = ordinary_merge_hold(task, profile_id, profile, queue_config, data)
+            if waiting is not None:
+                return waiting
             progress = measurements(sys.modules[__name__], task, profile_id, profile, queue_config, data)
             exclusions = prepare(task, queue_config, data, verified_progress=progress)
             pressure = _backpressure_gate(config, data, excluded_numbers=exclusions)
@@ -2830,7 +2833,7 @@ def dispatch_gate(task) -> dict | None:
             queue = next((item for item in data["queues"]
                           if item["id"] == queue_config["id"]), None)
             admission_members = complete_members(queue)
-            if exclusions and admission_members is not None:
+            if exclusions and admission_members is not None and not ordinary_held:
                 members = {item.get("number") for item in admission_members
                            if isinstance(item, dict)}
                 if members and members.issubset(set(exclusions)):
@@ -3701,7 +3704,8 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         _clear_budget_waiter_after_admission(task)
         return {"action": "prompt", "mode": "skill", "prompt": fallback_prompt}
     profile_id, profile, queue = matched
-    from .pipeline_item_holds import (prepare, claim_progress_attempt, released_progress, recovery_hold_wait,
+    from .pipeline_item_holds import (prepare, claim_progress_attempt, ordinary_merge_hold,
+                                      released_progress, recovery_hold_wait,
                                       progress_attempt_blocked, unproved_progress_hold)
     from .merge_progress_probe import measurements
     from . import merge_ci_dispatch, merge_ci_wait
@@ -3730,6 +3734,9 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                 task, profile_id, profile, queue, progress_data, previous_source_target)
             if waiting is not None:
                 return waiting
+    _, waiting = ordinary_merge_hold(task, profile_id, profile, queue, progress_data, working_dir)
+    if waiting is not None:
+        return waiting
     progress = measurements(sys.modules[__name__], task, profile_id, profile, queue, progress_data,
                             working_dir) if progress_scope and not pending_ci else {}
     if progress_scope and unproved_progress_hold(task, progress_data, progress):

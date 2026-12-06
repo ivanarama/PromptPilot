@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from promptpilot import pipeline_source_refresh
+from promptpilot import pipeline_item_holds, pipeline_source_refresh, project_pipeline as pp
 from promptpilot import config, entrypoint, fallback_handoff, merge_pre_intent_wait, pipeline_insights as pi
 from tests.source_cost_fixtures import checker_receipt
 from tests.test_fallback_handoff import health
@@ -29,13 +29,19 @@ def ordinary(merge_dispatch, monkeypatch):
     return start_ordinary(merge_dispatch, monkeypatch)
 
 
-def start_ordinary(f, monkeypatch, stage="merge"):
+def start_ordinary(f, monkeypatch, stage="merge", *, parent_hint=None):
     monkeypatch.setattr(config, "PIPELINE_SNAPSHOT_INTERVAL", 120)
     q = f.profile["queues"][0]
     q["item_blockers"] = True
     q["dispatch_gate"] = {"require_fresh_snapshot": True}
     q["execution"]["merge_confirmation"] = "bounded-v1"
     f.health = elect(f, monkeypatch, OLD, stage)
+    if parent_hint is not None:
+        f.health["merge_executable"][0]["base_sync_candidate"] = {
+            "from": "a" * 40, "base": "f" * 40, "to": parent_hint, "source": "head_parents",
+            "current_head_reviewed": True, "from_review": {"state": "missing", "sha": "a" * 40},
+            "consumer_must_verify": ["base_ancestry", "merge_tree", "required_checks", "timeline_epoch"],
+        }
     monkeypatch.setattr(pi, "_run_profile_health_check", lambda *_: checker_receipt(f.health))
     def publish():
         return pi.analyze("example", f.db.list_series(), use_cache=False, refresh_diagnostics=True)
@@ -72,6 +78,94 @@ def claim(f):
     assert f.task is not None
     f.db.set_session_id(f.task.id, "resume-session")
     f.task = f.db.get_task(f.task.id)
+
+
+@pytest.mark.parametrize("change", [None, "pending-send", "malformed-hint"])
+def test_reviewed_merge_commit_can_wait_before_first_send(merge_dispatch, monkeypatch, capsys, change):
+    from promptpilot import merge_checkpoint
+
+    f = start_ordinary(merge_dispatch, monkeypatch, parent_hint=BASE if change == "malformed-hint" else OLD)
+    if change == "pending-send":
+        key = merge_checkpoint.pending_key(f.profile["repository"], {"number": 42, "head": OLD})
+        f.db.set_setting(key, "pending")
+    pi._discard_cache("example")
+    result = observe(f, monkeypatch, capsys)
+    if change:
+        assert result["state"] == "refused"
+        assert not f.db.get_setting(merge_pre_intent_wait._key("example"))
+    else:
+        assert (result["state"], result["reason"]) == ("wait", "invalidated")
+        assert f.db.get_setting(merge_pre_intent_wait._key("example"))
+
+
+@pytest.mark.parametrize("change", [None, "fingerprint", "different-head", "second-held", "expired-hold",
+                                    "pending-send", "pending-intent", "old-index", "owner"])
+def test_first_ordinary_hold_defers_without_provider_preflight(
+        merge_dispatch, monkeypatch, tmp_path, change):
+    from promptpilot import merge_checkpoint
+
+    f = start_ordinary(merge_dispatch, monkeypatch)
+    pi.release_execution_admission()
+    repo = f.profile["repository"]
+    adapter = {"repository": repo, "trusted_account": "owner", "health_command": ["checker"],
+               "fallback_handoff": "target-v1"}
+    adapter_path = tmp_path / "adapter.json"
+    adapter_path.write_text(json.dumps(adapter), encoding="utf-8")
+    q = f.profile["queues"][0]
+    q["execution"]["command"] = ["{python}", "-m", "promptpilot.project_pipeline", "--config",
+                                 str(adapter_path), "next", "merge"]
+    monkeypatch.setenv("PP_PIPELINE_STATE_DIR", str(tmp_path))
+    index = pp._new_merge_comment_index(adapter)
+    index.update(initialized=True, checkpoint=pp._format_github_timestamp(
+        pp._utc_now() - timedelta(minutes=31 if change == "old-index" else 0)))
+    if change == "pending-intent":
+        marker = f"<!-- pp:merge-cleanup-intent head={OLD} proof-sha256={'a' * 64} body-sha256={'b' * 64} issues=none -->"
+        comment = {"id": 51, "body": marker, "user": {"login": "owner"}, "created_at": "date",
+                   "updated_at": "date", "issue_url": f"https://api.github.com/repos/{repo}/issues/43"}
+        intent = pp.parse_merge_intent(comment, adapter)
+        assert intent is not None
+        index["intents"]["51"] = intent
+    pp._write_merge_comment_index(pp._merge_comment_index_path(adapter), index)
+
+    target = f.health["merge_executable"][0]
+    if change == "owner":
+        f.health = health("integration-merge-recovery")
+        f.health["integration_owner"]["head"] = OLD
+    elif change != "old-index":
+        f.health["merge_executable"].append(dict(target, number=43, head=BASE))
+    members = [{"number": n, "key": f"pr:{n}", "kind": "pr", "updated_at": "2026-12-06T01:00:00Z",
+                "title": str(n), "labels": []} for n in ([42] if change == "old-index" else [42, 43])]
+    monkeypatch.setattr(pi, "_github_search", lambda *_: {
+        "count": len(members), "items": members, "membership_complete": True})
+    data = f.publish()
+    if change == "pending-send":
+        f.db.set_setting(merge_checkpoint.pending_key(repo, {"number": 43, "head": BASE}), "pending")
+    number = 43 if change == "second-held" else 42
+    head = BASE if change in {"different-head", "second-held"} else OLD
+    at = time.time() - (pipeline_item_holds.TTL + 10 if change == "expired-hold" else 0)
+    hold = {"head": head, "stage": "merge", "at": at}
+    if change == "fingerprint":
+        hold = {"fingerprint": pipeline_item_holds.fingerprints(data, q)[str(number)], "at": at}
+    f.db.set_setting(pipeline_item_holds.PREFIX + str(f.task.series_id), json.dumps({str(number): hold}))
+    preflights = []
+
+    def preflight(_execution, command, *_args, **_kwargs):
+        preflights.append(command)
+        return {"action": "wait", "reason": "canonical scheduler path"}
+
+    monkeypatch.setattr(pi, "_tool_preflight", preflight)
+    gate = pi.dispatch_gate(f.task)
+    route = dispatch(f)
+    if change in (None, "fingerprint"):
+        assert gate["action"] == route["action"] == "defer"
+        assert "#42" in gate["reason"] and route["reason"] == gate["reason"]
+        assert not preflights
+        assert f.db.pipeline_github_budget_reservations("github-default")["count"] == 0
+    else:
+        assert gate is None or "waiting on local admission hold" not in gate["reason"]
+        if change == "old-index":
+            assert gate is None  # the general all-held gate must allow periodic intent reconciliation
+        assert sum(command[-2:] == ["next", "merge"] for command in preflights) == 1
 
 
 @pytest.mark.parametrize("reason", ["scan_in_progress", "invalidated"])
