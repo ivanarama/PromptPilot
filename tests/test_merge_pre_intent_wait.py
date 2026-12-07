@@ -54,8 +54,9 @@ def start_ordinary(f, monkeypatch, stage="merge", *, parent_hint=None):
     return f
 
 
-def observe(f, monkeypatch, capsys, *, head=OLD, base=BASE):
-    cmd = list(envelope(f.first)["before_intent_wait_command"])
+def observe(f, monkeypatch, capsys, *, head=OLD, base=BASE, prepare_local=False):
+    key = "prepare_local_tree_command" if prepare_local else "before_intent_wait_command"
+    cmd = list(envelope(f.first)[key])
     cmd[cmd.index("<planned_base>")] = base
     cmd[cmd.index("--from") + 1] = head
     monkeypatch.setattr(sys, "argv", ["pp", "pipelinectl", *cmd[cmd.index("merge-checkpoint"):]])
@@ -317,12 +318,14 @@ def test_optional_hint_does_not_break_accepted_source_publication(ordinary, monk
     monkeypatch.setattr(merge_pre_intent_wait, "_wake_published", locked)
     assert f.publish()["cache"]["complete"]
 
-def test_pre_intent_command_in_separate_native_process(ordinary, monkeypatch, tmp_path):
+@pytest.mark.parametrize("prepare_local", [False, True])
+def test_pre_intent_command_in_separate_native_process(ordinary, monkeypatch, tmp_path, prepare_local):
     f = ordinary
     pi._discard_cache("example")
     profile = tmp_path / "profiles.json"
     profile.write_text(json.dumps({"profiles": {"example": f.profile}}), encoding="utf-8")
-    cmd = list(envelope(f.first)["before_intent_wait_command"])
+    command = "prepare_local_tree_command" if prepare_local else "before_intent_wait_command"
+    cmd = list(envelope(f.first)[command])
     cmd[cmd.index("<planned_base>")] = BASE
     # The Mac build qualifies the same CLI against its packaged executable.
     executable = os.environ.get("PP_TEST_MAC_NATIVE_BINARY")
@@ -336,7 +339,8 @@ def test_pre_intent_command_in_separate_native_process(ordinary, monkeypatch, tm
     assert result.returncode == 0, result.stdout + result.stderr
     observed = json.loads(result.stdout)
     assert observed["reason"] == "invalidated" and observed["product_mutation_authorized"] is False
-    assert f.db.get_setting(merge_pre_intent_wait._key("example"))
+    assert observed["state"] == ("prepare" if prepare_local else "wait")
+    assert bool(f.db.get_setting(merge_pre_intent_wait._key("example"))) is not prepare_local
 
 
 @pytest.fixture
@@ -400,6 +404,56 @@ def age_snapshot(f, monkeypatch, seconds):
         def now(cls, tz=None):
             return cls.fromtimestamp(current, tz)
     monkeypatch.setattr(pi, "datetime", SourceClock)
+
+
+@pytest.mark.parametrize("reason", ["invalidated", "scan_in_progress", "stale"])
+def test_prepare_locally_during_source_wait_then_use_reserved_final_check(
+        prepared, monkeypatch, capsys, reason):
+    f = prepared
+    if reason == "stale":
+        age_snapshot(f, monkeypatch, 312)
+    elif reason == "invalidated":
+        pi._discard_cache("example")
+    else:
+        assert f.db.acquire_pipeline_scan_lease("github-default", "sampler", 120)["acquired"]
+    initial = ledger(f)
+    with monkeypatch.context() as m:
+        m.setattr(pi, "_github_rate_limits", lambda: pytest.fail("local preparation contacted GitHub"))
+        m.setattr(pi, "analyze", lambda *_a, **_kw: pytest.fail("local preparation refreshed Source"))
+        seen = observe(f, m, capsys, head=f.head, base=f.base, prepare_local=True)
+    assert (seen["state"], seen["reason"], seen["base"]) == ("prepare", reason, f.base)
+    assert not f.db.get_setting(merge_pre_intent_wait._key("example"))
+    assert ledger(f) == initial
+    if reason == "scan_in_progress":
+        assert f.db.release_pipeline_scan_lease("github-default", "sampler")
+    final = prepared_cli(f, monkeypatch, capsys)
+    assert (final["state"], final["base"], final["tree"]) == ("observed", f.base, f.tree)
+
+
+@pytest.mark.parametrize("blocker", ["changed-base", "pending-send", "low", "no-credit"])
+def test_local_preparation_stops_at_real_blockers(prepared, monkeypatch, capsys, blocker):
+    from promptpilot import merge_checkpoint
+
+    f = prepared
+    if blocker == "pending-send":
+        f.db.set_setting(merge_checkpoint.pending_key(
+            f.profile["repository"], {"number": 42, "head": f.head}), "pending")
+    elif blocker == "no-credit":
+        age_snapshot(f, monkeypatch, 312)
+        assert prepared_cli(f, monkeypatch, capsys)["state"] == "observed"
+        pi._discard_cache("example")
+    else:
+        cached = pi.read_cached("example", f.db.list_series())
+        if blocker == "changed-base":
+            cached["diagnostics"]["merge_executable"][0]["base_ref_oid"] = "e" * 40
+        else:
+            cached["cache"]["refresh_blocked"] = "low"
+        monkeypatch.setattr(pi, "read_cached", lambda *_: cached)
+    seen = observe(f, monkeypatch, capsys, head=f.head, base=f.base, prepare_local=True)
+    if blocker in {"low", "no-credit"}:
+        assert (seen["state"], seen["reason"]) == ("wait", "low" if blocker == "low" else "invalidated")
+    else:
+        assert seen["state"] == "refused"
 
 
 @pytest.mark.parametrize("age", [99, 269, 312])
