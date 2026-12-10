@@ -1244,7 +1244,8 @@ def _admit_scan_budget(policy, limits, reservations, lease, priority, task_id, f
 def _github_scan_admission(profile: dict, purpose: str,
                            *, profile_id: str | None = None,
                            budget_route: str | None = None, task=None,
-                           publish_refresh_status: bool = True, final_source: bool = False):
+                           publish_refresh_status: bool = True, final_source: bool = False,
+                           busy_wait_check=None):
     """Admit one expensive scan and hold its cross-process reservation."""
     now = time.time()
     admission_priority = getattr(
@@ -1285,6 +1286,20 @@ def _github_scan_admission(profile: dict, purpose: str,
     try:
         acquired = db.acquire_pipeline_scan_lease(
             policy["lease_scope"], token, policy["lease_seconds"], now=now)
+        if busy_wait_check is not None and acquired.get("state") == "busy":
+            from .merge_election_source import _scan_owner
+
+            deadline = time.monotonic() + min(120, policy["busy_retry_seconds"])
+            while acquired.get("state") == "busy" and time.monotonic() < deadline:
+                busy_wait_check()
+                if db.is_paused():
+                    break
+                if _scan_owner(policy["lease_scope"]) is not None:
+                    time.sleep(max(0, min(3, deadline - time.monotonic())))
+                    continue
+                now = time.time()
+                acquired = db.acquire_pipeline_scan_lease(
+                    policy["lease_scope"], token, policy["lease_seconds"], now=now)
     except Exception as exc:
         decision = _budget_denied(
             policy, state="lease_unavailable",

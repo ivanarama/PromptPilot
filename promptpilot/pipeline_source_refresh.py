@@ -117,7 +117,7 @@ def _refresh(profile_id, environ, budget_only, final, final_source_spend, reuse_
         raise ValueError("replicated Native source refresh requires its start marker")
     # Ordinary workers before this tool exported only PP_TASK_ID. Resolve their
     # exact current start/session/admission from the existing Native ledger.
-    from . import db, pipeline_insights as pi
+    from . import db, fix_source_wait, pipeline_insights as pi
 
     task = db.get_task(int(raw_id))
     if task is None or task.status.value != "running":
@@ -152,10 +152,14 @@ def _refresh(profile_id, environ, budget_only, final, final_source_spend, reuse_
         # scan floor at the actual task priority. Its existing execution promise
         # is counted once by the read-only ledger; it is never reserved again.
         requested_at = time.time()
+        wait_for_slot = (not budget_only and not final and marker is not None
+                         and continuation.guard["route"] == "skill"
+                         and fix_source_wait.enabled(profile_id, profiles[profile_id], matched[2]))
         with pi._github_scan_admission(profiles[profile_id],
                 f"Native source continuation {profile_id}/{matched[2]['id']}",
                 profile_id=profile_id, budget_route="insights", task=task,
-                publish_refresh_status=not budget_only, final_source=final) as admission:
+                publish_refresh_status=not budget_only, final_source=final,
+                busy_wait_check=continuation.check if wait_for_slot else None) as admission:
             if not admission.get("allowed"):
                 result = {"state": "wait", "source_refreshed": False,
                         "admitted_route": continuation.guard["route"],
