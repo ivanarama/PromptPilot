@@ -677,6 +677,44 @@ def test_prepared_observation_must_include_its_new_publication(prepared, monkeyp
     assert result["state"] == "refused" and "differs from the reserved publication" in result["reason"]
 
 
+@pytest.mark.parametrize("collision", ["invalidated", "budget_in_flight", "hard-budget", "changed-target"])
+def test_prepared_source_recovers_on_new_publication_without_second_scan(
+        prepared, monkeypatch, capsys, collision):
+    f = prepared
+    age_snapshot(f, monkeypatch, 269)
+    refresh = pipeline_source_refresh.refresh
+    scanned, slept = [], []
+
+    def collide(*args, **kwargs):
+        scanned.append(True)
+        if collision in {"invalidated", "changed-target"}:
+            result = refresh(*args, **kwargs)
+            assert result["state"] == "refreshed"
+            pi._discard_cache("example")
+            return result
+        return {"state": "wait", "source_refreshed": False,
+                "reason": "low" if collision == "hard-budget" else collision}
+
+    def publish(seconds):
+        assert not slept and 0 < seconds <= 3
+        slept.append(seconds)
+        if collision == "changed-target":
+            f.health["merge_executable"][0]["head"] = "e" * 40
+        assert f.publish()["cache"]["complete"]
+
+    monkeypatch.setattr(pipeline_source_refresh, "refresh", collide)
+    monkeypatch.setattr(time, "sleep", publish)
+    result = prepared_cli(f, monkeypatch, capsys)
+    assert scanned == [True]
+    if collision == "hard-budget":
+        assert (result["state"], result["reason"], slept) == ("wait", "low", [])
+    elif collision == "changed-target":
+        assert result["state"] == "refused" and slept
+    else:
+        assert result["state"] == "observed" and slept
+        assert result["source_token"]["revision"] > f.data["cache"]["token"]["revision"]
+
+
 def test_unfinished_competing_scan_yields_with_old_wait_receipt(prepared, monkeypatch, capsys):
     f = prepared
     age_snapshot(f, monkeypatch, 312)

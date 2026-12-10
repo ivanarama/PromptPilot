@@ -17,6 +17,7 @@ _PUBLICATION_WAITS = {"scan_in_progress", "invalidated"}
 _RESERVED_REFRESH_WAITS = _PUBLICATION_WAITS | {
     "stale", "priority_waiter", "fairness_waiter", "budget_in_flight", "ledger_changed",
 }
+_PASSIVE_REPLACEMENT_WAITS = _PUBLICATION_WAITS | {"priority_waiter", "fairness_waiter", "budget_in_flight"}
 
 
 def enabled(queue, profile):
@@ -196,17 +197,36 @@ def prepare_source(args, env):
                         raise ValueError("prepared MERGE refresh has no reserved publication receipt")
                 elif refreshed.get("state") == "wait":
                     denied = refreshed.get("reason") or (refreshed.get("budget") or {}).get("state")
+                    if (denied == "complete source snapshot was not published"
+                            and observed()["reason"] == "invalidated"):
+                        denied = "invalidated"
                     from .pipeline_item_holds import _SOURCE_WAITS
-                    if denied not in _SOURCE_WAITS:
+                    if denied not in _SOURCE_WAITS | {"invalidated"}:
                         raise ValueError(f"reserved Source could not publish: {denied}")
                     if denied == "scan_in_progress":
                         await_publication()
                 else:
                     raise ValueError("reserved pre-intent Source refresh failed")
+                # The scan itself may have taken longer than the first local
+                # wait. Allow one bounded passive window after its outcome.
+                if denied in _PASSIVE_REPLACEMENT_WAITS - {"scan_in_progress"} or receipt is not None:
+                    deadline = time.monotonic() + first["busy"]
     final = observed()
-    wait = final["reason"] or denied
-    if denied == "scan_in_progress" and final["source"]["revision"] > first["source"]["revision"]:
-        wait = final["reason"]
+    hard_denial = denied if denied is not None and denied not in _PASSIVE_REPLACEMENT_WAITS else None
+    wait = hard_denial or final["reason"] or denied
+    if wait in _PASSIVE_REPLACEMENT_WAITS:
+        # A newer, currently valid publication can satisfy the same exact
+        # election. Poll locally, with no second scan or weaker budget gate.
+        while wait in _PASSIVE_REPLACEMENT_WAITS:
+            if final["reason"] is None and final["source"]["revision"] > first["source"]["revision"]:
+                wait = None
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or db.is_paused():
+                break
+            time.sleep(min(3, remaining))
+            final = observed()
+            wait = final["reason"] or denied
     if wait is None:
         # Older project health rows omit the protected base OID. Observe both GitHub refs
         # in one transport from the signed adapter repository before the final cache fence.
@@ -233,7 +253,7 @@ def prepare_source(args, env):
             or type(receipt.get("epoch")) is not int or type(receipt.get("revision")) is not int
             or token["revision"] < receipt["revision"] or token["epoch"] < receipt["epoch"]):
         raise ValueError("prepared Source differs from the reserved publication")
-    reason = final["reason"] or wait
+    reason = hard_denial or final["reason"] or wait
     result = {"state": "wait" if reason else "observed", "reason": reason, "number": args.number,
               "head": args.old, "base": args.base, "tree": args.tree, "product_mutation_authorized": False}
     if reason:

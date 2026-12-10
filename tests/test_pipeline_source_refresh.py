@@ -279,6 +279,46 @@ def test_busy_scan_lease_preserves_current_admission_without_waiter_edits(contin
     assert f.checks == f.searches == [] and ledger(f) == before
 
 
+@pytest.mark.parametrize("change", [None, "cancelled", "still-busy"])
+def test_managed_fix_waits_out_scan_collision_before_starting_its_one_scan(continuation, monkeypatch, change):
+    f = continuation
+    f.profile["repository"] = "ivanarama/onebase"
+    f.profile["queues"][0]["dispatch_gate"] = {"require_fresh_snapshot": True}
+    f.profile["github_budget"]["busy_retry_seconds"] = 9
+    monkeypatch.setattr(pi, "_profiles", lambda: {"onebase": f.profile})
+    assert f.db.release_pipeline_github_budget("github-default", token="existing-skill",
+        task_id=f.task.id, task_started_at=f.task.started_at)
+    assert f.db.reserve_pipeline_github_budget("github-default", token="original-fix-reservation",
+        task_id=f.task.id, task_started_at=f.task.started_at, profile_id="onebase", queue_id="fix",
+        route="skill", cost=f.profile["github_budget"]["costs"]["skill"], limits=_limits(),
+        minimum_remaining={"core": 250, "search": 2, "graphql": 100})["allowed"]
+    f.env["PP_TASK_STARTED_AT"] = f.task.started_at.isoformat()
+    assert f.db.acquire_pipeline_scan_lease("github-default", "background", 60)["acquired"]
+    before = ledger(f)
+    ticks = [0]
+
+    def wait(seconds):
+        assert f.checks == f.searches == []
+        assert 0 < seconds <= 3
+        ticks[0] += seconds
+        if change == "cancelled":
+            f.db.set_setting(f"cancel_task:{f.task.id}", "1")
+        if change != "still-busy":
+            assert f.db.release_pipeline_scan_lease("github-default", "background")
+
+    monkeypatch.setattr(pi.time, "monotonic", lambda: ticks[0])
+    monkeypatch.setattr(pi.time, "sleep", wait)
+    result = source.refresh("onebase", f.env)
+    assert 0 < ticks[0] <= 9 and ledger(f) == before
+    if change is None:
+        assert result["state"] == "refreshed" and result["source_refreshed"] is True
+        assert f.checks == f.searches == [True]
+    else:
+        assert result["source_refreshed"] is False and f.checks == f.searches == []
+        if change == "still-busy":
+            assert result["budget"]["state"] == "scan_in_progress"
+
+
 def test_equal_priority_waiter_does_not_demote_actual_priority_one(continuation):
     f = continuation
     f.db.create_task(TaskCreate(prompt="other", priority=1))
