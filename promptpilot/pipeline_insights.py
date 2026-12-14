@@ -4855,6 +4855,28 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         preflight = dict(preflight, complete_command=[
             *command[:-2], "complete", complete_stage,
             *_lease_argument(task, preflight["lease"], "complete")])
+    preparation = execution.get("prepare_review")
+    if preparation is not None and stage == "review" and not typed_queue:
+        target = preflight.get("target") or {}
+        complete = preflight.get("complete_command") or []
+        checker = _expanded_command(preparation, stage)
+        if (preflight_action != "audit" or target.get("stage") != "review"
+                or type(target.get("number")) is not int or target["number"] <= 0
+                or not re.fullmatch(r"[0-9a-f]{40}", str(target.get("head", "")))
+                or not checker or len(complete) < 4 or complete[-2] != "--lease-file"):
+            return {"action": "block", "mode": "tool", "profile_id": profile_id,
+                    "queue_id": queue.get("id"), "reason": "Подготовленный REVIEW требует обычную цель, команду проверки и файл lease"}
+        return {
+            "action": "prompt", "mode": "tool", "profile_id": profile_id,
+            "queue_id": queue.get("id"),
+            "prompt": "Подготовленный REVIEW",
+            "prepared_review": {"repository": profile["repository"], "number": target["number"],
+                                "head": target["head"], "prepare": checker, "complete": complete},
+            **({"pipeline_replicas": replica_count, "pipeline_data_dir": scheduler_data_dir,
+                "pipeline_lease_key_file": scheduler_lease_key, "pipeline_target_reservation": target_reservation,
+                "pipeline_task_started_at": scheduler_task_started_at,
+                "pipeline_provider_ownership_kind": provider_ownership_kind} if owned_preflight else {}),
+        }
     prompt = execution.get("prompt")
     custom_prompt = isinstance(prompt, str) and bool(prompt.strip())
     if not custom_prompt:

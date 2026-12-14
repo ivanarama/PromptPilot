@@ -1643,6 +1643,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     pipeline_provider_ownership_kind = None
     pipeline_target_token = None
     target_heartbeat = None
+    prepared_review = None
     if task.series_id:
         try:
             from . import pipeline_insights
@@ -1715,6 +1716,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             from .review_routing_worker import execute as execute_technical_fix
             return execute_technical_fix(task,route)
         agent_prompt = route["prompt"]
+        prepared_review = route.get("prepared_review")
         if prompt_constraint and prompt_constraint not in agent_prompt:
             agent_prompt += "\n\n" + prompt_constraint
         raw_replicas = route.get("pipeline_replicas")
@@ -1813,6 +1815,14 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             "PP_PIPELINE_LEASE_KEY_FILE": pipeline_lease_key_file,
         }
     machine = getattr(task, "machine", None)
+    if prepared_review is not None:
+        from .config import provider_is_codex
+        if (machine or task.detached or getattr(task, "worktree", False)
+                or provider_cfg.get("executor") == "herdr" or workorder_check is not None
+                or not provider_is_codex(provider_cfg) or not provider_cfg.get("prompt_stdin")
+                or task.skip_permissions or getattr(task, "rights", None)):
+            _mark_failed(task, "Подготовленный REVIEW требует локальный Codex CLI со stdin", exit_code=-1)
+            return
 
     host = None
     if machine:
@@ -1900,7 +1910,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     try:
         snapshot_args = ({"provider_snapshot": provider_cfg} if workorder_check is not None else {})
         cmd = build_cmd(provider, agent_prompt, skip_permissions=task.skip_permissions,
-                        session_id=task.session_id, model=task.model, guard=not machine,
+                        session_id=None if prepared_review else task.session_id,
+                        model=task.model, guard=not machine,
                         effort=task.effort, rights=getattr(task, "rights", None), **snapshot_args)
     except RightsUnsupported as exc:
         # Fail closed: a run that asked for narrow rights must not start wide.
@@ -1942,6 +1953,13 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         resolved = shutil.which(cmd[0], path=env.get("PATH"))
         if resolved:
             cmd[0] = resolved
+
+    env.pop("PP_PREPARED_REVIEW", None)
+    if prepared_review is not None:
+        from .prepared_review import wrapper_command
+        env["PP_PREPARED_REVIEW"] = json.dumps(prepared_review, ensure_ascii=False)
+        cmd = wrapper_command(cmd)
+        prompt_stdin = None
 
     # Detached mode: start process and return immediately — for servers/bots that run forever
     if task.detached:
@@ -2264,7 +2282,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         from .herdr_exec import _closing_workflow_verdict
         verdict = _closing_workflow_verdict(
             verdict_source, allow_targeted_stale=allow_targeted_stale)
-        if not verdict and VERDICT_REPAIR and not machine and workorder_check is None:
+        if (not verdict and VERDICT_REPAIR and not machine and workorder_check is None
+                and prepared_review is None):
             # Issue #82: one micro-request beats failing the whole pipeline
             # round (and paying for a full re-run) over a dropped last line.
             repaired = _repair_verdict(task, provider, provider_cfg,
@@ -2291,7 +2310,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     else:
         verdict = parse_verdict(verdict_source)
         if (not verdict and VERDICT_REQUIRED and VERDICT_REPAIR
-                and not machine and workorder_check is None):
+                and not machine and workorder_check is None and prepared_review is None):
             repaired = _repair_verdict(task, provider, provider_cfg,
                                        verdict_source or output, run_dir)
             if repaired:
