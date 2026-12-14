@@ -1271,6 +1271,14 @@ def pipelinectl(args):
     raise SystemExit(run(list(args)))
 
 
+@cli.command("prepared-review-provider", hidden=True,
+             context_settings={"ignore_unknown_options": True})
+@click.argument("args", nargs=-1, type=click.UNPROCESSED)
+def prepared_review_provider(args):
+    from .prepared_review import main
+    raise SystemExit(main(list(args)))
+
+
 @cli.command(name="bot-vk")
 def bot_vk():
     """Start the VK community bot (requires PP_VK_TOKEN and PP_VK_GROUP_ID)."""

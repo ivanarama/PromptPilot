@@ -474,6 +474,35 @@ def test_review_election_reserves_then_selects_next_candidate(
     assert exhausted is None
 
 
+def test_ordinary_review_admission_keeps_preparation_and_completion_out_of_prompt(
+        isolated_db, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    isolated_db.create_task(TaskCreate(prompt="Project - REVIEW", working_dir=str(tmp_path), recurrence="15m"))
+    task = isolated_db.get_next_runnable()
+    queue = {
+        "id": "review",
+        "execution": {"mode": "tool", "command": ["pipelinectl", "next", "review"],
+                      "prepare_review": ["check", "{stage}"]},
+    }
+    monkeypatch.setattr(pipeline_insights, "_matching_queue",
+                        lambda _task: ("p", {"repository": "owner/repo"}, queue))
+    monkeypatch.setattr(pipeline_insights, "_tool_available", lambda *_args: (True, ""))
+    monkeypatch.setattr(pipeline_insights, "_tool_preflight", lambda *_args, **_kwargs: {
+        "action": "audit", "target": _candidate(10, HEAD_A), "lease": "opaque",
+    })
+    route = pipeline_insights.execution_route(task, "full skill", str(tmp_path))
+
+    assert route["action"] == "prompt"
+    assert "full skill" not in route["prompt"] and "opaque" not in route["prompt"]
+    handoff = route["prepared_review"]
+    assert handoff["repository"] == "owner/repo"
+    assert handoff["number"] == 10 and handoff["head"] == HEAD_A
+    assert handoff["prepare"] == ["check", "review"]
+    assert handoff["complete"][:-1] == ["pipelinectl", "complete", "review", "--lease-file"]
+    assert Path(handoff["complete"][-1]).read_text(encoding="ascii") == "opaque"
+
+
 def test_integration_owner_and_content_review_use_distinct_replica_reservations(
         isolated_db, monkeypatch):
     config = {
