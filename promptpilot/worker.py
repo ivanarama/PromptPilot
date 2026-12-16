@@ -1610,6 +1610,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             reason = gate["reason"]
             if gate["action"] == "restrict_prompt":
                 prompt_constraint = gate["prompt_constraint"]
+                if gate.get("environment_waits"):
+                    print(f"  -> Restricted task #{task.id}: {reason}", flush=True)
             if gate["action"] == "defer":
                 next_run = _pipeline_defer_time(gate)
                 if next_run:

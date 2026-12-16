@@ -2642,29 +2642,48 @@ def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=()) -> dict
     active = {item["number"] for field in fields for item in diagnostics[field]
               if isinstance(item, dict) and type(item.get("number")) is int
               and item.get("head")}
-    if len(active) < limit:
+    over_limit = len(active) >= limit
+    restrict = over_limit or policy.get("restrict_to_matches") is True
+    parked = {}
+    if "candidate_environment" in policy:
+        from .candidate_environment import unavailable
+        try:
+            parked = unavailable(policy["candidate_environment"], diagnostics[candidate_field])
+        except ValueError as exc:
+            return {"action": "defer", "defer_for": config.get("defer_for", "10m"),
+                    "reason": f"Проверка окружения отложена: {exc}"}
+    if not restrict and not parked:
         return None
+    excluded_numbers = set(excluded_numbers).union(parked)
     allowed = []
     for item in diagnostics[candidate_field]:
         if not isinstance(item, dict) or type(item.get("number")) is not int:
             continue
         if item["number"] in excluded_numbers:
             continue
-        if any(isinstance(rule, dict) and rule.get("key") in item
+        if not restrict or any(isinstance(rule, dict) and rule.get("key") in item
                and item[rule["key"]] in rule.get("values", [])
                for rule in policy.get("allow_when_match", [])):
             allowed.append(item)
     reason = f"WIP: активных PR {len(active)}, порог новых задач {limit}"
+    if parked:
+        reason += "; нет окружения: " + ", ".join(
+            f"#{number} ({', '.join(missing)})" for number, missing in sorted(parked.items()))
+    selection = (" Не проверяй повторно окружение отложенных задач. Выбери следующую "
+                 "допустимую по правилам очереди. Обязательное восстановление чужой "
+                 "или незавершённой операции не обходи." if parked else "")
     if not allowed:
         return {"action": "defer", "defer_for": config.get("defer_for", "10m"),
-                "reason": reason + "; сначала завершить уже начатое"}
+                "reason": reason + ("; нет доступных кандидатов" if parked or not over_limit
+                                    else "; сначала завершить уже начатое")}
     targets = ", ".join(str(item["number"]) for item in allowed)
     return {
         "action": "restrict_prompt", "reason": reason,
+        **({"environment_waits": parked} if parked else {}),
         "prompt_constraint": (
             "Операторское ограничение приёма новых задач (не разрешение на изменения): "
             + reason + ". В этом запуске выбирай только номера " + targets
-            + ". Остальные новые задачи не начинай. Снимок — только подсказка выбора: "
+            + ". Остальные новые задачи не начинай." + selection + " Снимок — только подсказка выбора: "
             "заново проверь актуальное состояние и все канонические гейты выбранной "
             "задачи. Если эти кандидаты больше не допустимы, закончи без изменений; "
             "не переключайся на другую обычную задачу."),
@@ -2760,6 +2779,9 @@ def dispatch_gate(task) -> dict | None:
                 return _required_snapshot_defer(
                     profile_id, queue_config["id"],
                     "dispatch_gate.require_fresh_snapshot must be a boolean")
+            policy = config.get("backpressure")
+            if isinstance(policy, dict) and "candidate_environment" in policy:
+                require_snapshot = True
             profile_hash = _profile_fingerprint(profile) if require_snapshot else None
             # Dispatch only decides whether starting an agent is useful; every
             # mutation is still protected by the project's own fresh gate.

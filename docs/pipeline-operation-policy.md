@@ -141,6 +141,42 @@ through the existing shared GitHub scan lease and resource budget, not via a
 model or a new unbudgeted API route. The threshold is operator-owned and can be
 changed after observing delivery throughput.
 
+### Local prerequisites for recurring skill work
+
+For a queue with interchangeable candidates, the operator can add these
+optional keys inside the existing `dispatch_gate.backpressure` object.
+
+```json
+{
+  "restrict_to_matches": true,
+  "candidate_environment": {
+    "repository_dir": "/srv/executor/repo",
+    "rules": [
+      {"number": 12, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "git_tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "linux_docker": true},
+      {"number": 13, "head": "cccccccccccccccccccccccccccccccccccccccc",
+       "host": "darwin/amd64"}
+    ]
+  }
+}
+```
+
+Environment rules require a fresh, complete snapshot. Each rule is scoped to
+one number and full HEAD. The worker checks the local Git object type without
+lazy fetching, the host OS/architecture or the Docker server OS (default
+context, then desktop-linux on Windows). It checks again on the next dispatch.
+A changed HEAD retires the old rule. Only configure a local prerequisite when
+the approved work requires it. The checks cannot establish readiness of a
+remote runner, dependency versions or permission for a one-shot attempt.
+
+`restrict_to_matches` keeps the configured exception list in force even below
+the WIP threshold. If no eligible candidates remain, the worker defers
+without invoking a provider. For FIX, enable both queue-level flags
+`item_blockers` and `item_error_holds` to park a measured PR rework after
+a scoped failure for up to 24 hours or until its fingerprint changes.
+Unscoped errors retain the series guard. Keep single-owner and recovery
+queues outside this policy.
+
 ## GitHub budget fairness
 
 The ordinary single-worker OneBase FIX queue checks its required Source before
