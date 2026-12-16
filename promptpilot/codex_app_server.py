@@ -21,6 +21,7 @@ from websockets.uri import parse_uri
 
 from .process_tree import OwnedProcess
 from .remote import ssh_command
+from .version import __version__
 
 
 class Unavailable(RuntimeError):
@@ -84,7 +85,7 @@ class Client:
             if not self.ready.wait(timeout) or self.failure:
                 raise Unavailable("Codex WebSocket handshake failed")
             self.request("initialize", {
-                "clientInfo": {"name": "promptpilot", "version": "0.6.0"},
+                "clientInfo": {"name": "promptpilot", "version": __version__},
                 "capabilities": {"experimentalApi": True},
             })
             self.notify("initialized", {})
