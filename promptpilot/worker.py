@@ -1644,6 +1644,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     pipeline_target_token = None
     target_heartbeat = None
     prepared_review = None
+    integration_provider = None
     if task.series_id:
         try:
             from . import pipeline_insights
@@ -1717,6 +1718,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             return execute_technical_fix(task,route)
         agent_prompt = route["prompt"]
         prepared_review = route.get("prepared_review")
+        integration_provider = route.get("integration_review_provider")
         if prompt_constraint and prompt_constraint not in agent_prompt:
             agent_prompt += "\n\n" + prompt_constraint
         raw_replicas = route.get("pipeline_replicas")
@@ -1788,9 +1790,19 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         elif route.get("mode") == "tool":
             print(f"  -> Pipeline tool route: {route['queue_id']}")
 
-    provider = task.provider or DEFAULT_CLI
+    provider = integration_provider or task.provider or DEFAULT_CLI
 
     provider_cfg = load_providers().get(provider, {})
+    if integration_provider:
+        from .config import provider_is_codex
+        if (workorder_check is not None or pipeline_replicas or prepared_review or task.session_id
+                or getattr(task, "machine", None) or task.detached or getattr(task, "worktree", False)
+                or task.skip_permissions or getattr(task, "rights", None)
+                or provider_cfg.get("executor") == "herdr" or not provider_cfg.get("prompt_stdin")
+                or not provider_is_codex(provider_cfg) or not provider_cfg.get("cmd")):
+            _mark_failed(task, "Интеграционное REVIEW требует отдельный локальный Codex со stdin", exit_code=-1)
+            return
+        print(f"  -> Интеграционное REVIEW через {provider}")
     if workorder_check is not None:
         provider_cfg = workorder_check.provider_snapshot(task, provider_cfg)
     if pipeline_replicas is not None:

@@ -3494,6 +3494,55 @@ def test_pipeline_execution_tool_fallback_skips_preflight_prompt(isolated_db, mo
     assert strict["reason"] == "complex state"
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_legacy_merge_preflight_forwarding_is_opt_in(isolated_db, monkeypatch, tmp_path, enabled):
+    task = isolated_db.create_task(TaskCreate(prompt="Example - MERGE\nrun stage", recurrence="2h"))
+    execution = {"mode": "auto", "stage": "merge", "forward_legacy_merge_fallback": enabled,
+                 "command": ["{python}", "pipelinectl.py", "next", "merge"]}
+    profile = {"title": "Example", "repository": "owner/example",
+               "queues": [{"id": "merge", "series_contains": "Example - MERGE", "execution": execution}]}
+    monkeypatch.setattr(pipeline_insights, "_profiles", lambda: {"example": profile})
+    monkeypatch.setattr(pipeline_insights, "_tool_available", lambda *_: (True, ""))
+    preflight = {"action": "fallback", "reason": "untrusted text"}
+    monkeypatch.setattr(pipeline_insights, "_tool_preflight", lambda *a, **kw: preflight)
+    route = pipeline_insights.execution_route(task, task.prompt, str(tmp_path))
+    assert route["mode"] == "skill"
+    assert ("Не повторяй next" in route["prompt"]) is enabled
+    assert "untrusted text" not in route["prompt"]
+    assert not route.get("target") and not route.get("gate_command")
+    preflight["action"] = "wait"
+    assert pipeline_insights.execution_route(task, task.prompt, str(tmp_path))["action"] == "complete_empty"
+
+
+def test_integration_review_is_a_separate_opt_in(isolated_db, monkeypatch, tmp_path):
+    task = isolated_db.create_task(TaskCreate(prompt="Example - REVIEW\nrun stage", recurrence="2h"))
+    execution = {"mode": "tool", "stage": "review", "prepare_review": ["check"],
+                 "command": ["{python}", "pipelinectl.py", "next", "review"]}
+    profile = {"title": "Example", "repository": "owner/example",
+               "queues": [{"id": "review", "series_contains": "Example - REVIEW", "execution": execution}]}
+    monkeypatch.setattr(pipeline_insights, "_profiles", lambda: {"example": profile})
+    monkeypatch.setattr(pipeline_insights, "_tool_available", lambda *_: (True, ""))
+    preflight = {"action": "fallback", "reason": "integration/base-sync state requires the full skill"}
+    monkeypatch.setattr(pipeline_insights, "_tool_preflight", lambda *a, **kw: preflight)
+
+    def run():
+        return pipeline_insights.execution_route(task, task.prompt, str(tmp_path))
+
+    assert run()["action"] == "block"
+    execution["integration_review_provider"] = "local-codex"
+    route = run()
+    assert route["mode"] == "skill" and "prepared_review" not in route
+    assert route["integration_review_provider"] == "local-codex"
+    assert "Не повторяй next" in route["prompt"]
+    preflight["handoff"] = {}
+    assert run()["action"] == "block"
+    preflight.pop("handoff")
+    preflight["reason"] = "health check is red"
+    assert run()["action"] == "block"
+    preflight["action"] = "wait"
+    assert run()["action"] == "complete_empty"
+
+
 @pytest.mark.parametrize("next_already_run,expected,forbidden", [
     (True, "Pipeline tool selected target; continuing full skill",
      "Pipeline tool unavailable"),

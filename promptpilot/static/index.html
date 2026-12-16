@@ -424,6 +424,36 @@
   .prov-form label { font-size: 13px; color: var(--text2); }
   #schedModal .modal { max-width: 980px; }
   .insights-tools { display:flex; gap:7px; align-items:center; margin-bottom:10px; flex-wrap:wrap; }
+  #pipelineExecutionTools, #pipelineRuns { margin:14px 0 4px; }
+  .pipeline-config { border:1px solid var(--border); border-radius:12px; background:var(--surface2); overflow:hidden; }
+  .pipeline-config-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding:18px; }
+  .pipeline-config-head h3 { margin:0 0 5px; font-size:17px; }
+  .pipeline-config-hint { color:var(--muted); font-size:12px; line-height:1.45; }
+  .pipeline-config-toolbar { display:flex; gap:10px; flex-wrap:wrap; align-items:end; padding:0 18px 15px; }
+  .pipeline-config-toolbar label { display:grid; gap:5px; font-size:12px; }
+  .pipeline-config input, .pipeline-config select { box-sizing:border-box; min-height:32px; max-width:100%; width:100%; padding:5px 8px; color:inherit; background:var(--surface); border:1px solid var(--border); border-radius:6px; }
+  .pipeline-config-toolbar input, .pipeline-config-toolbar select { min-width:140px; }
+  .pipeline-config-grid { overflow-x:auto; border-top:1px solid var(--border); }
+  .pipeline-config table { border-collapse:collapse; width:100%; min-width:610px; }
+  .pipeline-config td, .pipeline-config th { padding:9px 11px; text-align:left; border-bottom:1px solid var(--border); font-size:12px; }
+  .pipeline-config th { color:var(--muted); font-weight:medium; }
+  .pipeline-config td:first-child, .pipeline-config th:first-child { padding-left:18px; }
+  .pipeline-config td:last-child, .pipeline-config th:last-child { padding-right:18px; }
+  .pipeline-config-stage { font-weight:700; white-space:nowrap; }
+  .pipeline-config-schedule { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .pipeline-config-foot { padding:12px 18px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; min-height:25px; }
+  .pipeline-config-foot [role="status"] { color:var(--muted); }
+  .pipeline-fix-route { display:grid; gap:10px; padding:14px 18px; border-top:1px solid var(--border); }
+  .pipeline-fix-route h4 { margin:0; font-size:14px; }
+  .pipeline-fix-route-select { display:grid; gap:5px; width:fit-content; font-size:12px; }
+  .pipeline-fix-route fieldset { border:0; padding:0; margin:0; min-width:0; }
+  .pipeline-fix-route legend { font-size:12px; margin-bottom:5px; padding:0; }
+  .pipeline-fix-issues { display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; }
+  .pipeline-fix-issues label { display:flex; align-items:center; gap:5px; }
+  .pipeline-fix-issues label:has(:disabled) { opacity:.5; }
+  #pipelineFixRule { display:flex; flex-wrap:wrap; gap:10px 18px; }
+  .pipeline-fix-route [hidden] { display:none !important; }
+  .pipeline-config-log { padding:0 18px 14px; font-size:12px; color:var(--muted); }
   .insights-tools select { background:var(--surface2); border:1px solid var(--border); border-radius:6px; color:inherit; padding:6px 9px; }
   .insights-table { width:100%; margin-top:9px; font-size:12px; border-collapse:collapse; table-layout:fixed; }
   .insights-table th, .insights-table td { padding:6px 7px; text-align:left; vertical-align:top; overflow-wrap:normal; }
@@ -1039,7 +1069,9 @@
     </div>
     <div class="insights-tools" id="pipelineProfileTools"><span style="color:var(--muted);font-size:12px">Загрузка профилей…</span></div>
     <div id="pipelineInsights"></div>
-    <div id="pipelineReport" style="display:none"></div>
+    <div id="pipelineReport" hidden></div>
+    <div id="pipelineExecutionTools" hidden></div>
+    <div id="pipelineRuns" hidden></div>
   </div>
 </div>
 
@@ -3317,13 +3349,16 @@ async function wfSendKey(key) {
   } catch (e) { toast('Не удалось отправить клавишу: ' + e.message); }
 }
 
-async function openSchedule() {
+let selectedScheduleSeries = null;
+async function openSchedule(seriesId = null) {
+  selectedScheduleSeries = seriesId;
   document.getElementById('schedModal').classList.add('open');
   const box = document.getElementById('schedList');
   box.innerHTML = 'Загрузка…';
   let series;
   try { series = await fetchJSON(`${API}/schedule`); }
   catch (e) { box.innerHTML = `<div style="color:var(--red)">Не удалось загрузить: ${esc(e.message)}</div>`; return; }
+  if (seriesId !== null) series = series.filter(item => item.id === seriesId);
   if (!series.length) { box.innerHTML = '<div style="color:var(--muted)">Повторяющихся задач нет.</div>'; return; }
   const when = s => s ? new Date(s).toLocaleString() : '—';
   const renderSeries = s => {
@@ -3355,6 +3390,7 @@ async function openSchedule() {
       <span class="prov-badge">прогонов: ${s.runs}</span>
       ${state}
       <div class="prov-cmd">${esc(s.working_dir || 'без директории')}</div>
+      ${selectedScheduleSeries !== null && s.prompt ? `<details style="margin-top:8px"><summary>?????????? ?????</summary><pre style="white-space:pre-wrap;font-size:12px">${esc(s.prompt)}</pre></details>` : ''}
       <div class="prov-cmd">${esc(params)}</div>
       <div class="prov-cmd">Здоровье: ошибок ${Math.round((s.failure_rate || 0)*100)}% · ПУСТО ${Math.round((s.empty_rate || 0)*100)}%${s.avg_duration_seconds ? ` · среднее ${Math.round(s.avg_duration_seconds/60)} мин` : ''}</div>
       <div class="prov-cmd">След.: ${next}</div>
@@ -3399,6 +3435,271 @@ let pipelineView = 'status';
 let pipelineReportHours = 24;
 let pipelineReportRequestId = 0;
 
+let pipelineExecutionProfiles = null;
+let pipelineExecutionSchedules = new Map();
+
+async function loadPipelineExecutionProfiles(profileId) {
+  const box = document.getElementById('pipelineExecutionTools');
+  box.textContent = 'Загрузка настроек…';
+  try {
+    const [data, schedule] = await Promise.all([
+      fetchJSON(`${API}/pipeline-insights/${encodeURIComponent(profileId)}/execution-profiles`),
+      fetchJSON(`${API}/schedule`),
+    ]);
+    if (document.getElementById('pipelineProfileSelect')?.value !== profileId) return;
+    pipelineExecutionProfiles = data;
+    pipelineExecutionSchedules = new Map(schedule.map(series => [series.id, series]));
+    renderPipelineExecutionProfiles(data.active || '');
+  } catch (error) {
+    if (document.getElementById('pipelineProfileSelect')?.value !== profileId) return;
+    pipelineExecutionProfiles = null;
+    box.textContent = String(error.message).includes('Execution profiles are not configured')
+      ? 'Для этого конвейера профили запуска ещё не настроены.'
+      : error.message;
+  }
+}
+
+function pipelineExecutionOptions(items, selected, emptyLabel = '') {
+  return items.map(value => `<option value="${escAttr(value)}"${value === selected ? ' selected' : ''}>${esc(value || emptyLabel)}</option>`).join('');
+}
+
+function pipelineRoleFields(key, title, role) {
+  const providers = pipelineExecutionProfiles.providers;
+  const choices = providers[role.provider] || {models: [], efforts: []};
+  const listId = `pipeline-execution-models-${key}`;
+  return `<td><select data-role-provider aria-label="${escAttr(title)}: провайдер">${pipelineExecutionOptions(Object.keys(providers), role.provider)}</select></td>
+    <td><input data-role-model aria-label="${escAttr(title)}: модель" list="${escAttr(listId)}" value="${escAttr(role.model || '')}" placeholder="По умолчанию">
+    <datalist id="${escAttr(listId)}">${pipelineExecutionOptions(choices.models, role.model)}</datalist></td>
+    <td><select data-role-effort aria-label="${escAttr(title)}: effort">${pipelineExecutionOptions(['', ...choices.efforts], role.effort || '', 'По умолчанию')}</select></td>`;
+}
+
+function pipelineExecutionSchedule(queue) {
+  if (!queue.series.length) return '<span class="pipeline-config-hint">Серия не создана</span>';
+  return queue.series.map(({id}) => {
+    const s = pipelineExecutionSchedules.get(id);
+    if (!s) return '<span class="pipeline-config-hint">Серия недоступна</span>';
+    const state = s.paused ? 'Пауза' : s.broken ? 'Требует внимания' : 'Активна';
+    const interval = s.effective_recurrence || s.recurrence || '—';
+    return `<div class="pipeline-config-schedule">
+      <span>${esc(interval)}</span><span class="prov-badge">${esc(state)}</span>
+      <button type="button" class="btn btn-sm btn-ghost" data-schedule-id="${id}">Расписание</button>
+    </div>`;
+  }).join('');
+}
+
+function pipelineFixRouteFields(config, route) {
+  const model = esc(config.model);
+  return `<section class="pipeline-fix-route" aria-labelledby="pipelineFixRouteTitle">
+    <h4 id="pipelineFixRouteTitle">Делегирование FIX</h4>
+    <label class="pipeline-fix-route-select">Кто готовит патч
+      <select id="pipelineFixMode">
+        <option value="off"${route.mode === 'off' ? ' selected' : ''}>Основная модель</option>
+        <option value="flash"${route.mode === 'flash' ? ' selected' : ''}>DeepSeek V4.1 Flash Free</option>
+        <option value="flash-zodchi"${route.mode === 'flash-zodchi' ? ' selected' : ''}>DeepSeek V4.1 Flash Free + Зодчий</option>
+      </select>
+    </label>
+    <div id="pipelineFixRule">
+      <label class="pipeline-fix-route-select">Какие задачи делегировать
+        <select id="pipelineFixScope">
+          <option value="simple"${route.scope === 'simple' ? ' selected' : ''}>Простые FIX по правилу</option>
+          <option value="reviewed"${route.scope === 'reviewed' ? ' selected' : ''}>Только проверенные заявки из списка</option>
+        </select>
+      </label>
+      <label id="pipelineFixLimit" class="pipeline-fix-route-select">Максимум изменяемых файлов
+        <select id="pipelineFixMaxFiles">${[1, 2, 3].map(value => `<option value="${value}"${route.max_files === value ? ' selected' : ''}>${value}</option>`).join('')}</select>
+      </label>
+    </div>
+    <fieldset id="pipelineFixIssues">
+      <legend>Заявки для ${model}</legend>
+      <div class="pipeline-fix-issues">${(config.issues || []).map(issue => `<label>
+        <input type="checkbox" data-fix-issue="${Number(issue)}"${route.issues.includes(issue) ? ' checked' : ''}>#${Number(issue)}
+      </label>`).join('')}</div>
+    </fieldset>
+    <p id="pipelineFixHint" class="pipeline-config-hint" style="margin:0"></p>
+  </section>`;
+}
+
+function updatePipelineFixFields(config) {
+  const select = document.getElementById('pipelineFixMode');
+  const scope = document.getElementById('pipelineFixScope');
+  const rule = document.getElementById('pipelineFixRule');
+  const limit = document.getElementById('pipelineFixLimit');
+  const fieldset = document.getElementById('pipelineFixIssues');
+  const hint = document.getElementById('pipelineFixHint');
+  const update = chooseDefaults => {
+    const mode = select.value;
+    const simple = scope.value === 'simple';
+    const allowed = (mode === 'flash-zodchi' ? config.zodchi_issues : config.issues) || [];
+    const inputs = [...fieldset.querySelectorAll('[data-fix-issue]')];
+    rule.hidden = mode === 'off';
+    limit.hidden = !simple;
+    fieldset.hidden = mode === 'off' || simple;
+    for (const input of inputs) {
+      input.disabled = fieldset.hidden || !allowed.includes(Number(input.dataset.fixIssue));
+    }
+    if (chooseDefaults && !inputs.some(input => !input.disabled && input.checked)) {
+      for (const input of inputs) if (!input.disabled) input.checked = true;
+    }
+    hint.textContent = mode !== 'off' && simple
+      ? 'Подходят локальные исправления Go с понятным воспроизведением и существующим тестом вне редактируемых файлов. Остальные задачи ведёт основная модель.'
+      : {
+      'off': 'FIX выполняет модель из таблицы выше.',
+      'flash': 'DeepSeek готовит патч для отмеченных заявок. Основной исполнитель проверяет результат перед публикацией.',
+      'flash-zodchi': 'Доступны заявки с готовым профилем проверок. DeepSeek готовит патч, Зодчий запускает проверки.',
+    }[mode];
+  };
+  select.onchange = () => update(true);
+  scope.onchange = () => update(true);
+  update(false);
+}
+
+function renderPipelineExecutionProfiles(name) {
+  const data = pipelineExecutionProfiles;
+  if (!data) return;
+  const box = document.getElementById('pipelineExecutionTools');
+  const names = Object.keys(data.profiles).sort();
+  const selected = data.profiles[name] || {};
+  const fixDelegation = data.fix_delegation;
+  const fixRoute = data.fix_routes?.[name] || {mode: 'off', scope: 'simple', max_files: 2, issues: []};
+  box.innerHTML = `<section class="pipeline-config" aria-labelledby="pipelineExecutionTitle">
+    <header class="pipeline-config-head">
+      <div><h3 id="pipelineExecutionTitle">Профили запуска</h3>
+      <div class="pipeline-config-hint">Выбери модели по этапам. Профиль применяется к следующим запускам. Интервалы и паузы задаются в расписании каждого этапа.</div></div>
+      <span class="prov-badge">Активный: ${esc(data.active || 'не выбран')}</span>
+    </header>
+    <div class="pipeline-config-toolbar">
+      <label>Профиль <select id="pipelineExecutionPicker">${pipelineExecutionOptions(['', ...names], name, 'Новый профиль')}</select></label>
+      <label>Имя для сохранения <input id="pipelineExecutionName" value="${escAttr(name)}" placeholder="например, evening"></label>
+    </div>
+    <div class="pipeline-config-grid"><table>
+      <thead><tr><th scope="col">Этап</th><th scope="col">Провайдер</th><th scope="col">Основная модель</th><th scope="col">Effort</th><th scope="col">Расписание</th></tr></thead>
+      <tbody>${Object.entries(data.queues).map(([key, queue]) => `<tr data-role-key="${escAttr(key)}">
+        <th scope="row" class="pipeline-config-stage">${esc(queue.title)}</th>
+        ${pipelineRoleFields(key, queue.title, selected[key] || queue.series[0] || {provider: Object.keys(data.providers)[0]})}
+        <td>${pipelineExecutionSchedule(queue)}</td>
+      </tr>`).join('')}</tbody>
+    </table></div>
+    ${fixDelegation ? pipelineFixRouteFields(fixDelegation, fixRoute) : ''}
+    <div class="pipeline-config-foot">
+      <button type="button" class="btn btn-sm btn-primary" id="pipelineExecutionApply">Применить профиль</button>
+      <button type="button" class="btn btn-sm btn-ghost" id="pipelineExecutionSave">Сохранить без применения</button>
+      <span id="pipelineExecutionMessage" role="status"></span>
+    </div>
+    ${data.delegations?.length ? `<details class="pipeline-config-log"><summary>Делегированные задания (${data.delegations.length})</summary>
+      <ul>${data.delegations.map(item => {
+        const checks = Array.isArray(item.checks) ? item.checks : [];
+        const tokens = item.usage?.inputTokens;
+        const status = item.candidate_ready ? 'Патч готов к ревью' : item.decision === 'fallback' ? 'Возврат основной модели' : 'Патча нет';
+        return `<li>#${esc(String(item.issue))}${item.pilot ? ' · пилот' : ''} · ${esc(item.executor === 'zodchi' ? 'Зодчий ' + item.mode : 'Flash')} · ${esc(item.model || '')} · ${esc(item.at || '')} · ${status}${checks.length ? ' · проверки ' + checks.filter(check => check.code === 0).length + '/' + checks.length : ''}${Number.isInteger(tokens) ? ' · ' + tokens.toLocaleString('ru-RU') + ' входных токенов' : ''}${item.reason ? `<div class="pipeline-config-hint">${esc(item.reason)}</div>` : ''}</li>`;
+      }).join('')}</ul>
+    </details>` : ''}
+    </section>`;
+  document.getElementById('pipelineExecutionPicker').onchange = event => renderPipelineExecutionProfiles(event.target.value);
+  if (fixDelegation) updatePipelineFixFields(fixDelegation);
+  box.querySelectorAll('[data-role-key]').forEach(row => {
+    const provider = row.querySelector('[data-role-provider]');
+    provider.onchange = () => {
+      const {models, efforts} = data.providers[provider.value];
+      row.querySelector('datalist').innerHTML = pipelineExecutionOptions(models);
+      row.querySelector('[data-role-model]').value = '';
+      row.querySelector('[data-role-effort]').innerHTML = pipelineExecutionOptions(['', ...efforts], '', 'По умолчанию');
+    };
+  });
+  box.querySelectorAll('[data-schedule-id]').forEach(button => {
+    button.onclick = () => openSchedule(Number(button.dataset.scheduleId));
+  });
+  document.getElementById('pipelineExecutionSave').onclick = () => savePipelineExecutionProfile(false);
+  document.getElementById('pipelineExecutionApply').onclick = () => savePipelineExecutionProfile(true);
+}
+
+async function savePipelineExecutionProfile(activate) {
+  const project = document.getElementById('pipelineProfileSelect').value;
+  const name = document.getElementById('pipelineExecutionName').value.trim();
+  const feedback = document.getElementById('pipelineExecutionMessage');
+  if (!name) { feedback.textContent = 'Введи имя профиля'; return; }
+  const roles = Object.fromEntries([...document.querySelectorAll('#pipelineExecutionTools [data-role-key]')].map(row => [
+    row.dataset.roleKey, {
+      provider: row.querySelector('[data-role-provider]').value,
+      model: row.querySelector('[data-role-model]').value.trim() || null,
+      effort: row.querySelector('[data-role-effort]').value || null,
+    },
+  ]));
+  const fixMode = document.getElementById('pipelineFixMode');
+  const fixRoute = fixMode ? {
+    mode: fixMode.value,
+    scope: document.getElementById('pipelineFixScope').value,
+    max_files: Number(document.getElementById('pipelineFixMaxFiles').value),
+    issues: [...document.querySelectorAll('#pipelineFixIssues input:checked:not(:disabled)')]
+      .map(input => Number(input.dataset.fixIssue)),
+  } : null;
+  if (fixRoute && fixRoute.mode !== 'off' && fixRoute.scope === 'reviewed' && !fixRoute.issues.length) {
+    feedback.textContent = 'Выбери хотя бы одну заявку для делегирования FIX.';
+    return;
+  }
+  try {
+    const data = await fetchJSON(`${API}/pipeline-insights/${encodeURIComponent(project)}/execution-profiles/${encodeURIComponent(name)}`, {
+      method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({roles, activate, fix_route: fixRoute}),
+    });
+    if (document.getElementById('pipelineProfileSelect')?.value !== project) return;
+    pipelineExecutionProfiles = data;
+    renderPipelineExecutionProfiles(name);
+    document.getElementById('pipelineExecutionMessage').textContent = activate ? 'Применено к следующим запускам' : 'Сохранено';
+  } catch (error) { feedback.textContent = error.message; }
+}
+
+async function loadPipelineRuns(profileId) {
+  const box = document.getElementById('pipelineRuns');
+  box.textContent = 'Загрузка запусков…';
+  try {
+    const [pipeline, schedule] = await Promise.all([
+      fetchJSON(`${API}/pipeline-insights/${encodeURIComponent(profileId)}?refresh=false`),
+      fetchJSON(`${API}/schedule`),
+    ]);
+    if (pipelineView !== 'runs' || document.getElementById('pipelineProfileSelect')?.value !== profileId) return;
+    const byId = new Map(schedule.map(series => [series.id, series]));
+    const item = (id, label, when, reason) => id
+      ? `<button type="button" class="btn btn-sm btn-ghost" data-pipeline-task="${Number(id)}">#${Number(id)}</button>
+        <span>${esc(label || '')}</span>
+        ${when ? `<div class="pipeline-config-hint">${esc(new Date(when).toLocaleString())}</div>` : ''}
+        ${reason ? `<div class="pipeline-config-hint">${esc(reason)}</div>` : ''}`
+      : '<span class="pipeline-config-hint">Нет запуска</span>';
+    const rows = (pipeline.queues || []).map(queue => {
+      const ids = (queue.series_replicas || []).map(replica => replica.series_id);
+      if (!ids.length && queue.series_id) ids.push(queue.series_id);
+      const series = [...new Set(ids)].map(id => byId.get(id)).filter(Boolean);
+      if (!series.length) {
+        return `<tr><th scope="row">${esc(queue.title)}</th><td colspan="2">Серия не настроена</td></tr>`;
+      }
+      return series.map(s => `<tr>
+        <th scope="row" class="pipeline-config-stage">${esc(queue.title)}</th>
+        <td>${item(s.next_task_id, s.paused ? 'Пауза' : STATUS_RU[s.next_status] || s.next_status, s.paused ? null : s.next_run_at, s.next_error)}</td>
+        <td>${item(s.last_task_id, s.last_verdict || STATUS_RU[s.last_status] || s.last_status, s.last_at)}</td>
+      </tr>`).join('');
+    }).join('');
+    box.innerHTML = `<section class="pipeline-config" aria-labelledby="pipelineRunsTitle">
+      <header class="pipeline-config-head"><div><h3 id="pipelineRunsTitle">Запуски этапов</h3>
+        <div class="pipeline-config-hint">Нажми номер, чтобы открыть задачу и её журнал. Заявки и PR GitHub находятся во вкладке «Состояние».</div></div></header>
+      <div class="pipeline-config-grid"><table>
+        <thead><tr><th scope="col">Этап</th><th scope="col">Следующий запуск</th><th scope="col">Последний результат</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>
+    </section>`;
+    box.querySelectorAll('[data-pipeline-task]').forEach(button => {
+      button.onclick = async () => {
+        try {
+          await toggleTask(Number(button.dataset.pipelineTask));
+          closePipelines();
+          document.getElementById('taskList').scrollIntoView({block:'start'});
+        } catch (error) { toast(error.message); }
+      };
+    });
+  } catch (error) {
+    if (pipelineView === 'runs' && document.getElementById('pipelineProfileSelect')?.value === profileId) {
+      box.textContent = error.message;
+    }
+  }
+}
+
 async function loadPipelineProfiles() {
   const box = document.getElementById('pipelineProfileTools');
   try {
@@ -3407,7 +3708,9 @@ async function loadPipelineProfiles() {
     box.innerHTML = `<select id="pipelineProfileSelect" aria-label="Профиль конвейера" onchange="loadSelectedPipelineView(false)">${profiles.map(p=>`<option value="${escAttr(p.id)}">${esc(p.title)}</option>`).join('')}</select>
       <div class="pipeline-view-tabs" role="tablist" aria-label="Представление конвейера">
         <button type="button" class="pipeline-view-tab" id="pipelineStatusTab" role="tab" onclick="setPipelineView('status')">Состояние</button>
+        <button type="button" class="pipeline-view-tab" id="pipelineRunsTab" role="tab" onclick="setPipelineView('runs')">Запуски</button>
         <button type="button" class="pipeline-view-tab" id="pipelineReportTab" role="tab" onclick="setPipelineView('report')">Итоги</button>
+        <button type="button" class="pipeline-view-tab" id="pipelineSetupTab" role="tab" onclick="setPipelineView('setup')">Настройка</button>
       </div>
       <button class="btn btn-sm btn-ghost" id="pipelineRefreshButton" onclick="loadSelectedPipelineView(true)">↻ Обновить GitHub</button>`;
     syncPipelineViewControls();
@@ -3419,39 +3722,36 @@ function openPipelines() {
   document.getElementById('pipelineModal').classList.add('open');
   document.getElementById('pipelineInsights').innerHTML = '';
   document.getElementById('pipelineReport').innerHTML = '';
-  pipelineView = 'status';
+  pipelineView = ({'#pipeline-setup':'setup', '#pipeline-runs':'runs'})[location.hash] || 'status';
   loadPipelineProfiles();
 }
 
 function closePipelines() { document.getElementById('pipelineModal').classList.remove('open'); }
 
 function syncPipelineViewControls() {
-  const status = pipelineView === 'status';
-  const statusBox = document.getElementById('pipelineInsights');
-  const reportBox = document.getElementById('pipelineReport');
-  if (statusBox) statusBox.style.display = status ? '' : 'none';
-  if (reportBox) reportBox.style.display = status ? 'none' : '';
-  const statusTab = document.getElementById('pipelineStatusTab');
-  const reportTab = document.getElementById('pipelineReportTab');
-  if (statusTab) {
-    statusTab.classList.toggle('active', status);
-    statusTab.setAttribute('aria-selected', String(status));
-  }
-  if (reportTab) {
-    reportTab.classList.toggle('active', !status);
-    reportTab.setAttribute('aria-selected', String(!status));
+  for (const [view, panel, tab] of [
+    ['status', 'pipelineInsights', 'pipelineStatusTab'],
+    ['report', 'pipelineReport', 'pipelineReportTab'],
+    ['setup', 'pipelineExecutionTools', 'pipelineSetupTab'],
+    ['runs', 'pipelineRuns', 'pipelineRunsTab'],
+  ]) {
+    const selected = pipelineView === view;
+    document.getElementById(panel).hidden = !selected;
+    const control = document.getElementById(tab);
+    if (control) {
+      control.classList.toggle('active', selected);
+      control.setAttribute('aria-selected', String(selected));
+    }
   }
   const refresh = document.getElementById('pipelineRefreshButton');
   if (refresh) {
-    refresh.textContent = status ? '↻ Обновить GitHub' : '↻ Уточнить результат в GitHub';
-    refresh.title = status
-      ? 'Получить свежий снимок очередей. Использует лимит GitHub API.'
-      : 'Точно посчитать влитые PR и закрытые issues за период. Использует лимит GitHub API.';
+    refresh.hidden = pipelineView === 'setup' || pipelineView === 'runs';
+    refresh.textContent = pipelineView === 'status' ? '↻ Обновить GitHub' : '↻ Уточнить результат в GitHub';
   }
 }
 
 function setPipelineView(view) {
-  if (view !== 'status' && view !== 'report') return;
+  if (!['status', 'report', 'setup', 'runs'].includes(view)) return;
   pipelineView = view;
   syncPipelineViewControls();
   loadSelectedPipelineView(false);
@@ -3460,7 +3760,9 @@ function setPipelineView(view) {
 function loadSelectedPipelineView(refresh=false) {
   const select = document.getElementById('pipelineProfileSelect');
   if (!select) return;
-  if (pipelineView === 'report') loadPipelineReport(select.value, pipelineReportHours, refresh);
+  if (pipelineView === 'runs') loadPipelineRuns(select.value);
+  else if (pipelineView === 'setup') loadPipelineExecutionProfiles(select.value);
+  else if (pipelineView === 'report') loadPipelineReport(select.value, pipelineReportHours, refresh);
   else loadPipelineInsights(select.value, refresh);
 }
 
@@ -4075,7 +4377,7 @@ async function loadPipelineInsights(profile, refresh=false) {
         <tr class="insights-stage-detail ${bottleneck}"><td colspan="10"><div class="insights-stage-meta"><span class="prov-cmd" title="${escAttr(last?.summary || '')}">${esc(lastLine)}</span><span class="prov-cmd">${esc(stageLine)}</span><span class="prov-cmd">${esc(routeLine)}</span><span class="prov-cmd" style="${replicaStatus.valid?'':'color:var(--red)'}">${esc(replicaLine)}</span>${wakeLine?`<span class="prov-cmd">${esc(wakeLine)}</span>`:''}${cadenceLine?`<span class="prov-cmd">${esc(cadenceLine)}</span>`:''}</div></td></tr>`;
     }).join('');
     const priorityHtml = data.priority_control ? `<details style="margin-top:12px" open>
-      <summary style="cursor:pointer"><b>Приоритет элементов очереди</b> · P0 выполняется первым, старые задачи повышаются каждые ${data.priority_control.aging_hours} ч до P1</summary>
+      <summary style="cursor:pointer"><b>Заявки и PR в очередях</b> · P0 выполняется первым, старые задачи повышаются каждые ${data.priority_control.aging_hours} ч до P1</summary>
       <div style="margin-top:8px">${data.queues.map(q => {
         const items = q.items || [];
         if (!items.length) return '';
@@ -4193,11 +4495,27 @@ async function seriesAction(id, action, confirmEnd=false) {
   if (confirmEnd && !confirm('Завершить серию? Будущие запуски будут отменены.')) return;
   try {
     await fetchJSON(`${API}/schedule/${id}/action`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});
-    await openSchedule();
+    await openSchedule(selectedScheduleSeries);
   } catch(e) { toast('Не удалось: ' + e.message); }
 }
 
-function closeSchedule() { document.getElementById('schedModal').classList.remove('open'); }
+function closeSchedule() {
+  document.getElementById('schedModal').classList.remove('open');
+  selectedScheduleSeries = null;
+  if (pipelineView === 'setup' && document.getElementById('pipelineModal').classList.contains('open')) {
+    fetchJSON(`${API}/schedule`).then(series => {
+      pipelineExecutionSchedules = new Map(series.map(item => [item.id, item]));
+      document.querySelectorAll('#pipelineExecutionTools [data-role-key]').forEach(row => {
+        const queue = pipelineExecutionProfiles?.queues[row.dataset.roleKey];
+        if (!queue) return;
+        row.lastElementChild.innerHTML = pipelineExecutionSchedule(queue);
+        row.lastElementChild.querySelectorAll('[data-schedule-id]').forEach(button => {
+          button.onclick = () => openSchedule(Number(button.dataset.scheduleId));
+        });
+      });
+    }).catch(error => toast(error.message));
+  }
+}
 
 let providerCatalog = [];
 function catalogStatus(text) { document.getElementById('pcStatus').textContent = text; }
@@ -5101,7 +5419,7 @@ loadVersion();
 loadCosts();
 loadHealth();
 refresh();
-if (location.hash === '#pipelines') openPipelines();
+if (['#pipelines', '#pipeline-setup', '#pipeline-runs'].includes(location.hash)) openPipelines();
 openWorkflowFromLocation();
 setInterval(refresh, 5000);
 setInterval(() => pollScreen(), 4000);  // только для раскрытой карточки с herdr-панелью

@@ -1,8 +1,25 @@
+import json
 import pytest
 
 from promptpilot import project_pipeline as pp
 
 HEAD = "a" * 40
+
+
+def test_ready_owner_opt_in_is_repo_scoped(tmp_path, monkeypatch):
+    from promptpilot import pipeline_insights as pi
+    path = tmp_path / "pipelinectl.json"
+    config = dict(repository="owner/repo", trusted_account="owner", health_command=["health"])
+    path.write_text(json.dumps(config))
+    key = "PP_PIPELINE_READY_OWNER_REPO"
+    monkeypatch.setenv(key, "another/repo")
+    assert not pp.load_config(str(path)).get("ready_owner_merge")
+    monkeypatch.setenv(key, "owner/repo")
+    assert pp.load_config(str(path))["ready_owner_merge"] is True
+    assert key not in pi._tool_environment()
+    config["ready_owner_merge"] = False
+    path.write_text(json.dumps(config))
+    assert pp.load_config(str(path))["ready_owner_merge"] is False
 
 
 def health():
