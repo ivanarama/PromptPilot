@@ -8,6 +8,8 @@
 
 Универсальный планировщик промптов для AI CLI — очередь, планирование и автоматический retry.
 
+[Профили моделей, подготовленное ревью и автоматическое слияние](docs/pipeline-execution-profiles.md) · [Что нового в v0.7.0](docs/releases/v0.7.0.md)
+
 Работает с **любым** AI CLI: Claude Code, Codex, Qwen Code и другими.
 
 <p align="center">

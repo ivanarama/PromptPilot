@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import re as _re
 
 from . import db, epf_tools, flows, workflows
-from . import pipeline_insights, task_sources, external_inbox
+from . import pipeline_insights, pipeline_execution_profiles, task_sources, external_inbox
 from . import task_feed, task_feed_visibility
 from . import task_source_settings
 from . import agent_admin, agent_mcp
@@ -801,6 +801,32 @@ def api_resolve_pipeline_item_hold(series_id: int, number: int,
 @app.get("/api/pipeline-insights/profiles")
 def api_pipeline_profiles():
     return pipeline_insights.list_profiles()
+
+
+@app.get("/api/pipeline-insights/{profile_id}/execution-profiles")
+def api_pipeline_execution_profiles(profile_id: str):
+    try:
+        return pipeline_execution_profiles.read(profile_id)
+    except KeyError as exc:
+        raise HTTPException(404, "Execution profiles are not configured") from exc
+
+
+class PipelineExecutionProfileUpdate(BaseModel):
+    roles: dict[str, pipeline_execution_profiles.ExecutionRole] | None = None
+    activate: bool = False
+    fix_route: pipeline_execution_profiles.FixRoute | None = None
+
+
+@app.put("/api/pipeline-insights/{profile_id}/execution-profiles/{name}")
+def api_save_pipeline_execution_profile(profile_id: str, name: str,
+                                        update: PipelineExecutionProfileUpdate):
+    try:
+        return pipeline_execution_profiles.save(profile_id, name, update.roles,
+                                                activate=update.activate, fix_route=update.fix_route)
+    except KeyError as exc:
+        raise HTTPException(404, "Execution profiles are not configured") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.get("/api/pipeline-insights/{profile_id}/report")

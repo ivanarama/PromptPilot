@@ -14,6 +14,10 @@ def main():
     """
     multiprocessing.freeze_support()
     args = sys.argv[1:]
+    if len(args) == 3 and args[0] == "review-source-mcp":
+        from pathlib import Path
+        from .review_context import serve
+        return serve(Path(args[1]), Path(args[2]))
     if len(args) >= 2 and args[0] == "pipelinectl" and args[1] in ("source-refresh", "budget-refresh"):
         from .pipeline_source_refresh import run
 

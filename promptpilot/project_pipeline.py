@@ -301,6 +301,10 @@ def load_config(path: str) -> dict:
     if "/" not in data["repository"] or not isinstance(data["health_command"], list):
         raise PipelineError("invalid repository or health_command")
     data.setdefault("base_branch", "main")
+    # Opt in per scheduler queue, including after sync reloads pipelinectl.json.
+    # An explicit repository policy always wins over the local default.
+    if os.environ.get("PP_PIPELINE_READY_OWNER_REPO") == data["repository"]:
+        data.setdefault("ready_owner_merge", True)
     if type(data.get("tail_durable_drain", False)) is not bool:
         raise PipelineError("tail_durable_drain must be a boolean")
     data.setdefault("merge_method", "merge")
@@ -2598,8 +2602,8 @@ def _barrier_blocks_merge(health: dict, lease: dict) -> bool:
 def _ready_owner_action(gh: GitHub, config: dict, health: dict, *, intent=None) -> dict | None:
     """No branch update and no inferred carry: exact-HEAD ready owner only.
 
-    A fresh current-epoch trusted ship permits direct completion; historical
-    carry authorization still goes through the canonical full lineage gate.
+    Require a current review and the canonical ship gate, including verification
+    of the entire lineage for a ship that predates the synchronization.
     """
     from .fallback_handoff import validate_health
     validate_health(health)

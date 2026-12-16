@@ -3514,6 +3514,7 @@ def _tool_environment(env_extra=None):
     environment.pop("PP_PROVIDER_OWNERSHIP_KIND", None)
     environment.pop("PP_PIPELINE_TARGET_TOKEN", None)
     environment.pop("PP_PIPELINE_EXCLUDED_NUMBERS", None)
+    environment.pop("PP_PIPELINE_READY_OWNER_REPO", None)
     environment.pop("PP_TECHNICAL_EXECUTION_NONCE",None)
     if env_extra:
         environment.update(env_extra)
@@ -3524,6 +3525,10 @@ def _tool_preflight(execution: dict, command: list[str], working_dir: str | None
                     *, env_extra: dict[str, str] | None = None) -> dict:
     root = Path(working_dir or os.getcwd())
     environment=_tool_environment(env_extra)
+    owner_repo = execution.get("ready_owner_repository")
+    if (execution.get("stage") == "merge" and execution.get("direct_complete") is True
+            and isinstance(owner_repo, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", owner_repo)):
+        environment["PP_PIPELINE_READY_OWNER_REPO"] = owner_repo
     try:
         _ensure_github_scan_lease(renew=True)
         runner=subprocess.run
@@ -4345,8 +4350,18 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     validated_target_stage = fallback_lease["target"]["stage"]
                 else:
                     return merge_ci_dispatch.poll(task, profile_id, profile, queue, admission, ci_record, preflight)
+        # An optional local skill handles the integration owner. Never widen
+        # ordinary audits, malformed handoffs or unavailable-tool paths.
+        integration_provider = None
+        if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
+                and execution.get("prepare_review") and command[-2:] == ["next", "review"]
+                and preflight == {"action": "fallback",
+                                  "reason": "integration/base-sync state requires the full skill"}):
+            configured = execution.get("integration_review_provider")
+            if isinstance(configured, str) and configured.strip():
+                integration_provider = configured.strip()
         provider_route = None
-        if preflight_action == "fallback" and mode == "auto":
+        if preflight_action == "fallback" and (mode == "auto" or integration_provider):
             provider_route = ("fallback_targeted" if "handoff" in preflight
                               else "skill")
         elif preflight_action in {"audit", "merge", "cleanup", "recover"}:
@@ -4526,6 +4541,14 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     "preflight": preflight, "completion": completion}
 
     preflight_action = preflight["action"].lower()
+    if (stage == "merge" and execution.get("direct_only") is True
+            and preflight_action not in {"empty", "wait", "error"}):
+        return {
+            "action": "defer", "mode": "tool", "defer_for": "30m",
+            "reason": "MERGE requires the canonical fallback: " + str(preflight.get("reason") or preflight_action),
+            "profile_id": profile_id, "queue_id": queue.get("id"),
+            "preflight": preflight,
+        }
     preflight_reason = str(
         preflight.get("reason") or preflight.get("error") or preflight_action
     )
@@ -4557,6 +4580,20 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             "preflight": preflight,
         }
     if preflight_action == "fallback":
+        if integration_provider:
+            return {
+                "action": "prompt", "mode": "skill", "profile_id": profile_id,
+                "queue_id": queue.get("id"), "integration_review_provider": integration_provider,
+                "prompt": fallback_prompt + (
+                    "\n\nPromptPilot уже выполнил единственный pipelinectl next review. "
+                    "Получен action=fallback для интеграционного ревью без назначения цели и lease. "
+                    "Не повторяй next. Прочитай полный канонический протокол REVIEW для fallback. "
+                    "В свежем полном health проверь единственного владельца integration-review или "
+                    "legacy-integration-review. Если его нет или допуск не доказан, остановись без записи. "
+                    "Обрабатывай только этого владельца по процедуре интеграционного ревью. "
+                    "Не бери обычные PR, не добавляй ship и не выполняй MERGE."
+                ),
+            }
         if "handoff" in preflight:
             if fallback_lease is None:
                 from .project_pipeline import PipelineError
@@ -4826,6 +4863,18 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                        if owned_preflight else {}),
                 }
         if mode == "auto" and not owned_preflight:
+            # A legacy fallback is a completed election call, even without a
+            # signed target. Do not interpolate the tool's untrusted reason.
+            if (stage == "merge" and execution.get("forward_legacy_merge_fallback") is True
+                    and command[-2:] == ["next", "merge"] and preflight.get("action") == "fallback"
+                    and set(preflight) <= {"action", "reason"}):
+                fallback_prompt += (
+                    "\n\nPromptPilot уже выполнил единственный pipelinectl next merge в этом запуске. "
+                    "Получен action=fallback без назначения цели и без lease. "
+                    "Не повторяй next. Прочитай полную каноническую процедуру MERGE и продолжай "
+                    "по ручному legacy fallback без envelope. Выполни все проверки восстановления, "
+                    "выбора очереди и публикации. Этот результат не даёт разрешения на запись сам по себе."
+                )
             return {
                 "action": "prompt", "mode": "skill", "prompt": fallback_prompt,
                 "fallback_reason": preflight_reason, "profile_id": profile_id,
@@ -6100,7 +6149,7 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
         cadence_reconciliations = []
 
         for item in profile["queues"]:
-            queries = item.get("queries") or [item["query"]]
+            queries = item["queries"] if "queries" in item else [item["query"]]
             searches = []
             for query in queries:
                 if db.is_paused():

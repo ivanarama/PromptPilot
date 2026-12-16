@@ -2254,7 +2254,7 @@ SERIES_EDITABLE_FIELDS = ("title", "base_recurrence", "temporary_recurrence",
                           "model", "effort", "priority", "task_timeout")
 
 
-def update_series(series_id: int, fields: dict) -> bool:
+def update_series(series_id: int, fields: dict, *, connection=None) -> bool:
     fields = {k: v for k, v in fields.items() if k in SERIES_EDITABLE_FIELDS}
     if not fields:
         return False
@@ -2269,7 +2269,7 @@ def update_series(series_id: int, fields: dict) -> bool:
         fields["temporary_empty_count"] = 0
     fields["updated_at"] = _now()
     sets = ", ".join(f"{k} = ?" for k in fields)
-    with _connect(immediate=True) as conn:
+    with (_connect(immediate=True) if connection is None else nullcontext(connection)) as conn:
         current = conn.execute(
             "SELECT provider FROM task_series WHERE id = ? AND ended_at IS NULL",
             (series_id,),
