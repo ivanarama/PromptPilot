@@ -6,11 +6,15 @@
 
 ---
 
-Универсальный планировщик промптов для AI CLI — очередь, планирование и автоматический retry.
+PromptPilot ставит задачи в очередь, запускает их по расписанию и повторяет попытку, когда лимит провайдера восстановится. Управлять задачами можно из браузера, терминала или Telegram.
 
-[Профили моделей, подготовленное ревью и автоматическое слияние](docs/pipeline-execution-profiles.md) · [Что нового в v0.7.0](docs/releases/v0.7.0.md)
+Поддерживаются Claude Code, Codex, Qwen Code, Cursor Agent и другие CLI, которые принимают промпт как аргумент.
 
-Работает с **любым** AI CLI: Claude Code, Codex, Qwen Code и другими.
+[<img src="https://infostart.ru/bitrix/templates/sandbox_empty/assets/tpl/abo/img/logo.svg" alt="Инфостарт" width="150">](https://infostart.ru/)
+
+[Читать на Инфостарте «PromptPilot: менеджер задач для Claude Code, Codex и других CLI»](https://infostart.ru/1c/articles/2653416/)
+
+[Профили моделей и этапы конвейера](docs/pipeline-execution-profiles.md) · [Правила запуска задач](docs/pipeline-operation-policy.md) · [Что нового в v0.7.0](docs/releases/v0.7.0.md)
 
 <p align="center">
   <img src="docs/screenshots/task-queue.png" alt="Очередь задач PromptPilot" width="960">
@@ -18,6 +22,16 @@
 <p align="center"><sub>Одна очередь для разовых задач, расписаний и автономных workflow.</sub></p>
 
 ## Возможности
+
+### Как конвейер экономит вызовы модели
+
+В профиле проекта можно настроить проверки, которые выполняются до запуска агента.
+
+- **Бюджет GitHub API.** Если оставшихся запросов не хватает на задачу и обязательный резерв, PromptPilot откладывает запуск. [Пример настройки `github_budget`](docs/examples/onebase-fix-github-budget.json) для OneBase требует совместимого [проверяющего инструмента](docs/onebase-fix-cache-install.md).
+- **Окружение для конкретного PR.** Если для проверки нужны Linux-контейнеры, а Docker недоступен, можно [задать правило](docs/pipeline-operation-policy.md#local-prerequisites-for-recurring-skill-work) для номера PR и его текущего коммита. Тогда исполнитель сможет взять следующую допустимую задачу. Если таких задач нет, запуск отложится без вызова модели.
+- **Повторные блокировки.** На этапе FIX параметры `item_blockers` и `item_error_holds` позволяют отложить доработку конкретного PR после подтверждённого сбоя. Задача возвращается в очередь при изменении её состояния или через 24 часа.
+
+### Управление задачами
 
 - **Мульти-провайдер** — Claude, Codex, Qwen, Cursor Agent, или любой свой CLI
 - **Очередь задач** с приоритетами (1 — высший, 10 — низший)
