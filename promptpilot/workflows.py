@@ -1107,6 +1107,39 @@ def _input_sha(dispatch: WorkflowTaskDispatch, working_dir: str) -> str:
     return hashlib.sha256(db._json_dump(payload).encode("utf-8")).hexdigest()
 
 
+def _previous_dispatch(conn, workflow, dispatch):
+    """A lost HTTP acknowledgement can return only the original, identical role task."""
+    from .workorder_guard import prepare_dispatch, WorkorderAuthorizationError
+    role = dispatch.role.value
+    event = conn.execute("SELECT round_id,payload_json FROM workflow_events "
+                         "WHERE workflow_id=? AND idempotency_key=? AND event_type=?",
+                         (workflow["id"], _event_key(role+".dispatched", workflow["id"],
+                                                    dispatch.expected_version+1),
+                          role+".dispatched")).fetchone()
+    if not event:
+        return None
+    round_row = _current_round_row(conn, workflow)
+    if event["round_id"] != round_row["id"]:
+        return None
+    task_id = json.loads(event["payload_json"])["task_id"]
+    run = conn.execute("SELECT * FROM workflow_runs WHERE workflow_id=? AND round_id=? "
+                       "AND role=? AND task_id=?", (workflow["id"], round_row["id"], role,
+                                                    task_id)).fetchone()
+    if not run:
+        return None
+    try:
+        prepared, _ = prepare_dispatch(conn, workflow, dispatch)
+    except WorkorderAuthorizationError as exc:
+        raise db.WorkflowConflictError(str(exc)) from exc
+    if run["input_sha256"] != _input_sha(
+            prepared, prepared.working_dir or workflow["repository_path"]):
+        return None
+    return WorkflowDispatchResult(workflow=db._row_to_workflow(workflow),
+                                  round=db._row_to_workflow_round(round_row),
+                                  run=db._row_to_workflow_run(run),
+                                  task=db.get_task(task_id, conn=conn))
+
+
 def dispatch_task(workflow_id: str,
                   dispatch: WorkflowTaskDispatch) -> WorkflowDispatchResult:
     if dispatch.role not in {WorkflowRole.EXECUTOR, WorkflowRole.REVIEWER}:
@@ -1126,6 +1159,12 @@ def dispatch_task(workflow_id: str,
 
     with db._connect(immediate=True) as conn:
         workflow = _workflow_row(conn, workflow_id)
+        guard = json.loads(workflow["config_json"]).get("workorder_guard") or {}
+        if (guard.get("execution_policy") == "internal_codex_v1"
+                and workflow["state_version"] != dispatch.expected_version):
+            replay = _previous_dispatch(conn, workflow, dispatch)
+            if replay:
+                return replay
         _require_version(conn, workflow, dispatch.expected_version)
         from .workorder_guard import prepare_dispatch, WorkorderAuthorizationError
         try:
@@ -1150,8 +1189,11 @@ def dispatch_task(workflow_id: str,
         prompt = attach(dispatch.prompt, role=dispatch.role.value,
                         rights=dispatch.rights,
                         skip_permissions=dispatch.skip_permissions)
+        from .workorder_context import continuation
+        session = continuation(conn, workflow, round_row, dispatch, working_dir)
         task = db._insert_task(conn, TaskCreate(
             prompt=prompt + WORKFLOW_VERDICT_INSTRUCTION,
+            session_id=session,
             working_dir=working_dir,
             provider=dispatch.provider,
             priority=dispatch.priority,
