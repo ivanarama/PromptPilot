@@ -835,6 +835,45 @@ def test_essential_snapshot_cache_check_is_inside_shared_lease(isolated_db, monk
         assert decision["allowed"] is False
 
 
+@pytest.mark.parametrize("code,remaining,login", [(200, 357, "Owner"), (403, 0, None)])
+def test_verified_core_denies_optimistic_rate_limit(isolated_db, monkeypatch, code, remaining, login):
+    pi = pipeline_insights
+    profile = _profile()
+    profile["github_budget"]["verify_rest_core"] = True
+    monkeypatch.setattr(pi, "_profiles", lambda: {"example": profile})
+    limits = _limits()
+    reset = limits["core"]["reset"] - 100
+    calls = []
+
+    def fake_api(args, value=None):
+        if args == ["rate_limit"]:
+            return {"resources": limits}
+        return {"data": {"viewer": {"login": "owner"},
+                "rateLimit": {**limits["graphql"], "resetAt": limits["graphql"]["reset_at"], "cost": 1}}}
+
+    def probe(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=int(code != 200), stdout=(
+            f"HTTP/2.0 {code}\r\nX-RateLimit-Resource: core\r\nX-RateLimit-Limit: 5000\r\n"
+            f"x-ratelimit-used: {5000-remaining}\r\nX-Ratelimit-Remaining: {remaining}\r\n"
+            f"X-RateLimit-Reset: {reset}\r\n\r\n" + json.dumps({"login": login})))
+
+    monkeypatch.setattr(pi, "_gh_api_json", fake_api)
+    monkeypatch.setattr(pi, "_gh_executable", lambda: "gh")
+    monkeypatch.setattr(pi.subprocess, "run", probe)
+    with pi._github_scan_admission(profile, "test") as decision:
+        assert not decision["allowed"]
+        core = pi._github_rate_limits()["core"]
+        assert core["remaining"] == remaining and core["reset"] == reset
+        assert calls == [["gh", "api", "--include", "user"]]
+        with pytest.raises(pi._GitHubRateLimitUnavailable):
+            if code == 200:
+                pi._live_rest_core("someone-else")
+            else:
+                monkeypatch.setattr(pi.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="private"))
+                pi._live_rest_core("owner")
+
+
 def test_unavailable_rate_limit_fails_closed_without_scan(
         isolated_db, monkeypatch):
     profile = _profile()

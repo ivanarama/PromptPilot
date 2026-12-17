@@ -202,6 +202,7 @@ def execute(
             decision = None
             complete = False
             try:
+                account.core_probe = None
                 raw = pi._github_rate_limits()
                 reservations = continuation.ledger()
                 if reservations["final_source_cost"] != scan["requested_cost"]:
@@ -267,6 +268,7 @@ def execute(
         fence()
         # We already paid for proof. Only the independently capped gate and
         # publication/readback remain. Every foreign promise is still counted.
+        account.core_probe = None
         raw = pi._github_rate_limits()
         if (
             type(account.last_graphql_metadata_cost) is not int

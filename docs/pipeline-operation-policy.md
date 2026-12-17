@@ -141,6 +141,16 @@ through the existing shared GitHub scan lease and resource budget, not via a
 model or a new unbudgeted API route. The threshold is operator-owned and can be
 changed after observing delivery throughput.
 
+### Verifying the REST quota
+
+Set `github_budget.verify_rest_core` to true when GitHub's rate-limit endpoint
+and authenticated REST responses report different core windows. PromptPilot
+checks the headers of a charged GET to /user against the GraphQL account and
+uses the lower remaining count with its own reset time. Missing or invalid
+evidence defers admission. Metadata checks can share one response for up to
+30 seconds within the same scan lease. Execution and final MERGE decisions
+refresh it. This check cannot prevent concurrent spending or secondary limits.
+
 ### Local prerequisites for recurring skill work
 
 For a queue with interchangeable candidates, the operator can add these
@@ -150,6 +160,7 @@ optional keys inside the existing `dispatch_gate.backpressure` object.
 {
   "restrict_to_matches": true,
   "candidate_environment": {
+    "require_same_repo_write": true,
     "repository_dir": "/srv/executor/repo",
     "rules": [
       {"number": 12, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -168,6 +179,14 @@ context, then desktop-linux on Windows). It checks again on the next dispatch.
 A changed HEAD retires the old rule. Only configure a local prerequisite when
 the approved work requires it. The checks cannot establish readiness of a
 remote runner, dependency versions or permission for a one-shot attempt.
+
+For FIX workers restricted to the base repository, the optional
+`require_same_repo_write` flag checks the PR head, fork status and viewer
+permission in the existing GraphQL search. A fork is outside this scope
+even if the author allows maintainer edits. Missing evidence, changed heads
+and insufficient permissions exclude that PR until a new observation.
+Ordinary FIX issues keep their existing admission rules. The executor
+still checks branch protection, actual write access and recovery obligations.
 
 `restrict_to_matches` keeps the configured exception list in force even below
 the WIP threshold. If no eligible candidates remain, the worker defers

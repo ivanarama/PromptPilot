@@ -28,9 +28,39 @@ def _sha(value):
     return value.lower()
 
 
-def unavailable(config, candidates):
+def check_write_scope(queue, candidates):
+    """Only exclude PRs. Base-repo permission never grants access to a fork."""
+    if not queue or queue.get("membership_complete") is not True:
+        raise ValueError("нет полного снимка прав")
+    observed = {}
+    for member in queue.get("admission_items") or []:
+        if not isinstance(member, dict) or member.get("kind") != "pr":
+            continue
+        number = member.get("number")
+        if type(number) is not int or number in observed:
+            raise ValueError("неоднозначный снимок прав")
+        observed[number] = member.get("write_scope")
+    blocked = {}
+    for candidate in candidates:
+        if candidate.get("stage") == "fix-issue" and not candidate.get("head"):
+            continue
+        number = candidate["number"]
+        info = observed.get(number)
+        if (not isinstance(info, dict) or not candidate.get("head")
+                or info.get("head") != _sha(candidate["head"])
+                or type(info.get("fork")) is not bool):
+            blocked[number] = ["нет данных о правах на этом HEAD"]
+        elif info["fork"]:
+            blocked[number] = ["форк вне разрешённого репозитория"]
+        elif info.get("permission") not in ("ADMIN", "MAINTAIN", "WRITE"):
+            blocked[number] = ["нет подтверждения прав записи"]
+    return blocked
+
+
+def unavailable(config, candidates, *, queue=None):
     """Evaluate trusted profile rules only. Never interpret GitHub text as commands."""
-    if (not isinstance(config, dict) or set(config) - {"repository_dir", "rules"}
+    if (not isinstance(config, dict) or set(config) - {"repository_dir", "rules", "require_same_repo_write"}
+            or type(config.get("require_same_repo_write", False)) is not bool
             or not isinstance(config.get("rules"), list) or not isinstance(candidates, list)):
         raise ValueError("invalid environment rules or candidate list")
     repo = config.get("repository_dir")
@@ -47,7 +77,7 @@ def unavailable(config, candidates):
     host = system + "/" + {"x86_64": "amd64", "aarch64": "arm64"}.get(arch, arch)
     deadline = time.monotonic() + 12
     results = {}
-    blocked = {}
+    blocked = check_write_scope(queue, candidates) if config.get("require_same_repo_write") else {}
 
     def probe(*args):
         if args not in results:

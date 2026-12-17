@@ -355,6 +355,8 @@ class _GitHubScanLease:
         self.ttl_seconds = ttl_seconds
         self.status_revision = status_revision
         self.expires_at: float | None = None
+        self.verify_rest_core = False
+        self.core_probe = None
         self._stop = threading.Event()
         self._lost = threading.Event()
         self._unavailable = threading.Event()
@@ -662,6 +664,10 @@ def _github_budget_policy(profile: dict) -> dict | None:
         # profiles cannot accidentally opt out of each other's reservation.
         "lease_scope": _GITHUB_SCAN_LEASE_SCOPE,
     }
+    if type(raw.get("verify_rest_core", False)) is not bool:
+        raise ValueError("github_budget.verify_rest_core must be a boolean")
+    if raw.get("verify_rest_core"):
+        policy["verify_rest_core"] = True
     if source_cost_protocol is not None:
         policy["source_cost_protocol"] = source_cost_protocol
     return policy
@@ -1351,6 +1357,7 @@ def _github_scan_admission(profile: dict, purpose: str,
                          if isinstance(status_revision, int) else None))
     lease.continuation = getattr(_scan_lease_context, "continuation", None)
     lease.source_cost_protocol = policy.get("source_cost_protocol")
+    lease.verify_rest_core = policy.get("verify_rest_core", False)
     lease.expires_at = acquired.get("expires_at")
     previous = getattr(_scan_lease_context, "lease", None)
     _scan_lease_context.lease = lease
@@ -1602,6 +1609,7 @@ def _reserve_execution_admission(
                 "GitHub execution admission lost its scan lease")
         lease.ensure_owned(renew=True)
         try:
+            lease.core_probe = None  # execution is a new decision after preflight
             limits = _github_rate_limits()
         except _GitHubScanLeaseFailure:
             raise
@@ -1987,7 +1995,7 @@ def _gh_executable() -> str:
     return found
 
 
-def _github_search(repository: str, query: str) -> dict:
+def _github_search(repository: str, query: str, *, check_write_scope=False) -> dict:
     """Read exact queue membership without spending the REST Search window."""
     from .github_search import search
 
@@ -1998,7 +2006,8 @@ def _github_search(repository: str, query: str) -> dict:
 
     lease = getattr(_scan_lease_context, "lease", None)
     return search(repository, query, _gh_api_json, check, getattr(lease, "search_budget", None),
-                  after_data_request=lambda: _ensure_github_scan_lease(renew=True))
+                  after_data_request=lambda: _ensure_github_scan_lease(renew=True),
+                  check_write_scope=check_write_scope)
 
 
 def _github_count(repository: str, query: str) -> int:
@@ -2218,6 +2227,48 @@ def _graphql_rate_limit_resource(payload: dict) -> dict:
     }
 
 
+def _live_rest_core(login: str) -> dict:
+    """Observe a charged REST request. Never log the private /user response."""
+    _ensure_github_scan_lease(renew=True)
+    try:
+        run = subprocess.run(
+            [_gh_executable(), "api", "--include", "user"], capture_output=True,
+            text=True, timeout=30, encoding="utf-8", errors="strict")
+        _ensure_github_scan_lease()
+        header, body = run.stdout.replace("\r\n", "\n").split("\n\n", 1)
+        status, *lines = header.splitlines()
+        code = status.split()[1]
+        fields = {}
+        for line in lines:
+            key, _, value = line.partition(":")
+            key = key.lower()
+            if key.startswith("x-ratelimit-"):
+                if key in fields:
+                    raise ValueError
+                fields[key] = value.strip()
+        if fields["x-ratelimit-resource"] != "core":
+            raise ValueError
+        values = {}
+        for name in ("limit", "remaining", "used", "reset"):
+            raw = fields["x-ratelimit-" + name]
+            if not re.fullmatch("[0-9]+", raw):
+                raise ValueError
+            values[name] = int(raw)
+        core = _rest_rate_limit_resource({"resources": {"core": values}}, "core")
+        if not status.startswith("HTTP/") or core["reset"] <= time.time():
+            raise ValueError
+        if code in ("403", "429") and core["remaining"] == 0:
+            return core
+        if (code != "200" or run.returncode
+                or json.loads(body)["login"].casefold() != login.casefold()):
+            raise ValueError
+        return core
+    except _GitHubScanLeaseFailure:
+        raise
+    except Exception:
+        raise _GitHubRateLimitUnavailable("GitHub REST core verification failed") from None
+
+
 def _github_rate_limits() -> dict:
     """Read REST core/search and the authenticated GraphQL budget/identity.
 
@@ -2250,6 +2301,16 @@ def _github_rate_limits() -> dict:
     }
     lease = getattr(_scan_lease_context, "lease", None)
     if isinstance(lease, _GitHubScanLease):
+        if lease.verify_rest_core:
+            login = graphql_payload["data"]["viewer"]["login"]
+            # GraphQL cost previews share the same short-lived observation.
+            probe = lease.core_probe
+            if (probe is None or probe[0] != login or time.monotonic() >= probe[1]
+                    or time.time() >= probe[2]["reset"]):
+                live = _live_rest_core(login)
+                probe = lease.core_probe = (login, time.monotonic() + 30, live)
+            if probe[2]["remaining"] <= core["remaining"]:
+                result["core"] = dict(probe[2])
         rate = (graphql_payload.get("data") or {}).get("rateLimit") or {}
         cost = rate.get("cost")
         clean_errors = ("errors" not in graphql_payload or
@@ -2619,7 +2680,7 @@ def _window_metrics(snapshots: list[dict], current: dict, series_ids: list[int],
     }
 
 
-def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=()) -> dict | None:
+def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=(), queue_id=None) -> dict | None:
     """Profile-owned intake throttle, never an authorization to mutate GitHub.
 
     A complete cached snapshot is an admission hint, not a hard transactional
@@ -2648,7 +2709,8 @@ def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=()) -> dict
     if "candidate_environment" in policy:
         from .candidate_environment import unavailable
         try:
-            parked = unavailable(policy["candidate_environment"], diagnostics[candidate_field])
+            queue = next((q for q in data.get("queues", []) if q.get("id") == queue_id), None)
+            parked = unavailable(policy["candidate_environment"], diagnostics[candidate_field], queue=queue)
         except ValueError as exc:
             return {"action": "defer", "defer_for": config.get("defer_for", "10m"),
                     "reason": f"Проверка окружения отложена: {exc}"}
@@ -2667,8 +2729,11 @@ def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=()) -> dict
             allowed.append(item)
     reason = f"WIP: активных PR {len(active)}, порог новых задач {limit}"
     if parked:
-        reason += "; нет окружения: " + ", ".join(
-            f"#{number} ({', '.join(missing)})" for number, missing in sorted(parked.items()))
+        groups = {}
+        for number, missing in sorted(parked.items()):
+            groups.setdefault(", ".join(missing), []).append(f"#{number}")
+        reason += "; нет окружения или прав: " + "; ".join(
+            f"{', '.join(numbers)} ({missing})" for missing, numbers in groups.items())
     selection = (" Не проверяй повторно окружение отложенных задач. Выбери следующую "
                  "допустимую по правилам очереди. Обязательное восстановление чужой "
                  "или незавершённой операции не обходи." if parked else "")
@@ -2873,7 +2938,8 @@ def dispatch_gate(task) -> dict | None:
                 if reason:
                     return {"action": "defer", "defer_for": config.get("defer_for", "10m"),
                             "reason": reason, "profile_id": profile_id, "queue_id": queue_config["id"]}
-            pressure = _backpressure_gate(config, data, excluded_numbers=exclusions)
+            pressure = _backpressure_gate(config, data, excluded_numbers=exclusions,
+                                          queue_id=queue_config["id"])
             if pressure:
                 return {**pressure, "profile_id": profile_id, "queue_id": queue_config["id"],
                         "wip_diagnostics": backpressure_details(config["backpressure"], data)}
@@ -3464,6 +3530,15 @@ def _expanded_command(values, stage: str) -> list[str] | None:
 
 def _tool_command(execution: dict, stage: str) -> list[str] | None:
     return _expanded_command(execution.get("command"), stage)
+
+
+def _checkpoint_command(command: list[str], stage: str) -> list[str]:
+    """Keep the configured module runtime across the worker/sandbox boundary."""
+    if (len(command) in (5, 7) and command[1:3] == ["-m", "promptpilot.project_pipeline"]
+            and command[-2:] == ["next", stage] and Path(command[0]).is_absolute()
+            and (len(command) == 5 or command[3] == "--config")):
+        return command[:3]
+    return _expanded_command(["{python}", "-m", "promptpilot.project_pipeline"], stage)
 
 
 def _tool_available(execution: dict, command: list[str], working_dir: str | None,
@@ -4659,7 +4734,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                             "next_already_run": True, "command": command,
                             "gate_command": gate_command, "preflight": preflight}
                 if merge_wait_token is not None and gate_command[-2] == "--lease-file":
-                    native = _expanded_command(["{python}", "-m", "promptpilot.project_pipeline"], stage)
+                    native = _checkpoint_command(command, stage)
                     envelope["elected_source_profile_hash"] = merge_wait_token["profile_hash"]
                     envelope["source_wait_command"] = [*native, "merge-checkpoint", "source-wait",
                         "--profile", profile_id, "--number", str(target["number"]),
@@ -4688,7 +4763,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         "reconciliation. The checkpoint itself authorizes no mutation.\n\n"
                     )
                 if managed_confirmation and target_reservation is None:
-                    native = _expanded_command(["{python}", "-m", "promptpilot.project_pipeline"], stage)
+                    native = _checkpoint_command(command, stage)
                     if (target["stage"] == "merge" and merge_pre_intent_wait.enabled(queue, profile)
                             and "source_wait_command" in envelope
                             and merge_checkpoint_hint is None):
@@ -6182,12 +6257,17 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
 
         for item in profile["queues"]:
             queries = item["queries"] if "queries" in item else [item["query"]]
+            gate = item.get("dispatch_gate")
+            pressure = gate.get("backpressure") if isinstance(gate, dict) else None
+            environment = pressure.get("candidate_environment") if isinstance(pressure, dict) else None
+            options = ({"check_write_scope": True} if isinstance(environment, dict)
+                       and environment.get("require_same_repo_write") is True else {})
             searches = []
             for query in queries:
                 if db.is_paused():
                     return _paused_cached(profile_id, series)
                 try:
-                    searches.append(_github_search(profile["repository"], query))
+                    searches.append(_github_search(profile["repository"], query, **options))
                 except _GitHubScanPaused:
                     # Never reinterpret page 1 of an interrupted paginated
                     # query as a complete queue observation.

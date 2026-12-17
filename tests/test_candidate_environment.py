@@ -39,6 +39,26 @@ def admission(isolated_db, monkeypatch, tmp_path):
     return dispatch, data, policy, task
 
 
+def test_same_repo_write_is_bound_to_current_head(admission):
+    dispatch, data, policy, _ = admission
+    policy["candidate_environment"] = {"rules": [], "require_same_repo_write": True}
+    first, second, third = data["queues"][0]["admission_items"]
+    for item in (first, second, third):
+        item.update(kind="pr", write_scope={"head": "a"*40, "fork": False, "permission": "ADMIN"})
+    first["write_scope"]["fork"] = True
+    second["write_scope"]["permission"] = "READ"
+    assert dispatch()["allowed_numbers"] == [3]
+    third["write_scope"]["head"] = "b"*40
+    assert dispatch()["action"] == "defer"
+    del third["write_scope"]
+    assert dispatch()["action"] == "defer"
+    second["write_scope"]["permission"] = "WRITE"
+    assert dispatch()["allowed_numbers"] == [2]
+    third.update(kind="issue", stage="fix-issue", head="")
+    policy["allow_when_match"].append({"key": "stage", "values": ["fix-issue"]})
+    assert dispatch()["allowed_numbers"] == [2, 3]
+
+
 def test_missing_environment_and_later_recovery(admission, monkeypatch):
     dispatch, data, policy, _ = admission
     gate = dispatch()

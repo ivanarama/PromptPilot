@@ -21,6 +21,8 @@ SEARCH_QUERY = """query PipelineSourceSearch($query: String!, $after: String) {
     }
   }
 }""" % (_ITEM_FIELDS, _ITEM_FIELDS)
+WRITE_SCOPE_QUERY = SEARCH_QUERY.replace(
+    "mergedAt }", "mergedAt headRefOid isCrossRepository repository { viewerPermission } }")
 LABEL_QUERY = """query PipelineSourceLabels($id: ID!, $after: String!) {
   rateLimit { cost }
   node(id: $id) {
@@ -84,7 +86,8 @@ def _item_metadata(item):
             raise ValueError("invalid GraphQL search item timestamp") from exc
 
 
-def search(repository, query, request, check, budget=None, after_data_request=None):
+def search(repository, query, request, check, budget=None, after_data_request=None,
+           *, check_write_scope=False):
     """Return the existing normalized search contract plus measured API usage.
 
     Search syntax is passed intact, including quotes, qualifiers and boolean
@@ -185,7 +188,8 @@ def search(repository, query, request, check, budget=None, after_data_request=No
     total = None
     complete = True
     while True:
-        data = fetch(SEARCH_QUERY, {"query": f"repo:{repository} {query}", "after": after})
+        data = fetch(WRITE_SCOPE_QUERY if check_write_scope else SEARCH_QUERY,
+                     {"query": f"repo:{repository} {query}", "after": after})
         connection = data.get("search")
         page, more, cursor = _connection(connection)
         count = _integer(connection.get("issueCount"), "issue count")
@@ -216,6 +220,12 @@ def search(repository, query, request, check, budget=None, after_data_request=No
                 "created_at": item.get("createdAt"), "updated_at": item.get("updatedAt"),
                 "closed_at": item.get("closedAt"), "merged_at": item.get("mergedAt"),
                 "url": item.get("url")})
+            if check_write_scope and kind == "pr":
+                items[-1]["write_scope"] = {
+                    "head": item.get("headRefOid"),
+                    "fork": item.get("isCrossRepository"),
+                    "permission": item["repository"].get("viewerPermission"),
+                }
         nodes_observed += 2 * len(page)
         max_nodes = max(max_nodes, page_nodes)
         if len(items) > total:
