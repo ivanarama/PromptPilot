@@ -177,6 +177,28 @@ a scoped failure for up to 24 hours or until its fingerprint changes.
 Unscoped errors retain the series guard. Keep single-owner and recovery
 queues outside this policy.
 
+### Unfinished FIX handoffs outside the candidate list
+
+For a restricted FIX queue, set `dispatch_gate.defer_unlisted_fix_handoffs`
+to `true` in the local profile. Use a checker that publishes `findings`,
+`human_waiting` and `fix_candidates`. The worker checks a fresh, complete
+snapshot before applying the WIP allowlist. It defers the occurrence for
+`dispatch_gate.defer_for` when a PR in `human_waiting` is absent from
+`fix_candidates` and either condition holds.
+
+- The checker reports `route_transition_open` for the same PR.
+- A previous scoped failure still has a matching local item hold.
+
+The checker can report a transition even for a draft or a PR with `hold`.
+Those reports alone cannot block FIX. A `ship_with_blocking_route` finding
+belongs to MERGE. The worker includes the affected numbers in the wait
+reason and rechecks the snapshot on the next attempt without spending a
+model call on the unresolved conflict.
+
+This signal cannot identify which label is stale. Verify current ownership,
+HEAD and review history before repairing a handoff. The gate never edits
+GitHub labels or grants access to a PR outside the allowed list.
+
 ## GitHub budget fairness
 
 The ordinary single-worker OneBase FIX queue checks its required Source before

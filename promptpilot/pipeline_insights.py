@@ -2782,6 +2782,10 @@ def dispatch_gate(task) -> dict | None:
             policy = config.get("backpressure")
             if isinstance(policy, dict) and "candidate_environment" in policy:
                 require_snapshot = True
+            check_handoffs = (queue_config["id"] == "fix"
+                              and config.get("defer_unlisted_fix_handoffs") is True)
+            if check_handoffs:
+                require_snapshot = True
             profile_hash = _profile_fingerprint(profile) if require_snapshot else None
             # Dispatch only decides whether starting an agent is useful; every
             # mutation is still protected by the project's own fresh gate.
@@ -2863,6 +2867,12 @@ def dispatch_gate(task) -> dict | None:
                 return waiting
             progress = measurements(sys.modules[__name__], task, profile_id, profile, queue_config, data)
             exclusions = prepare(task, queue_config, data, verified_progress=progress)
+            # Check mandatory recovery before the WIP allowlist can return a prompt.
+            if check_handoffs:
+                reason = fix_source_wait.unlisted_handoff_wait(data.get("diagnostics"), exclusions)
+                if reason:
+                    return {"action": "defer", "defer_for": config.get("defer_for", "10m"),
+                            "reason": reason, "profile_id": profile_id, "queue_id": queue_config["id"]}
             pressure = _backpressure_gate(config, data, excluded_numbers=exclusions)
             if pressure:
                 return {**pressure, "profile_id": profile_id, "queue_id": queue_config["id"],

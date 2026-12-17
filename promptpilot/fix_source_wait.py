@@ -30,6 +30,38 @@ def enabled(profile_id, profile, queue):
             and queue.get("replicas", 1) == 1 and queue.get("capacity", 1) == 1)
 
 
+def unlisted_handoff_wait(diagnostics, exclusions):
+    """Return negative scheduling evidence only, never an owner/label decision.
+
+    The checker emits route_transition_open even for held or draft PRs.
+    Only live human_waiting members can block the restricted FIX selector.
+    A prior scoped failure also blocks a retry while its fingerprint is held.
+    """
+    fields = ("findings", "human_waiting", "fix_candidates")
+    if not isinstance(diagnostics, dict) or any(
+        not isinstance(diagnostics.get(field), list) for field in fields
+    ):
+        return "FIX: нет полных данных для проверки незавершённых передач"
+
+    def numbers(field, key="number", code=None):
+        return {
+            row[key] for row in diagnostics[field]
+            if isinstance(row, dict) and type(row.get(key)) is int and row[key] > 0
+            and (code is None or row.get("code") == code)
+        }
+
+    unlisted = numbers("human_waiting") - numbers("fix_candidates")
+    # Ship is owned by MERGE; a label conflict there cannot elect a FIX repair.
+    unlisted -= numbers("findings", "pr", "ship_with_blocking_route")
+    conflicts = numbers("findings", "pr", "route_transition_open")
+    blocked = unlisted & (conflicts | set(exclusions))
+    if not blocked:
+        return None
+    targets = ", ".join(f"#{n}" for n in sorted(blocked))
+    return (f"FIX: незавершённая передача вне списка кандидатов ({targets}). "
+            "Сверьте решение владельца и метки. Повторная проверка без модели.")
+
+
 def wait_hint(profile_id, profile, queue, data, state):
     if state not in (_SCAN, "invalidated") or not enabled(profile_id, profile, queue):
         return None
