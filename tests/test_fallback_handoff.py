@@ -214,13 +214,15 @@ def test_documented_scan_budget_uses_local_productive_wake_up():
     assert "Профиль без\nлокального графа сохраняет совместимый третий scan" in readme
 
 
+@pytest.mark.parametrize("verify_only", [False, True])
 def test_cli_gate_uses_signed_election_checkout_after_detached_audit(
-        config, monkeypatch, tmp_path):
+        config, monkeypatch, tmp_path, verify_only):
     base = tmp_path / "base"
     audit = tmp_path / "detached-audit"
     base.mkdir()
     audit.mkdir()
     config["sync_base_before_health"] = True
+    config["verify_base_at_fallback"] = verify_only
     config["health_command"] = ["fixture-health"]
     snapshot = health()
     monkeypatch.setattr(pp, "load_config", lambda _: dict(config))
@@ -232,6 +234,10 @@ def test_cli_gate_uses_signed_election_checkout_after_detached_audit(
         calls.append((command, location))
         if command[-2:] == ["branch", "--show-current"]:
             output = "main\n" if location == base else ""
+        elif "ls-remote" in command:
+            output = "b"*40 + "\trefs/heads/main\n"
+        elif "rev-parse" in command:
+            output = "b"*40 + "\n"
         elif command == ["fixture-health"]:
             output = json.dumps(snapshot)
         else:
@@ -244,14 +250,43 @@ def test_cli_gate_uses_signed_election_checkout_after_detached_audit(
     assert code == 0 and elected["action"] == "fallback"
     lease = pp.decode_signed_lease(elected["handoff"]["lease"])
     assert lease["health_checkout"] == str(base.resolve())
+    assert any("fetch" in command for command, _ in calls)
     calls.clear()
     monkeypatch.chdir(audit)
     code, gated = invoke(["--config", str(tmp_path / "config.json"),
                           "gate-fallback", "review", "--lease", elected["handoff"]["lease"]])
     assert code == 0 and gated["action"] == "validated"
     assert gated["mutation_authorized"] is False
-    assert len(calls) == 5 and all(location == base for _, location in calls)
+    assert all(location == base for _, location in calls)
+    if verify_only:
+        assert any("ls-remote" in command for command, _ in calls)
+        assert all("--no-optional-locks" in command for command, _ in calls if command[0] == "git")
+        assert all("fetch" not in command and "merge" not in command for command, _ in calls)
+    else:
+        assert len(calls) == 5
     assert Path.cwd() == audit
+
+
+@pytest.mark.parametrize("failure", ["remote", "tracking", "changed", "dirty", "wrong_branch", "unknown"])
+def test_read_only_health_refuses_ambiguous_or_stale_base(tmp_path, monkeypatch, failure):
+    sha = "b"*40
+    values = {"remote": sha + "\trefs/heads/main", "tracking": sha, "changed": sha,
+              "dirty": "", "wrong_branch": "main"}
+    if failure == "unknown":
+        values["remote"] += "\n" + values["remote"]
+    else:
+        values[failure] = "c"*40
+    outputs = iter([values["remote"], sha, values["tracking"], values["wrong_branch"],
+                    values["dirty"], values["changed"]])
+
+    def run(command, **kwargs):
+        assert command[0] == "git" and "--no-optional-locks" in command
+        return SimpleNamespace(returncode=0, stdout=next(outputs), stderr="")
+
+    monkeypatch.setattr(pp.subprocess, "run", run)
+    with pytest.raises(pp.PipelineError):
+        pp.run_health({"sync_base_before_health": True, "health_command": ["checker"]},
+                      working_dir=str(tmp_path), verify_only=True)
 
 
 def test_cli_gate_still_rejects_dirty_pinned_checkout(config, monkeypatch, tmp_path):

@@ -1650,9 +1650,13 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     if task.series_id:
         try:
             from . import pipeline_insights
-            route = pipeline_insights.execution_route(
-                task, agent_prompt, getattr(task, "working_dir", None),
-                retain_budget=True)
+            readiness = pipeline_insights.executor_preflight(task)
+            if readiness and readiness["action"] == "defer":
+                route = readiness
+            else:
+                route = pipeline_insights.execution_route(
+                    task, agent_prompt, getattr(task, "working_dir", None),
+                    retain_budget=True)
         except ProviderOwnershipError:
             raise
         except Exception as exc:
@@ -1719,6 +1723,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             from .review_routing_worker import execute as execute_technical_fix
             return execute_technical_fix(task,route)
         agent_prompt = route["prompt"]
+        if readiness and readiness["prompt_constraint"]:
+            agent_prompt += "\n\n" + readiness["prompt_constraint"]
         prepared_review = route.get("prepared_review")
         integration_provider = route.get("integration_review_provider")
         if prompt_constraint and prompt_constraint not in agent_prompt:

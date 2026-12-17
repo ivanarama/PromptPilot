@@ -151,6 +151,37 @@ evidence defers admission. Metadata checks can share one response for up to
 30 seconds within the same scan lease. Execution and final MERGE decisions
 refresh it. This check cannot prevent concurrent spending or secondary limits.
 
+### Executor readiness
+
+An optional queue-level executor_preflight object runs a local operator command
+after dispatch filtering, before election, budget reservation and model startup.
+
+~~~json
+{
+  "executor_preflight": {
+    "command": ["/opt/pipeline/check-executor", "fix"],
+    "timeout_seconds": 60,
+    "prompt_constraint": "Use the dedicated executor checkout for Git operations."
+  }
+}
+~~~
+
+Use a trusted absolute executable path and fixed arguments. The command runs
+under the worker account in the task directory. Have it reproduce the actual
+executor sandbox for permission probes. Timeout (1–300 seconds), invalid
+configuration or nonzero exit defers the task for 15 minutes. The worker
+discards stdout and stderr. Only the static instruction enters the prompt.
+The Python scheduler API accepts preserve_holds=True on a maintenance resume
+to retain unrelated per-item exclusions.
+
+For a protected Git directory, enable verify_base_at_fallback alongside
+sync_base_before_health in the project adapter configuration. Native election
+still fast-forwards the clean checkout. The signed fallback gate verifies
+the elected checkout without updating its index, refs or FETCH_HEAD. Its
+branch, clean tracked files, HEAD, origin tracking ref and live remote ref
+must agree. Any discrepancy requires a new election. All other checks remain
+in effect, including the full health command.
+
 ### Local prerequisites for recurring skill work
 
 For a queue with interchangeable candidates, the operator can add these

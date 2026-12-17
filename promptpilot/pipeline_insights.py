@@ -3014,6 +3014,38 @@ def _matching_queue(task) -> tuple[str, dict, dict] | None:
     return None
 
 
+def executor_preflight(task) -> dict | None:
+    """Run an operator-owned readiness check before election and model spend."""
+    matched = _matching_queue(task)
+    if not matched or "executor_preflight" not in matched[2]:
+        return None
+    profile_id, _, queue = matched
+    check = queue["executor_preflight"]
+    failure = "invalid configuration"
+    if isinstance(check, dict):
+        args = check.get("command")
+        timeout = check.get("timeout_seconds", 60)
+        constraint = check.get("prompt_constraint", "")
+        if (isinstance(args, list) and args and all(isinstance(v, str) and v for v in args)
+                and Path(args[0]).is_absolute() and type(timeout) is int and 1 <= timeout <= 300
+                and isinstance(constraint, str)):
+            try:
+                # No shell, interpolation, task text, or child output in the prompt.
+                result = subprocess.run(args, cwd=task.working_dir, timeout=timeout,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, check=False)
+                if result.returncode == 0:
+                    return {"action": "ready", "prompt_constraint": constraint}
+                failure = f"exit {result.returncode}"
+            except subprocess.TimeoutExpired:
+                failure = "timeout"
+            except (OSError, ValueError):
+                failure = "unavailable"
+    return {"action": "defer", "defer_for": "15m", "mode": "skill",
+            "reason": f"Проверка окружения исполнителя не пройдена ({failure})",
+            "profile_id": profile_id, "queue_id": queue["id"]}
+
+
 def repeat_guard_series_ids(series: list[dict]) -> list[int]:
     """Return every active series owned by a configured pipeline queue.
 

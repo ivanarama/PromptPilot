@@ -336,6 +336,7 @@ def gate(gh, config: dict, stage: str, lease_value: str, *, config_path=None, me
     check_config()
     checkout = lease.get("health_checkout")
     health = pp.run_health(config, config_path=config_path,
+                          **({"verify_only": True} if config.get("verify_base_at_fallback") else {}),
                           **({"meter": meter} if meter is not None else {}),
                           **({"working_dir": checkout} if checkout is not None else {}))
     check_config()  # run_health may fast-forward and reload the project config
