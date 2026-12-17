@@ -806,10 +806,13 @@ RIGHTS_LEVELS = ("none", "read", "write", "full")
 # How each rights level (models.TaskRights) is spelled by the CLIs PromptPilot
 # knows. Claude Code: --tools names the built-in tools the run may use, and
 # --restricted also confines file tools to the working directories and
-# refuses bypassPermissions. Codex's local sandbox does not also confine
-# external MCP/apps, so it cannot provide this universal narrow contract.
-# Narrow rights require
-# a direct supported CLI; a wrapper's own "rights" declaration is not proof.
+# refuses bypassPermissions. Codex: its OS sandbox via the sandbox_mode config
+# override, which `exec` and `exec resume` both accept. The sandbox does not
+# also confine external MCP/apps, so it is accepted only where the rest of the
+# boundary is already closed: the website workorder flow pins the exec formula
+# by provider fingerprint, the repository, the environment scrub and the lease.
+# Narrow rights require a direct supported CLI; a wrapper's own "rights"
+# declaration is not proof.
 CLAUDE_RIGHTS = {
     "none": ["--restricted", "--tools", "", "--disallowedTools", "mcp__*"],
     "read": ["--restricted", "--tools", "Read,Glob,Grep", "--disallowedTools", "mcp__*"],
@@ -818,8 +821,13 @@ CLAUDE_RIGHTS = {
     "full": ["--dangerously-skip-permissions"],
 }
 CODEX_RIGHTS = {
-    # A separate proven adapter is required for none/read/write, including
-    # external MCP/app tools; local sandbox_mode alone is insufficient.
+    # Codex has no "no tools" mode: a read-only sandbox can still run
+    # read-only commands, so "none" is not offered unless declared.
+    "read": ["-c", 'sandbox_mode="read-only"'],
+    # workspace-write permits shell commands: it cannot implement a
+    # file-editing-without-command-execution contract, only narrow the
+    # filesystem the run may change.
+    "write": ["-c", 'sandbox_mode="workspace-write"'],
     "full": ["--dangerously-bypass-approvals-and-sandbox"],
 }
 

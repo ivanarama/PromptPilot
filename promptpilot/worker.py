@@ -1807,6 +1807,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         print(f"  -> Интеграционное REVIEW через {provider}")
     if workorder_check is not None:
         provider_cfg = workorder_check.provider_snapshot(task, provider_cfg)
+    from .workorder_context import execution_binding, preserve_resume_sandbox, record_thread
+    context_binding = execution_binding(task, provider, provider_cfg, workorder_check)
     if pipeline_replicas is not None:
         actual_ownership_kind = (
             "herdr" if provider_cfg.get("executor") == "herdr" else "headless")
@@ -1932,6 +1934,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         _mark_failed(task, f"Права «{task.rights}»: {exc}", exit_code=-1)
         print(f"  -> Failed (rights): {exc}")
         return
+    if context_binding is not None and task.session_id:
+        cmd = preserve_resume_sandbox(cmd)
     prompt_stdin = agent_prompt if provider_cfg.get("prompt_stdin") else None
 
     env = get_provider_env(provider, **snapshot_args)
@@ -2291,6 +2295,9 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         # Plain text output (non-Claude CLIs)
         output = result.stdout
         verdict_source = output
+
+    if context_binding is not None:
+        session_id = record_thread(task, context_binding, result.stdout)
 
     if require_closing_verdict:
         from .herdr_exec import _closing_workflow_verdict
