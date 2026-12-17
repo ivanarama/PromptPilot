@@ -13,6 +13,8 @@ PromptPilot ставит задачи в очередь, запускает их
 [<img src="https://infostart.ru/bitrix/templates/sandbox_empty/assets/tpl/abo/img/logo.svg" alt="Инфостарт" width="150">](https://infostart.ru/)
 
 [Читать на Инфостарте «PromptPilot: менеджер задач для Claude Code, Codex и других CLI»](https://infostart.ru/1c/articles/2653416/)
+[Читать на Инфостарте Два ноутбука, два агента: как убрать «мясного прокси»](https://infostart.ru/1c/articles/2877134/)
+/
 
 [Профили моделей и этапы конвейера](docs/pipeline-execution-profiles.md) · [Правила запуска задач](docs/pipeline-operation-policy.md) · [Что нового в v0.7.0](docs/releases/v0.7.0.md)
 
