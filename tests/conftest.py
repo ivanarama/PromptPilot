@@ -1,5 +1,8 @@
 import os
+from contextlib import closing
 from pathlib import Path
+import shutil
+import sqlite3
 import tempfile
 
 import pytest
@@ -21,10 +24,24 @@ def isolated_user_home():
     _TEST_HOME.cleanup()
 
 
+@pytest.fixture(scope="session")
+def empty_db_template(tmp_path_factory):
+    """Initialize the production schema in a private, closed test database."""
+    directory = tmp_path_factory.mktemp("schema")
+    path = directory / "promptpilot.db"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(db, "DB_DIR", directory)
+        patch.setattr(db, "DB_PATH", path)
+        db.init_db()
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+    return path
+
+
 @pytest.fixture
-def isolated_db(tmp_path: Path, monkeypatch):
-    """Point the process-wide DB module at a disposable SQLite database."""
+def isolated_db(tmp_path: Path, monkeypatch, empty_db_template):
+    """Give this test its own SQLite file, journal, and writer locks."""
     monkeypatch.setattr(db, "DB_DIR", tmp_path)
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "promptpilot.db")
-    db.init_db()
+    shutil.copyfile(empty_db_template, db.DB_PATH)
     return db
