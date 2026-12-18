@@ -197,7 +197,7 @@ optional keys inside the existing `dispatch_gate.backpressure` object.
       {"number": 12, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
        "git_tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "linux_docker": true},
       {"number": 13, "head": "cccccccccccccccccccccccccccccccccccccccc",
-       "host": "darwin/amd64"}
+       "host": "darwin/amd64", "go_version": "1.26.11"}
     ]
   }
 }
@@ -210,6 +210,13 @@ context, then desktop-linux on Windows). It checks again on the next dispatch.
 A changed HEAD retires the old rule. Only configure a local prerequisite when
 the approved work requires it. The checks cannot establish readiness of a
 remote runner, dependency versions or permission for a one-shot attempt.
+
+The optional `go_version` field requires an exact Go release. The probe runs
+`go env GOVERSION` with the requested toolchain selected and downloads
+disabled. A locally cached release qualifies even if the project selects a
+different version by default. An absent, mismatched or unresponsive toolchain
+excludes that candidate. The executor must still select the approved toolchain
+and check all project-specific settings before running the work.
 
 For FIX workers restricted to the base repository, the optional
 `require_same_repo_write` flag checks the PR head, fork status and viewer

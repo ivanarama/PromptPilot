@@ -135,6 +135,35 @@ def test_missing_cli_and_timeout_are_negative_and_shared(monkeypatch):
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("reported, missing", [
+    ("go1.26.11", []), ("go1.26.12", ["Go 1.26.11"]), ("", ["Go 1.26.11"]),
+])
+def test_pinned_go_checked_offline_once_per_version(monkeypatch, reported, missing):
+    monkeypatch.setattr(env.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(env.platform, "machine", lambda: "AMD64")
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        assert kwargs["env"]["GOTOOLCHAIN"] == "go1.26.11"
+        assert kwargs["env"]["GOPROXY"] == kwargs["env"]["GOWORK"] == "off"
+        assert kwargs["timeout"] <= 4
+        return SimpleNamespace(returncode=0, stdout=reported)
+
+    monkeypatch.setattr(env.subprocess, "run", run)
+    items = [{"number": n, "head": "a"*40} for n in (1, 2)]
+    config = {"rules": [dict(item, host="darwin/amd64", go_version="1.26.11") for item in items]}
+    assert env.unavailable(config, items) == {n: ["darwin/amd64", *missing] for n in (1, 2)}
+    assert calls == [("go", "env", "GOVERSION")]
+    calls.clear()
+    assert env.unavailable(config, [dict(items[0], head="b"*40)]) == {}
+    assert not calls
+    config["rules"][0]["go_version"] = "auto"
+    with pytest.raises(ValueError, match="Go version"):
+        env.unavailable(config, items)
+    assert not calls
+
+
 def test_windows_docker_desktop_fallback(monkeypatch):
     monkeypatch.setattr(env.platform, "system", lambda: "Windows")
     monkeypatch.setattr(env.subprocess, "run", lambda args, **kw: SimpleNamespace(

@@ -7,15 +7,21 @@ import time
 from pathlib import Path
 
 
-def _probe(args, deadline):
+def _probe(args, deadline, *, go_version=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return ""
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    if go_version:
+        # A cached pinned toolchain can differ from the repository default.
+        # Never download tools, load workspace settings or run project code.
+        env.update(GOTOOLCHAIN="go" + go_version, GOPROXY="off", GOWORK="off",
+                   GOENV="off", GOFLAGS="", GOTELEMETRY="off")
     try:
         result = subprocess.run(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=min(4, remaining), check=False, text=True, errors="replace",
-            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -86,8 +92,8 @@ def unavailable(config, candidates, *, queue=None):
 
     for rule in config["rules"]:
         if (not isinstance(rule, dict) or type(rule.get("number")) is not int or rule["number"] <= 0
-                or set(rule) - {"number", "head", "host", "git_tree", "linux_docker"}
-                or not ({"host", "git_tree", "linux_docker"} & rule.keys())):
+                or set(rule) - {"number", "head", "host", "git_tree", "linux_docker", "go_version"}
+                or not ({"host", "git_tree", "linux_docker", "go_version"} & rule.keys())):
             raise ValueError("invalid environment rule")
         number, head = rule["number"], _sha(rule.get("head"))
         if "host" in rule and (not isinstance(rule["host"], str)
@@ -99,12 +105,22 @@ def unavailable(config, candidates, *, queue=None):
                 raise ValueError("expected absolute repository_dir")
         if "linux_docker" in rule and rule["linux_docker"] is not True:
             raise ValueError("expected linux_docker=true")
+        if "go_version" in rule and (not isinstance(rule["go_version"], str)
+                                     or not re.fullmatch(r"1\.[0-9]{1,3}\.[0-9]{1,3}", rule["go_version"])):
+            raise ValueError("expected Go version 1.x.y")
         if number not in current or _sha(current[number]) != head:
             continue
 
         missing = []
         if "host" in rule and rule["host"] != host:
             missing.append(rule["host"])
+        if "go_version" in rule:
+            version = rule["go_version"]
+            key = ("go_version", version)
+            if key not in results:
+                results[key] = _probe(("go", "env", "GOVERSION"), deadline, go_version=version)
+            if results[key] != "go" + version:
+                missing.append("Go " + version)
         if "git_tree" in rule and probe(
                 "git", "--no-replace-objects", "-C", repo, "cat-file", "-t", tree) != "tree":
             missing.append("Git tree " + tree[:8])
