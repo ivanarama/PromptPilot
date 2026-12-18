@@ -1,0 +1,298 @@
+"""Optional loopback-only PromptPilot coordinator. No providers, repositories or GitHub credentials."""
+import argparse
+from contextlib import closing
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import sys
+import time
+
+STAGES = ("triage", "plan", "fix", "review", "merge", "tail")
+RESOURCES = ("core", "graphql", "search")
+STALE = 120
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS nodes (
+ name TEXT PRIMARY KEY, secret TEXT UNIQUE NOT NULL, repo TEXT NOT NULL, stages TEXT NOT NULL,
+ seen INTEGER DEFAULT 0, models TEXT DEFAULT '', state TEXT DEFAULT 'offline');
+CREATE TABLE IF NOT EXISTS queue (
+ repo TEXT, stage TEXT, enabled INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
+ cooldown INTEGER DEFAULT 900, PRIMARY KEY(repo,stage));
+CREATE TABLE IF NOT EXISTS requests (
+ repo TEXT, stage TEXT, queued INTEGER, notified_until INTEGER DEFAULT 0, PRIMARY KEY(repo,stage));
+CREATE TABLE IF NOT EXISTS runs (
+ id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, node TEXT, repo TEXT, stage TEXT,
+ attempt TEXT, model TEXT, started INTEGER, seen INTEGER, phase TEXT, finished INTEGER,
+ number INTEGER, revision TEXT, result TEXT, cost TEXT, exact INTEGER, status TEXT DEFAULT '');
+CREATE UNIQUE INDEX IF NOT EXISTS owner ON runs(node) WHERE finished IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS target ON runs(repo,number) WHERE finished IS NULL;
+CREATE INDEX IF NOT EXISTS live ON runs(repo,stage) WHERE finished IS NULL;
+"""
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("invalid request")
+
+
+def counts(raw):
+    require(isinstance(raw, dict) and all(type(raw.get(k)) is int and 0 <= raw[k] <= 10**9 for k in RESOURCES))
+    return {k: raw[k] for k in RESOURCES}
+
+
+def stages(values):
+    require(isinstance(values, list) and all(s in STAGES for s in values))
+    return ",".join(s for s in STAGES if s in values)
+
+
+class Coordinator:
+    def __init__(self, directory):
+        directory = Path(directory)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.db = directory / "pool.sqlite"
+        self.key = directory / "admin.key"
+        if not self.key.exists():
+            with self.key.open("x", encoding="ascii") as stream:
+                stream.write(secrets.token_urlsafe(32))
+            self.key.chmod(0o600)
+        self.admin = digest(self.key.read_text(encoding="ascii").strip())
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executescript(SCHEMA)
+        self.db.chmod(0o600)
+
+    def add(self, name, repo, allowed):
+        require(re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", name) and
+                re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repo))
+        repo = repo.lower()
+        token = secrets.token_urlsafe(32)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO nodes(name,secret,repo,stages) VALUES(?,?,?,?)",
+                       (name, digest(token), repo, stages(allowed)))
+            db.executemany("INSERT OR IGNORE INTO queue(repo,stage) VALUES(?,?)", [(repo, s) for s in STAGES])
+        return {"node": name, "repository": repo, "token": token, "url": "http://127.0.0.1:8741"}
+
+    def call(self, action, token, data):
+        with closing(sqlite3.connect(self.db, timeout=5)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            if secrets.compare_digest(self.admin, digest(token)):
+                return self.control(db, action, data, now)
+            node = db.execute("SELECT * FROM nodes WHERE secret=?", (digest(token),)).fetchone()
+            if not node or node["name"] != data.get("node") or node["repo"] != data.get("repository"):
+                raise PermissionError
+            name = node["name"]
+            if action == "hello":
+                models = data.get("models", "")
+                require(isinstance(models, str) and len(models) <= 500)
+                db.execute("UPDATE nodes SET seen=?,models=?,state=? WHERE name=?",
+                           (now, models, "paused" if data.get("paused") else "online", name))
+                enabled = stages(data.get("available", [])).split(",")
+                assigned = node["stages"].split(",") if node["stages"] else []
+                wake = []
+                if not data.get("paused"):
+                    for row in db.execute("""SELECT r.stage FROM requests r JOIN queue q USING(repo,stage)
+                        WHERE r.repo=? AND q.enabled AND r.notified_until<=? AND q.due<=?
+                        ORDER BY r.queued""", (node["repo"], now, now)):
+                        stage = row["stage"]
+                        if stage in assigned and stage in enabled:
+                            db.execute("UPDATE requests SET notified_until=? WHERE repo=? AND stage=?",
+                                       (now + STALE, node["repo"], stage))
+                            wake.append(stage)
+                            break
+                return {"stages": assigned, "wake": wake}
+            if action in ("claim", "check"):
+                return self.claim(db, node, data, now, action == "check")
+            if action not in ("finish", "bind", "beat"):
+                raise PermissionError
+            run = db.execute("SELECT * FROM runs WHERE token=? AND node=? AND finished IS NULL",
+                             (digest(data["ticket"]), name)).fetchone()
+            if not run:
+                raise PermissionError
+            rid = run["id"]
+            if action == "finish":
+                status, result = data["status"], data.get("result", "")
+                require(status in ("completed", "failed", "cancelled", "pending", "rate_limited")
+                        and isinstance(result, str) and len(result) <= 160)
+                db.execute("UPDATE runs SET finished=?,phase='done',status=?,result=? WHERE id=?",
+                           (now, status, result, rid))
+                return {"ok": True}
+            if run["seen"] < now - STALE:
+                return {"ok": False, "reason": "quarantine"}
+            if action == "bind":
+                require(run["phase"] == "selecting" and run["exact"])
+                number, revision = data["number"], data["revision"]
+                require(type(number) is int and 0 < number < 2**63 and
+                        re.fullmatch(r"[a-f0-9]{40}([a-f0-9]{24})?", revision))
+                # A different PR can be admitted only after the first election is durable.
+                db.execute("UPDATE runs SET phase='running',number=?,revision=? WHERE id=?",
+                           (number, revision, rid))
+            elif action != "beat":
+                raise ValueError
+            db.execute("UPDATE runs SET seen=? WHERE id=?", (now, rid))
+            return {"ok": True}
+
+    def claim(self, db, node, data, now, check):
+        repo, stage = node["repo"], data["stage"]
+        require(stage in STAGES)
+        if stage not in node["stages"].split(","):
+            return {"wait": "stage not assigned"}
+        queue = db.execute("SELECT * FROM queue WHERE repo=? AND stage=?", (repo, stage)).fetchone()
+        if not queue["enabled"]:
+            return {"wait": "central pause"}
+        exact = stage == "fix" and data.get("exact") is True
+        busy = db.execute("SELECT * FROM runs WHERE finished IS NULL").fetchall()
+        peers = [r for r in busy if r["repo"] == repo]
+        if any(r["node"] == node["name"] for r in busy):
+            return {"wait": "node busy"}
+        if peers:
+            # A whole-stage skill can touch any item. Only signed exact FIX work may overlap.
+            if (not exact or len(peers) >= 2 or any(not r["exact"] or r["phase"] != "running"
+                                                    or r["seen"] < now - STALE for r in peers)):
+                return {"wait": "repository busy"}
+        elif queue["due"] > now:
+            return {"wait": "cooldown"}
+        if check:
+            return {"ok": True}
+        cost = counts(data["cost"])
+        remaining = counts(data["remaining"])
+        reserve = counts(data["reserve"])
+        for k in RESOURCES:
+            total = sum(json.loads(r["cost"])[k] for r in busy)
+            if remaining[k] < total + cost[k] + reserve[k]:
+                return {"wait": "shared GitHub budget: " + k}
+        attempt, model = data["attempt"], data["model"]
+        require(isinstance(attempt, str) and 0 < len(attempt) < 120 and isinstance(model, str) and len(model) <= 160)
+        token = secrets.token_urlsafe(32)
+        db.execute("""INSERT INTO runs(token,node,repo,stage,attempt,model,started,seen,phase,cost,exact)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                   (digest(token), node["name"], repo, stage, attempt, model, now, now,
+                    "selecting" if exact else "running", json.dumps(cost), exact))
+        db.execute("UPDATE queue SET due=?+cooldown WHERE repo=? AND stage=?", (now, repo, stage))
+        db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
+        return {"ticket": token, "excluded": [row["number"] for row in peers], "exact": exact}
+
+    def control(self, db, action, data, now):
+        if action == "status":
+            def rows(sql):
+                return [dict(row) for row in db.execute(sql)]
+            return {"now": now, "stale": STALE,
+                    "nodes": rows("SELECT name,repo,stages,seen,models,state FROM nodes ORDER BY name"),
+                    "queue": rows("""SELECT q.*,r.queued FROM queue q LEFT JOIN requests r USING(repo,stage)
+                                     ORDER BY q.repo,q.rowid"""),
+                    "runs": rows("""SELECT id,node,repo,stage,attempt,model,started,seen,phase,finished,number,
+                                    revision,result,status,cost FROM runs ORDER BY finished IS NULL DESC,id DESC LIMIT 100""")}
+        if action == "enqueue":
+            cursor = db.execute("""INSERT OR IGNORE INTO requests(repo,stage,queued)
+                                   SELECT repo,stage,? FROM queue WHERE repo=? AND stage=? AND enabled""",
+                                (now, data["repo"], data["stage"]))
+        elif action == "withdraw":
+            cursor = db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (data["repo"], data["stage"]))
+        elif action == "assign":
+            cursor = db.execute("UPDATE nodes SET stages=? WHERE name=?", (stages(data["stages"]), data["node"]))
+        elif action == "schedule":
+            require(type(data["enabled"]) is bool and type(data["cooldown"]) is int and
+                    0 <= data["cooldown"] <= 86400)
+            cursor = db.execute("UPDATE queue SET enabled=?,cooldown=? WHERE repo=? AND stage=?",
+                                (data["enabled"], data["cooldown"], data["repo"], data["stage"]))
+        elif action == "resolve":
+            # A timeout never releases ownership on its own.
+            require(data["confirmation"] == "STOPPED " + str(data["id"]))
+            cursor = db.execute("""UPDATE runs SET finished=?,phase='resolved',status='stopped'
+                                WHERE id=? AND finished IS NULL AND seen<? AND NOT EXISTS
+                                (SELECT 1 FROM queue WHERE repo=runs.repo AND enabled=1)""",
+                                (now, data["id"], now - STALE))
+        else:
+            raise PermissionError
+        require(cursor.rowcount == 1)
+        return {"ok": True}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def respond(self, code, body, mime="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; "
+                         "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path != "/":
+            return self.respond(404, b"{}")
+        self.respond(200, Path(__file__).with_name("static").joinpath("pool.html").read_bytes(), "text/html")
+
+    def do_POST(self):
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or not self.path.startswith("/v1/"):
+            return self.respond(403, b"{}")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            require(0 < size <= 16384)
+            data = json.loads(self.rfile.read(size))
+            require(isinstance(data, dict))
+            result = self.server.pool.call(self.path[4:], auth[7:], data)
+        except PermissionError:
+            return self.respond(403, b"{}")
+        except (ValueError, KeyError, TypeError, sqlite3.Error, OverflowError):
+            return self.respond(409, b"{}")
+        self.respond(200, json.dumps(result).encode())
+
+    def log_message(self, *args):
+        pass
+
+
+def exchange():
+    """One node message on SSH stdin. No administrative actions or arbitrary destinations."""
+    request = json.loads(sys.stdin.buffer.readline(16385))
+    action = request["action"]
+    require(action in ("hello", "check", "claim", "beat", "bind", "finish"))
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{43}", request["token"]))
+    with closing(http.client.HTTPConnection("127.0.0.1", 8741, timeout=8)) as connection:
+        connection.request("POST", "/v1/" + action, json.dumps(request["data"]),
+                           {"Authorization": "Bearer " + request["token"]})
+        response = connection.getresponse()
+        require(response.status == 200)
+        sys.stdout.buffer.write(response.read(16384))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=Path.home() / ".promptpilot-pool")
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("serve").add_argument("--port", type=int, default=8741)
+    add = sub.add_parser("add")
+    add.add_argument("node")
+    add.add_argument("repository")
+    add.add_argument("--stages", choices=STAGES, nargs="+", default=["fix"])
+    sub.add_parser("status")
+    sub.add_parser("exchange")
+    args = parser.parse_args()
+    if args.action == "exchange":
+        return exchange()
+    if os.name == "posix":
+        os.umask(0o077)
+    pool = Coordinator(args.data)
+    if args.action == "add":
+        print(json.dumps(pool.add(args.node, args.repository, args.stages)))
+    elif args.action == "status":
+        print(json.dumps(pool.call("status", pool.key.read_text().strip(), {}), indent=2))
+    else:
+        with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+            server.pool = pool
+            server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

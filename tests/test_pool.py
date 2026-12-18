@@ -1,0 +1,199 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import sqlite3
+import sys
+import threading
+
+import pytest
+
+from promptpilot import pool, pool_worker, worker, pipeline_insights as pi, project_pipeline as pp, fix_handoff
+from promptpilot.models import TaskCreate
+
+REPO = "sample/test"
+
+
+def vector(n):
+    return {k: n for k in pool.RESOURCES}
+
+
+def offer(stage="fix", exact=True):
+    return dict(attempt="123@now", model="demo", stage=stage, exact=exact,
+                cost=vector(10), remaining=vector(30), reserve=vector(5))
+
+
+@pytest.fixture
+def hub(tmp_path):
+    hub = pool.Coordinator(tmp_path / "server")
+    clients = [hub.add(name, REPO, ["fix", "merge"]) for name in ["first", "second", "third"]]
+    admin = hub.key.read_text()
+
+    def request(who, action, **body):
+        if who is None:
+            return hub.call(action, admin, body)
+        node = clients[who]
+        return hub.call(action, node["token"], {**node, **body})
+
+    for stage in ("fix", "merge"):
+        request(None, "schedule", repo=REPO, stage=stage, cooldown=0, enabled=True)
+    return hub, clients, request
+
+
+def test_competing_claims_and_stale_ticket(hub):
+    _, _, request = hub
+    with ThreadPoolExecutor(2) as executor:
+        replies = list(executor.map(lambda n: request(n, "claim", **offer()), [0, 1]))
+    assert sum("ticket" in reply for reply in replies) == 1
+    winner = int("ticket" in replies[1])
+    ticket = replies[winner]["ticket"]
+    request(winner, "bind", ticket=ticket, number=1, revision="a"*40)
+    assert "wait" in request(1-winner, "claim", **offer("merge"))
+    assert "budget" in request(1-winner, "claim", **{**offer(), "remaining": vector(24)})["wait"]
+    second = request(1-winner, "claim", **offer())
+    assert second["excluded"] == [1]
+    with pytest.raises(sqlite3.IntegrityError):
+        request(1-winner, "bind", ticket=second["ticket"], number=1, revision="b"*40)
+    request(1-winner, "bind", ticket=second["ticket"], number=2, revision="b"*40)
+    assert "wait" in request(2, "claim", **offer())
+    with pytest.raises(PermissionError):
+        request(2, "finish", ticket=ticket, status="completed")
+    request(winner, "finish", ticket=ticket, status="completed")
+    with pytest.raises(PermissionError):
+        request(winner, "beat", ticket=ticket)
+    with pytest.raises(PermissionError):
+        request(2, "status")
+    assert ticket not in json.dumps(request(None, "status"))
+
+
+def test_lost_heartbeat_holds_after_restart(hub, tmp_path):
+    server, nodes, request = hub
+    first = request(0, "claim", **offer())
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE runs SET seen=0")
+    db.close()
+    reboot = pool.Coordinator(tmp_path / "server")
+    assert "wait" in reboot.call("claim", nodes[1]["token"], {**nodes[1], **offer()})
+    assert not request(0, "beat", ticket=first["ticket"])["ok"]
+    with pytest.raises(ValueError):
+        request(None, "resolve", id=1, confirmation="STOPPED 1")
+    for stage in ("fix", "merge"):
+        request(None, "schedule", repo=REPO, stage=stage, cooldown=0, enabled=False)
+    request(None, "resolve", id=1, confirmation="STOPPED 1")
+    assert "wait" in request(1, "claim", **offer())
+    with pytest.raises(PermissionError):
+        request(0, "finish", ticket=first["ticket"], status="completed")
+
+
+def test_serial_mode_and_machines(hub):
+    _, _, request = hub
+    request(None, "assign", node="first", stages=["merge"])
+    assert "wait" in request(0, "claim", **offer())
+    assert "ticket" in request(1, "claim", **offer(exact=False))
+    assert "wait" in request(0, "claim", **offer("merge"))
+    assert "wait" in request(2, "claim", **offer())
+    with pytest.raises(ValueError):
+        pool_worker.Client({"url": "http://other:8741"})
+
+
+def test_manual_request_waits_for_ready_node_and_is_consumed_once(hub):
+    _, _, request = hub
+    request(None, "enqueue", repo=REPO, stage="fix")
+    assert not request(0, "hello", available=["fix"], paused=True)["wake"]
+    assert not request(0, "hello", available=["merge"])["wake"]
+    assert request(1, "hello", available=["fix"])["wake"] == ["fix"]
+    assert not request(0, "hello", available=["fix"])["wake"]
+    assert "ticket" in request(1, "claim", **offer())
+    assert not any(q["queued"] for q in request(None, "status")["queue"])
+
+
+def test_disconnected_worker_defers_without_fallback(isolated_db, monkeypatch):
+    monkeypatch.setenv("PP_POOL_CONFIG", "absent.json")
+    monkeypatch.setattr(worker, "_execute_task_body", lambda *a: pytest.fail("fallback"))
+    isolated_db.create_task(TaskCreate(prompt="Demo - FIX", recurrence="15m"))
+    task = isolated_db.get_next_runnable()
+    worker.execute_task(task)
+    assert isolated_db.get_task(task.id).status.value == "pending"
+
+
+def test_second_worker_cannot_recover_active_local_tasks(isolated_db, monkeypatch):
+    isolated_db.touch_worker_heartbeat(98765432)
+    monkeypatch.setenv("PP_POOL_CONFIG", "not-read.json")
+    monkeypatch.setattr(worker, "CONCURRENCY", 1)
+    monkeypatch.setattr(worker.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(worker, "live_task_ids", lambda: pytest.fail("unexpected recovery"))
+    with pytest.raises(RuntimeError, match="existing local worker"):
+        worker.run_worker()
+
+
+@pytest.mark.parametrize("real_worker", [False, True])
+def test_signed_exact_fix_via_http(hub, isolated_db, tmp_path, monkeypatch, real_worker):
+    server, clients, request = hub
+    first = request(0, "claim", **offer())
+    request(0, "bind", ticket=first["ticket"], number=10, revision="a"*40)
+    cfg = {"repository": REPO, "trusted_account": "sample", "parallel_fix_enabled": True}
+    path = tmp_path / "fix.json"
+    path.write_text(json.dumps(cfg))
+    with pool.ThreadingHTTPServer(("127.0.0.1", 0), pool.Handler) as http:
+        http.pool = server
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            node = {**clients[1], "url": f"http://127.0.0.1:{http.server_port}", "fix_config": str(path)}
+            node_path = tmp_path / "node.json"
+            node_path.write_text(json.dumps(node))
+            monkeypatch.setenv("PP_POOL_CONFIG", str(node_path))
+            monkeypatch.setenv("PP_DATA_DIR", str(tmp_path))
+            checkout = tmp_path / "repo"
+            skill = checkout / ".claude/skills/fix-approved/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text(fix_handoff.CONSUMER_MARKER + "\n", encoding="utf-8")
+            isolated_db.create_task(TaskCreate(prompt="Demo - FIX", recurrence="15m", working_dir=str(checkout),
+                                              provider="pool-probe"))
+            task = isolated_db.get_next_runnable()
+            monkeypatch.setattr(pi, "_matching_queue", lambda _: ("demo", {"repository": REPO}, {"id": "fix"}))
+            monkeypatch.setattr(pi, "_tool_available", lambda *_: (True, ""))
+            monkeypatch.setattr(pi, "load_providers", lambda: {})
+            monkeypatch.setattr(pool_worker, "budget", lambda _: {k: offer()[k] for k in ("cost","remaining","reserve")})
+            monkeypatch.setattr(pp, "stable_timeline", lambda *_: {"edges": []})
+            monkeypatch.setattr(pp, "run_health", lambda *_a, **_k: {
+                "state": "green", "findings": [], "fix_candidates": [
+                    {"stage": "review", "number": 10, "head": "a"*40},
+                    {"stage": "fix-issue", "number": 11, "eligibility_digest": "b"*40}]})
+
+            def preflight(_, command, working_dir, *, env_extra):
+                assert command[-2:] == ["next", "fix"]
+                with monkeypatch.context() as child:
+                    for key, value in env_extra.items():
+                        child.setenv(key, value)
+                    child.chdir(working_dir)
+                    return pp.next_fix(None, cfg)
+
+            monkeypatch.setattr(pi, "_tool_preflight", preflight)
+            if real_worker:
+                monkeypatch.setattr(pi, "dispatch_gate", lambda _: None)
+                monkeypatch.setattr(worker, "build_cmd", lambda *a, **kw: [
+                    sys.executable, "-X", "utf8", "-c",
+                    "import os; assert os.environ['PP_PIPELINE_REPLICAS']=='2'; "
+                    "assert os.environ['PP_PIPELINE_TARGET_TOKEN']; print('ИТОГ: ПУСТО')"])
+                worker.execute_task(task)
+                latest = isolated_db.get_task(task.id)
+                assert latest.status.value == "completed", latest.error
+                assert pool_worker.current.get() is None
+                done = request(None, "status")["runs"][1]
+                assert done["number"] == 11 and done["status"] == "completed"
+                return
+            attempt, reason = pool_worker.acquire(task)
+            assert not reason
+            try:
+                route = pi.execution_route(task, "canonical FIX", str(checkout))
+                assert route["action"] == "prompt", route.get("reason")
+                assert route["target"]["number"] == 11
+                assert not attempt.confirm(task, {"queue_id": "fix"})
+                assert attempt.confirm(task, route)
+                assert request(None, "status")["runs"][0]["number"] == 11
+                isolated_db.mark_completed(task.id, "done")
+            finally:
+                attempt.close(task, True)
+            assert request(None, "status")["runs"][1]["status"] == "completed"
+        finally:
+            http.shutdown()
+            thread.join()

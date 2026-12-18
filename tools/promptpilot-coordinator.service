@@ -1,0 +1,16 @@
+[Unit]
+Description=PromptPilot private queue coordinator
+
+[Service]
+WorkingDirectory=%h/.local/share/promptpilot-coordinator
+ExecStart=/usr/bin/python3 pool.py serve
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+MemoryMax=128M
+CPUQuota=30%
+TasksMax=32
+
+[Install]
+WantedBy=default.target

@@ -2742,6 +2742,14 @@ def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=(), queue_i
                 "reason": reason + ("; нет доступных кандидатов" if parked or not over_limit
                                     else "; сначала завершить уже начатое")}
     targets = ", ".join(str(item["number"]) for item in allowed)
+    if queue_id == "fix" and os.environ.get("PP_POOL_CONFIG"):
+        from .pool_worker import current
+        attempt = current.get()
+        if attempt and attempt.fix:
+            attempt.allowed = {item["number"] for item in allowed}
+            blocked = {item["number"] for item in diagnostics[candidate_field]
+                       if isinstance(item, dict) and type(item.get("number")) is int} - attempt.allowed
+            attempt.excluded = sorted(set(attempt.excluded) | blocked)
     return {
         "action": "restrict_prompt", "reason": reason,
         **({"environment_waits": parked} if parked else {}),
@@ -3960,6 +3968,14 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                 },
             }
     execution = queue.get("execution")
+    if os.environ.get("PP_POOL_CONFIG"):
+        from .pool_worker import exact_election
+        election = exact_election(task, queue)
+        if election:
+            execution, remote_exclusions = election
+            exclusions = sorted(set(exclusions) | set(remote_exclusions))
+            # Two coordinator slots, one local series on each independent machine.
+            replicated, replica_count = True, 2
     if not isinstance(execution, dict):
         if replicated:
             return {

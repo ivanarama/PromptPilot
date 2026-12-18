@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PromptPilot · Исполнители</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:24px;max-width:1140px;background:#f1f5f9;color:#172842;font:15px/1.5 system-ui,sans-serif}
+header,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}header{color:#145a68;font-weight:650}
+h1{font-size:30px;letter-spacing:-1px;margin:16px 0}h2{font-size:19px;margin:0 0 12px}
+section,article,form{background:white;border:1px solid #d6e0ec;border-radius:14px;padding:18px;margin:10px 0 22px;overflow:auto}
+#cards{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}article{margin:0}
+button,input{font:inherit;border-radius:7px;padding:7px 10px;border:1px solid #a7bdc7}button{background:#126475;color:white;cursor:pointer}
+input[type=number]{width:100px}input[type=password]{width:min(380px,90%)}label{display:inline-flex;gap:3px;align-items:center;margin:6px 10px 4px 0;font-size:13px}
+small,th{color:#526782;font-weight:500}strong{font-size:18px}table{width:100%;border-collapse:collapse;text-align:left}
+th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
+.good,.wait{color:#075f51;background:#d5f6ea;padding:3px 9px;border-radius:6px}.wait{background:#f0f3f7;color:#465673}
+.bad,#error{color:#a53824}p{margin:8px 0}.subtle{background:white;color:#155869}
+</style>
+<header><span>PromptPilot &nbsp; / &nbsp; Координатор</span><span id="stamp"></span></header>
+<h1>Исполнители и очереди</h1>
+<form id="login"><p>Введите ключ администратора из файла <code>admin.key</code> на сервере. Он действует в этой вкладке до перезагрузки страницы.</p>
+<input type="password" id="key" autocomplete="off" aria-label="Ключ администратора" required> <button>Подключиться</button></form>
+<p id="error" role="alert"></p>
+<main hidden id="panel">
+<div class="line"><h2>Компьютеры</h2><button class="subtle" id="refresh">Обновить</button></div>
+<div id="cards"></div>
+<section><h2>Этапы</h2><p>Укажите минимальный интервал между запусками в секундах. Локальное расписание тоже действует. Пауза останавливает выдачу новых задач.</p>
+<table><thead><tr><th>Проект</th><th>Этап</th><th>Состояние</th><th>Интервал</th><th>Действие</th><th>Запрос запуска</th></tr></thead><tbody id="queues"></tbody></table></section>
+<section><h2>Последние запуски</h2><table><thead><tr><th>Время</th><th>ПК</th><th>Этап</th><th>Цель</th><th>Модель</th><th>Состояние</th><th>Итог</th></tr></thead><tbody id="runs"></tbody></table></section>
+</main>
+<script>
+const $=id=>document.getElementById(id), esc=v=>String(v??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';')
+let auth='',editing=false
+async function ask(action,data={}){
+ const r=await fetch('/v1/'+action,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(data)})
+ if(!r.ok)throw Error(r.status===403?'Нет доступа. Проверьте ключ.':'Операция отклонена. Обновите данные и проверьте паузу и параметры.')
+ return await r.json()
+}
+async function update(action,data){
+ try{
+ if(action)await ask(action,data)
+ const s=await ask('status'), time=t=>new Date(t*1000).toLocaleString('ru-RU')
+ $('error').textContent='';$('login').hidden=true;$('panel').hidden=false;$('stamp').textContent=time(s.now)
+ $('cards').innerHTML=s.nodes.map((n,i)=>{
+ const live=s.now-n.seen<=s.stale, state=live?(n.state==='paused'?'Пауза':'На связи'):'Нет связи'
+ return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live?'good':'wait')+'">'+state+'</span></div><p>'+esc(n.repo)+'</p><small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></article>'
+ }).join('')||'Добавьте первый компьютер командой pool add.'
+ s.nodes.forEach((n,i)=>$('save'+i).onclick=()=>update('assign',{node:n.name,stages:[...$('node'+i).querySelectorAll(':checked')].map(c=>c.value)}))
+ $('queues').innerHTML=s.queue.map((q,i)=>'<tr><td>'+esc(q.repo)+'</td><td>'+esc(q.stage.toUpperCase())+'</td><td>'+(q.enabled?'<span class="good">Включён</span>':'<span class="wait">Пауза</span>')+'</td><td><input aria-label="Секунды" type="number" min="0" max="86400" id="sec'+i+'" value="'+q.cooldown+'"> <button class="subtle" id="set'+i+'">Сохранить</button></td><td><button id="toggle'+i+'">'+(q.enabled?'Пауза':'Включить')+'</button></td><td>'+(q.queued||q.enabled?'<button class="subtle" id="wake'+i+'">'+(q.queued?'В очереди · снять':'В очередь')+'</button>':'—')+'</td></tr>').join('')
+ s.queue.forEach((q,i)=>{const save=enabled=>update('schedule',{repo:q.repo,stage:q.stage,enabled,cooldown:Number($('sec'+i).value)})
+ $('toggle'+i).onclick=()=>save(!q.enabled);$('set'+i).onclick=()=>save(!!q.enabled)
+ if($('wake'+i))$('wake'+i).onclick=()=>update(q.queued?'withdraw':'enqueue',{repo:q.repo,stage:q.stage})})
+ $('runs').innerHTML=s.runs.map(r=>{
+ const stale=!r.finished&&s.now-r.seen>s.stale
+ return '<tr><td>'+time(r.started)+'</td><td>'+esc(r.node)+'</td><td>'+esc(r.stage.toUpperCase())+'</td><td>'+esc(r.repo)+(r.number?' #'+r.number:'')+'</td><td>'+esc(r.model)+'</td><td>'+(stale?'<button id="r'+r.id+'" class="subtle bad">Карантин</button>':esc(r.status|| (r.phase==='selecting'?'Выбор цели':'В работе')))+'</td><td>'+esc(r.result)+'</td></tr>'
+ }).join('')||'<tr><td colspan="7">Запусков пока нет.</td></tr>'
+ for(const r of s.runs)if($('r'+r.id))$('r'+r.id).onclick=()=>{
+ const confirmation=prompt('Сначала поставьте все этапы проекта на паузу. Проверьте остановку процесса на ПК и изменения в GitHub. Для снятия блокировки введите STOPPED '+r.id)
+ if(confirmation)update('resolve',{id:r.id,confirmation})}
+ editing=false
+ }catch(e){$('error').textContent=e.message}
+}
+$('login').onsubmit=e=>{e.preventDefault();auth=$('key').value.trim();$('key').value='';update()}
+$('refresh').onclick=()=>update()
+$('panel').oninput=()=>{editing=true}
+setInterval(()=>{if(!$('panel').hidden&&!editing&&!document.hidden&&document.activeElement.tagName!=='INPUT')update()},15000)
+</script></html>

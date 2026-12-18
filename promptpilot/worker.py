@@ -1606,6 +1606,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         except Exception as exc:
             gate = None
             print(f"  !! pipeline dispatch gate unavailable for #{task.id}: {exc}", flush=True)
+            if os.environ.get("PP_POOL_CONFIG"):
+                gate = {"action": "defer", "defer_for": "5m", "reason": "Pool dispatch gate unavailable"}
         if gate:
             reason = gate["reason"]
             if gate["action"] == "restrict_prompt":
@@ -1717,6 +1719,17 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             )
             print(f"  -> Pipeline preflight completed without agent: {reason}")
             return
+        if os.environ.get("PP_POOL_CONFIG"):
+            from .pool_worker import current
+            attempt = current.get()
+            try:
+                confirmed = attempt is not None and attempt.confirm(task, route)
+            except Exception:
+                confirmed = False
+            if not confirmed:
+                _defer_pipeline_task(task, {"reason": "Pool could not confirm the target"},
+                                     datetime.now(timezone.utc) + timedelta(minutes=2))
+                return
         if route.get('technical_fix') is not None:
             if workorder_check is not None:
                 raise RuntimeError('technical FIX cannot substitute a workorder execution factory')
@@ -2391,11 +2404,22 @@ def execute_task(task, admission_complete=None):
     """
     from . import workflows
 
+    pool_attempt = None
     try:
         workflows.sync_task(task.id)
     except Exception as exc:
         print(f"  !! workflow start sync #{task.id}: {exc}", flush=True)
     try:
+        if os.environ.get("PP_POOL_CONFIG"):
+            from .pool_worker import acquire
+            try:
+                pool_attempt, reason = acquire(task)
+            except Exception as exc:
+                reason = f"coordinator or budget unavailable ({type(exc).__name__})"
+            if pool_attempt is None:
+                _defer_pipeline_task(task, {"reason": f"Pool: {reason}"},
+                                     datetime.now(timezone.utc) + timedelta(minutes=2))
+                return
         from .workorder_guard import WorkorderAuthorizationError, watch_task
 
         with watch_task(task.id, _close_registered_provider_tree) as workorder_check:
@@ -2426,6 +2450,11 @@ def execute_task(task, admission_complete=None):
         # task's reservation; a hard process crash is recovered by the lease
         # TTL in the database.
         provider_stopped = _close_registered_provider_tree(task.id)
+        if pool_attempt is not None:
+            try:
+                pool_attempt.close(task, provider_stopped)
+            except Exception as exc:
+                print(f"Pool completion needs reconciliation ({type(exc).__name__})", flush=True)
         if not provider_stopped:
             _renew_quarantined_target(task.id)
         try:
@@ -2918,6 +2947,14 @@ def run_worker():
     signal.signal(signal.SIGTERM, stop)
 
     heartbeat_stop = threading.Event()
+    if os.environ.get("PP_POOL_CONFIG"):
+        from .pool_worker import announce
+        if CONCURRENCY != 1:
+            raise RuntimeError("Pool nodes require PP_CONCURRENCY=1")
+        runtime = db.worker_runtime_status()
+        if runtime["state"] == "online" and runtime["pid"] != os.getpid():
+            raise RuntimeError("Stop the existing local worker before joining the pool")
+        announce(heartbeat_stop)
 
     def publish_heartbeat():
         while not heartbeat_stop.is_set():
