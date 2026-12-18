@@ -141,6 +141,47 @@ through the existing shared GitHub scan lease and resource budget, not via a
 model or a new unbudgeted API route. The threshold is operator-owned and can be
 changed after observing delivery throughput.
 
+### Verifying the REST quota
+
+Set `github_budget.verify_rest_core` to true when GitHub's rate-limit endpoint
+and authenticated REST responses report different core windows. PromptPilot
+checks the headers of a charged GET to /user against the GraphQL account and
+uses the lower remaining count with its own reset time. Missing or invalid
+evidence defers admission. Metadata checks can share one response for up to
+30 seconds within the same scan lease. Execution and final MERGE decisions
+refresh it. This check cannot prevent concurrent spending or secondary limits.
+
+### Executor readiness
+
+An optional queue-level executor_preflight object runs a local operator command
+after dispatch filtering, before election, budget reservation and model startup.
+
+~~~json
+{
+  "executor_preflight": {
+    "command": ["/opt/pipeline/check-executor", "fix"],
+    "timeout_seconds": 60,
+    "prompt_constraint": "Use the dedicated executor checkout for Git operations."
+  }
+}
+~~~
+
+Use a trusted absolute executable path and fixed arguments. The command runs
+under the worker account in the task directory. Have it reproduce the actual
+executor sandbox for permission probes. Timeout (1–300 seconds), invalid
+configuration or nonzero exit defers the task for 15 minutes. The worker
+discards stdout and stderr. Only the static instruction enters the prompt.
+The Python scheduler API accepts preserve_holds=True on a maintenance resume
+to retain unrelated per-item exclusions.
+
+For a protected Git directory, enable verify_base_at_fallback alongside
+sync_base_before_health in the project adapter configuration. Native election
+still fast-forwards the clean checkout. The signed fallback gate verifies
+the elected checkout without updating its index, refs or FETCH_HEAD. Its
+branch, clean tracked files, HEAD, origin tracking ref and live remote ref
+must agree. Any discrepancy requires a new election. All other checks remain
+in effect, including the full health command.
+
 ### Local prerequisites for recurring skill work
 
 For a queue with interchangeable candidates, the operator can add these
@@ -150,12 +191,13 @@ optional keys inside the existing `dispatch_gate.backpressure` object.
 {
   "restrict_to_matches": true,
   "candidate_environment": {
+    "require_same_repo_write": true,
     "repository_dir": "/srv/executor/repo",
     "rules": [
       {"number": 12, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
        "git_tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "linux_docker": true},
       {"number": 13, "head": "cccccccccccccccccccccccccccccccccccccccc",
-       "host": "darwin/amd64"}
+       "host": "darwin/amd64", "go_version": "1.26.11"}
     ]
   }
 }
@@ -169,6 +211,21 @@ A changed HEAD retires the old rule. Only configure a local prerequisite when
 the approved work requires it. The checks cannot establish readiness of a
 remote runner, dependency versions or permission for a one-shot attempt.
 
+The optional `go_version` field requires an exact Go release. The probe runs
+`go env GOVERSION` with the requested toolchain selected and downloads
+disabled. A locally cached release qualifies even if the project selects a
+different version by default. An absent, mismatched or unresponsive toolchain
+excludes that candidate. The executor must still select the approved toolchain
+and check all project-specific settings before running the work.
+
+For FIX workers restricted to the base repository, the optional
+`require_same_repo_write` flag checks the PR head, fork status and viewer
+permission in the existing GraphQL search. A fork is outside this scope
+even if the author allows maintainer edits. Missing evidence, changed heads
+and insufficient permissions exclude that PR until a new observation.
+Ordinary FIX issues keep their existing admission rules. The executor
+still checks branch protection, actual write access and recovery obligations.
+
 `restrict_to_matches` keeps the configured exception list in force even below
 the WIP threshold. If no eligible candidates remain, the worker defers
 without invoking a provider. For FIX, enable both queue-level flags
@@ -176,6 +233,28 @@ without invoking a provider. For FIX, enable both queue-level flags
 a scoped failure for up to 24 hours or until its fingerprint changes.
 Unscoped errors retain the series guard. Keep single-owner and recovery
 queues outside this policy.
+
+### Unfinished FIX handoffs outside the candidate list
+
+For a restricted FIX queue, set `dispatch_gate.defer_unlisted_fix_handoffs`
+to `true` in the local profile. Use a checker that publishes `findings`,
+`human_waiting` and `fix_candidates`. The worker checks a fresh, complete
+snapshot before applying the WIP allowlist. It defers the occurrence for
+`dispatch_gate.defer_for` when a PR in `human_waiting` is absent from
+`fix_candidates` and either condition holds.
+
+- The checker reports `route_transition_open` for the same PR.
+- A previous scoped failure still has a matching local item hold.
+
+The checker can report a transition even for a draft or a PR with `hold`.
+Those reports alone cannot block FIX. A `ship_with_blocking_route` finding
+belongs to MERGE. The worker includes the affected numbers in the wait
+reason and rechecks the snapshot on the next attempt without spending a
+model call on the unresolved conflict.
+
+This signal cannot identify which label is stale. Verify current ownership,
+HEAD and review history before repairing a handoff. The gate never edits
+GitHub labels or grants access to a PR outside the allowed list.
 
 ## GitHub budget fairness
 

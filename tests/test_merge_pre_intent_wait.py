@@ -12,12 +12,21 @@ import pytest
 
 from promptpilot import pipeline_item_holds, pipeline_source_refresh, project_pipeline as pp
 from promptpilot import config, entrypoint, fallback_handoff, merge_pre_intent_wait, pipeline_insights as pi
+
 from tests.source_cost_fixtures import checker_receipt
 from tests.test_fallback_handoff import health
 from tests.test_merge_checkpoint import BASE, OLD, dispatch, elect
 from tests.test_merge_final_source import aged_waiter, merge_dispatch as merge_dispatch
 from tests.test_pipeline_source_refresh import continuation as continuation, ledger, targeted_merge as targeted_merge
 from tests.test_merge_source_wait import rolling_tail as rolling_tail, rotate_tail
+
+
+def test_checkpoint_keeps_explicit_module_runtime(tmp_path):
+    prefix = [str(tmp_path / "native runtime" / "python.exe"), "-m", "promptpilot.project_pipeline"]
+    assert pi._checkpoint_command(prefix + ["--config", "a.json", "next", "merge"], "merge") == prefix
+    default = pi._expanded_command(["{python}", *prefix[1:]], "merge")
+    assert pi._checkpoint_command(["custom", "next", "merge"], "merge") == default
+    assert pi._checkpoint_command([prefix[0], "-m", "other", "next", "merge"], "merge") == default
 
 
 def envelope(route):

@@ -333,6 +333,10 @@ def load_config(path: str) -> dict:
         raise PipelineError("fallback_handoff must be legacy or target-v1")
     if not isinstance(data.get("sync_base_before_health", False), bool):
         raise PipelineError("sync_base_before_health must be a boolean")
+    if type(data.get("verify_base_at_fallback", False)) is not bool:
+        raise PipelineError("verify_base_at_fallback must be a boolean")
+    if data.get("verify_base_at_fallback") and not data.get("sync_base_before_health"):
+        raise PipelineError("verify_base_at_fallback requires sync_base_before_health")
     data.setdefault("base_sync_timeout_seconds", 60)
     if (not isinstance(data["base_sync_timeout_seconds"], int)
             or isinstance(data["base_sync_timeout_seconds"], bool)
@@ -412,7 +416,8 @@ def queue_priority(item: dict, config: dict, now: datetime | None = None) -> int
     return base - boost
 
 
-def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> bool:
+def sync_base_before_health(config: dict, *, working_dir: str | None = None,
+                            verify_only: bool = False) -> bool:
     """Fast-forward a clean base checkout before running repository health.
 
     Repository-owned health tools are versioned with the project. Running one
@@ -421,6 +426,8 @@ def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> 
     cannot be updated safely. Untracked review artifacts are intentionally
     allowed; tracked changes are not. Return whether the opt-in sync ran.
     """
+    if verify_only and (not working_dir or not config.get("sync_base_before_health")):
+        raise PipelineError("read-only base verification requires the election checkout")
     if not config.get("sync_base_before_health", False):
         return False
 
@@ -428,7 +435,10 @@ def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> 
     timeout = int(config.get("base_sync_timeout_seconds", 60))
 
     def git(*args: str):
-        command = ["git", "-c", "maintenance.auto=false", *args]
+        command = ["git", "-c", "maintenance.auto=false"]
+        if verify_only:
+            command.append("--no-optional-locks")
+        command.extend(args)
         try:
             result = subprocess.run(
                 command, capture_output=True, text=True,
@@ -444,6 +454,16 @@ def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> 
             raise PipelineError(f"cannot synchronize {base} before health: {detail}")
         return result.stdout.strip()
 
+    if verify_only:
+        # Election already fast-forwarded this exact checkout. Recheck the
+        # authoritative ref without fetching into the sandbox's protected .git.
+        ref = f"refs/heads/{base}"
+        live = git("ls-remote", "--exit-code", "--refs", "origin", ref)
+        head = git("rev-parse", "--verify", "HEAD")
+        if (not re.fullmatch("[0-9a-f]{40}", head) or live != f"{head}\t{ref}"
+                or git("rev-parse", "--verify", f"refs/remotes/origin/{base}") != head):
+            raise PipelineError("base differs from the remote or tracking ref; start a new election")
+
     branch = git("branch", "--show-current")
     if branch != base:
         raise PipelineError(
@@ -453,6 +473,10 @@ def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> 
         raise PipelineError(
             f"cannot synchronize {base} before health: checkout has tracked changes"
         )
+    if verify_only:
+        if git("rev-parse", "--verify", "HEAD") != head:
+            raise PipelineError("base moved during verification; start a new election")
+        return True
     # The health contract only consumes the authoritative base branch. Fetching
     # and pruning every remote branch turns each gate into a repository-wide
     # ref scan, which is needlessly expensive on large/slow worktrees and can
@@ -466,9 +490,9 @@ def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> 
 
 
 def run_health(config: dict, *, config_path: str | None = None,
-               working_dir: str | None = None, meter=None) -> dict:
+               working_dir: str | None = None, meter=None, verify_only=False) -> dict:
     synced_base = str(config.get("base_branch") or "main")
-    synchronized = sync_base_before_health(config, working_dir=working_dir)
+    synchronized = sync_base_before_health(config, working_dir=working_dir, verify_only=verify_only)
     if synchronized and config_path is not None:
         source_path = (str(Path(working_dir) / config_path)
                        if working_dir is not None and not Path(config_path).is_absolute()

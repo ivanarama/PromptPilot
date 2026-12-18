@@ -34,6 +34,24 @@ def page(nodes, count=None, more=False, cursor=None, cost=1):
         "nodes": nodes, "pageInfo": {"hasNextPage": more, "endCursor": cursor}}}}
 
 
+def test_optional_write_scope_uses_existing_search():
+    pr = node(1, "PullRequest")
+    pr.update(headRefOid="a"*40, isCrossRepository=True)
+    pr["repository"]["viewerPermission"] = "ADMIN"
+    queries = []
+
+    def request(args, body):
+        queries.append(body["query"])
+        return page([pr, node(2)])
+
+    result = github_search.search("owner/example", "is:open", request, lambda: None,
+                                  check_write_scope=True)
+    assert len(queries) == 1 and "isCrossRepository" in queries[0] and "viewerPermission" in queries[0]
+    assert result["items"][0]["write_scope"] == {"head": "a"*40, "fork": True, "permission": "ADMIN"}
+    assert "write_scope" not in result["items"][1]
+    assert "write_scope" not in github_search.search("owner/example", "is:open", request, lambda: None)["items"][0]
+
+
 def observed_rates(limits):
     lease = getattr(pi._scan_lease_context, "lease", None)
     if lease is not None:

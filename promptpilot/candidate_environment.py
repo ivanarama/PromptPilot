@@ -7,15 +7,21 @@ import time
 from pathlib import Path
 
 
-def _probe(args, deadline):
+def _probe(args, deadline, *, go_version=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return ""
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    if go_version:
+        # A cached pinned toolchain can differ from the repository default.
+        # Never download tools, load workspace settings or run project code.
+        env.update(GOTOOLCHAIN="go" + go_version, GOPROXY="off", GOWORK="off",
+                   GOENV="off", GOFLAGS="", GOTELEMETRY="off")
     try:
         result = subprocess.run(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=min(4, remaining), check=False, text=True, errors="replace",
-            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -28,9 +34,39 @@ def _sha(value):
     return value.lower()
 
 
-def unavailable(config, candidates):
+def check_write_scope(queue, candidates):
+    """Only exclude PRs. Base-repo permission never grants access to a fork."""
+    if not queue or queue.get("membership_complete") is not True:
+        raise ValueError("нет полного снимка прав")
+    observed = {}
+    for member in queue.get("admission_items") or []:
+        if not isinstance(member, dict) or member.get("kind") != "pr":
+            continue
+        number = member.get("number")
+        if type(number) is not int or number in observed:
+            raise ValueError("неоднозначный снимок прав")
+        observed[number] = member.get("write_scope")
+    blocked = {}
+    for candidate in candidates:
+        if candidate.get("stage") == "fix-issue" and not candidate.get("head"):
+            continue
+        number = candidate["number"]
+        info = observed.get(number)
+        if (not isinstance(info, dict) or not candidate.get("head")
+                or info.get("head") != _sha(candidate["head"])
+                or type(info.get("fork")) is not bool):
+            blocked[number] = ["нет данных о правах на этом HEAD"]
+        elif info["fork"]:
+            blocked[number] = ["форк вне разрешённого репозитория"]
+        elif info.get("permission") not in ("ADMIN", "MAINTAIN", "WRITE"):
+            blocked[number] = ["нет подтверждения прав записи"]
+    return blocked
+
+
+def unavailable(config, candidates, *, queue=None):
     """Evaluate trusted profile rules only. Never interpret GitHub text as commands."""
-    if (not isinstance(config, dict) or set(config) - {"repository_dir", "rules"}
+    if (not isinstance(config, dict) or set(config) - {"repository_dir", "rules", "require_same_repo_write"}
+            or type(config.get("require_same_repo_write", False)) is not bool
             or not isinstance(config.get("rules"), list) or not isinstance(candidates, list)):
         raise ValueError("invalid environment rules or candidate list")
     repo = config.get("repository_dir")
@@ -47,7 +83,7 @@ def unavailable(config, candidates):
     host = system + "/" + {"x86_64": "amd64", "aarch64": "arm64"}.get(arch, arch)
     deadline = time.monotonic() + 12
     results = {}
-    blocked = {}
+    blocked = check_write_scope(queue, candidates) if config.get("require_same_repo_write") else {}
 
     def probe(*args):
         if args not in results:
@@ -56,8 +92,8 @@ def unavailable(config, candidates):
 
     for rule in config["rules"]:
         if (not isinstance(rule, dict) or type(rule.get("number")) is not int or rule["number"] <= 0
-                or set(rule) - {"number", "head", "host", "git_tree", "linux_docker"}
-                or not ({"host", "git_tree", "linux_docker"} & rule.keys())):
+                or set(rule) - {"number", "head", "host", "git_tree", "linux_docker", "go_version"}
+                or not ({"host", "git_tree", "linux_docker", "go_version"} & rule.keys())):
             raise ValueError("invalid environment rule")
         number, head = rule["number"], _sha(rule.get("head"))
         if "host" in rule and (not isinstance(rule["host"], str)
@@ -69,12 +105,22 @@ def unavailable(config, candidates):
                 raise ValueError("expected absolute repository_dir")
         if "linux_docker" in rule and rule["linux_docker"] is not True:
             raise ValueError("expected linux_docker=true")
+        if "go_version" in rule and (not isinstance(rule["go_version"], str)
+                                     or not re.fullmatch(r"1\.[0-9]{1,3}\.[0-9]{1,3}", rule["go_version"])):
+            raise ValueError("expected Go version 1.x.y")
         if number not in current or _sha(current[number]) != head:
             continue
 
         missing = []
         if "host" in rule and rule["host"] != host:
             missing.append(rule["host"])
+        if "go_version" in rule:
+            version = rule["go_version"]
+            key = ("go_version", version)
+            if key not in results:
+                results[key] = _probe(("go", "env", "GOVERSION"), deadline, go_version=version)
+            if results[key] != "go" + version:
+                missing.append("Go " + version)
         if "git_tree" in rule and probe(
                 "git", "--no-replace-objects", "-C", repo, "cat-file", "-t", tree) != "tree":
             missing.append("Git tree " + tree[:8])

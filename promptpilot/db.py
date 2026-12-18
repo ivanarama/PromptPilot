@@ -3153,7 +3153,11 @@ def resolve_pipeline_item_hold(series_id: int, number: int, *, expected_head: st
                                       separators=(",", ":"), allow_nan=False)))
         return receipt
 
-def series_action(series_id: int, action: str, *, retry_blocked: bool = False) -> bool:
+def series_action(series_id: int, action: str, *, retry_blocked: bool = False,
+                  preserve_holds: bool = False) -> bool:
+    """Maintenance resumes can retain item holds without rearming blocked targets."""
+    if preserve_holds and (action != "resume" or retry_blocked):
+        raise ValueError("preserve_holds requires a resume without retries")
     with _connect(immediate=True) as conn:
         row = conn.execute("SELECT * FROM task_series WHERE id = ?", (series_id,)).fetchone()
         if not row:
@@ -3185,8 +3189,9 @@ def series_action(series_id: int, action: str, *, retry_blocked: bool = False) -
                 (now, series_id),
             ).rowcount > 0
             if resumed:
-                conn.execute("DELETE FROM settings WHERE key = ?",
-                             (f"pipeline_item_holds:v1:{series_id}",))
+                if not preserve_holds:
+                    conn.execute("DELETE FROM settings WHERE key = ?",
+                                 (f"pipeline_item_holds:v1:{series_id}",))
                 conn.execute(
                     "DELETE FROM settings WHERE key = ?",
                     (_pipeline_repeat_blocker_pause_key(series_id),),
