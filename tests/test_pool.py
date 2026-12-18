@@ -58,6 +58,62 @@ def hub(tmp_path):
     return hub, clients, request
 
 
+def interrupted(request, revision="a"*40):
+    ticket = request(0, "claim", **offer())["ticket"]
+    request(0, "bind", ticket=ticket, number=2804, revision=revision)
+    request(0, "finish", ticket=ticket, status="completed", result="НЕ СМОГ")
+
+
+def test_recovery_excludes_other_nodes_until_owner_completes(hub, tmp_path):
+    _, _, request = hub
+    interrupted(request)
+    with pytest.raises(PermissionError):
+        request(1, "pin-fix", id=1)
+    request(None, "pin-fix", id=1)
+    pool.Coordinator(tmp_path / "server")
+    assert request(None, "status")["recovery"] == [
+        {"repo": REPO, "node": "first", "number": 2804, "run_id": 1}]
+    assert "wait" in request(1, "claim", **offer(exact=False))
+    other = request(1, "claim", **offer())
+    assert other["excluded"] == [2804]
+    with pytest.raises(ValueError):
+        request(1, "bind", ticket=other["ticket"], number=2804, revision="b"*40)
+    request(1, "bind", ticket=other["ticket"], number=2795, revision="c"*40)
+    owner = request(0, "claim", **offer())
+    assert owner["excluded"] == [2795]
+    request(0, "bind", ticket=owner["ticket"], number=2804, revision="b"*40)
+    with pytest.raises(ValueError):
+        request(None, "unpin-fix", id=1)
+    request(1, "finish", ticket=other["ticket"], status="completed", result="ГОТОВО")
+    request(0, "finish", ticket=owner["ticket"], status="completed", result="НЕ СМОГ")
+    assert request(None, "status")["recovery"]
+    owner = request(0, "claim", **offer())
+    request(0, "bind", ticket=owner["ticket"], number=2804, revision="b"*40)
+    request(0, "finish", ticket=owner["ticket"], status="completed", result="ГОТОВО")
+    assert not request(None, "status")["recovery"]
+    with pytest.raises(ValueError):
+        request(None, "pin-fix", id=1)
+
+
+def test_recovery_reversible_only_when_idle(hub):
+    _, _, request = hub
+    interrupted(request)
+    ticket = request(1, "claim", **offer())["ticket"]
+    with pytest.raises(ValueError):
+        request(None, "pin-fix", id=1)
+    request(1, "finish", ticket=ticket, status="pending")
+    request(None, "pin-fix", id=1)
+    request(None, "unpin-fix", id=1)
+    assert request(1, "claim", **offer())["excluded"] == []
+
+
+def test_recovery_rejects_issue(hub):
+    _, _, request = hub
+    interrupted(request, "a"*64)
+    with pytest.raises(ValueError):
+        request(None, "pin-fix", id=1)
+
+
 def test_competing_claims_and_stale_ticket(hub):
     _, _, request = hub
     with ThreadPoolExecutor(2) as executor:

@@ -24,6 +24,9 @@ th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
 <div id="cards"></div>
 <section><h2>Этапы</h2><p>Укажите минимальный интервал между запусками в секундах. Локальное расписание тоже действует. Пауза останавливает выдачу новых задач.</p>
 <table><thead><tr><th>Проект</th><th>Этап</th><th>Состояние</th><th>Интервал</th><th>Действие</th><th>Запрос запуска</th></tr></thead><tbody id="queues"></tbody></table></section>
+<section><h2>Восстановление FIX</h2>
+<p>Если отчёт и журналы остались на одном ПК, закрепите за ним PR. Другие ПК пропустят этот номер. Расписание и проверки допуска сохраняются.</p>
+<div id="recovery"></div></section>
 <section><h2>Последние запуски</h2><table><thead><tr><th>Время</th><th>ПК</th><th>Этап</th><th>Цель</th><th>Модель</th><th>Состояние</th><th>Итог</th></tr></thead><tbody id="runs"></tbody></table></section>
 </main>
 <script>
@@ -48,6 +51,15 @@ async function update(action,data){
  s.queue.forEach((q,i)=>{const save=enabled=>update('schedule',{repo:q.repo,stage:q.stage,enabled,cooldown:Number($('sec'+i).value)})
  $('toggle'+i).onclick=()=>save(!q.enabled);$('set'+i).onclick=()=>save(!!q.enabled)
  if($('wake'+i))$('wake'+i).onclick=()=>update(q.queued?'withdraw':'enqueue',{repo:q.repo,stage:q.stage})})
+ const busy=repo=>s.runs.some(r=>r.repo===repo&&r.stage==='fix'&&!r.finished)
+ const entries=s.recovery.map(p=>({...p,pinned:true}))
+ for(const r of s.runs){
+ if(r.stage!=='fix'||r.result!=='НЕ СМОГ'||r.status!=='completed'||r.revision?.length!==40||!r.number)continue
+ if(entries.some(p=>p.repo===r.repo&&p.number===r.number)||s.runs.some(p=>p.repo===r.repo&&p.number===r.number&&p.id>r.id))continue
+ if(s.nodes.some(n=>n.name===r.node&&n.stages.split(',').includes('fix')))entries.push({...r,run_id:r.id})
+ }
+ $('recovery').innerHTML=entries.map(p=>'<p class="line"><span>'+esc(p.repo)+' #'+p.number+' · '+esc(p.node)+' · '+(p.pinned?'Закреплён':'НЕ СМОГ')+'</span><button class="subtle" id="fix'+p.run_id+'" '+(busy(p.repo)?'disabled':'')+'>'+(busy(p.repo)?'Дождитесь окончания FIX':p.pinned?'Снять закрепление':'Закрепить за этим ПК')+'</button></p>').join('')||'<small>Нет закреплённых PR и кандидатов на восстановление.</small>'
+ for(const p of entries)$('fix'+p.run_id).onclick=()=>update(p.pinned?'unpin-fix':'pin-fix',{id:p.run_id})
  $('runs').innerHTML=s.runs.map(r=>{
  const stale=!r.finished&&s.now-r.seen>s.stale
  return '<tr><td>'+time(r.started)+'</td><td>'+esc(r.node)+'</td><td>'+esc(r.stage.toUpperCase())+'</td><td>'+esc(r.repo)+(r.number?' #'+r.number:'')+'</td><td>'+esc(r.model)+'</td><td>'+(stale?'<button id="r'+r.id+'" class="subtle bad">Карантин</button>':esc(r.status|| (r.phase==='selecting'?'Выбор цели':'В работе')))+'</td><td>'+esc(r.result)+'</td></tr>'

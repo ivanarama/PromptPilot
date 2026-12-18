@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE UNIQUE INDEX IF NOT EXISTS owner ON runs(node) WHERE finished IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS target ON runs(repo,number) WHERE finished IS NULL;
 CREATE INDEX IF NOT EXISTS live ON runs(repo,stage) WHERE finished IS NULL;
+CREATE TABLE IF NOT EXISTS fix_recovery (
+ repo TEXT NOT NULL, number INTEGER NOT NULL, node TEXT NOT NULL, run_id INTEGER UNIQUE NOT NULL,
+ PRIMARY KEY(repo,number));
 """
 
 
@@ -125,6 +128,10 @@ class Coordinator:
                         and isinstance(result, str) and len(result) <= 160)
                 db.execute("UPDATE runs SET finished=?,phase='done',status=?,result=? WHERE id=?",
                            (now, status, result, rid))
+                if (run["exact"] and run["stage"] == "fix" and status == "completed"
+                        and result in ("ГОТОВО", "УЖЕ СДЕЛАНО")):
+                    db.execute("DELETE FROM fix_recovery WHERE repo=? AND number=? AND node=?",
+                               (run["repo"], run["number"], name))
                 return {"ok": True}
             if run["seen"] < now - STALE:
                 return {"ok": False, "reason": "quarantine"}
@@ -133,6 +140,8 @@ class Coordinator:
                 number, revision = data["number"], data["revision"]
                 require(type(number) is int and 0 < number < 2**63 and
                         re.fullmatch(r"[a-f0-9]{40}([a-f0-9]{24})?", revision))
+                require(not db.execute("SELECT 1 FROM fix_recovery WHERE repo=? AND number=? AND node<>?",
+                                       (run["repo"], number, name)).fetchone())
                 # A different PR can be admitted only after the first election is durable.
                 db.execute("UPDATE runs SET phase='running',number=?,revision=? WHERE id=?",
                            (number, revision, rid))
@@ -150,6 +159,10 @@ class Coordinator:
         if not queue["enabled"]:
             return {"wait": "central pause"}
         exact = stage == "fix" and data.get("exact") is True
+        recovery = (db.execute("SELECT number,node FROM fix_recovery WHERE repo=?", (repo,)).fetchall()
+                    if stage == "fix" else [])
+        if recovery and not exact:
+            return {"wait": "FIX recovery requires exact selection"}
         busy = db.execute("SELECT * FROM runs WHERE finished IS NULL").fetchall()
         peers = [r for r in busy if r["repo"] == repo]
         if any(r["node"] == node["name"] for r in busy):
@@ -179,19 +192,41 @@ class Coordinator:
                     "selecting" if exact else "running", json.dumps(cost), exact))
         db.execute("UPDATE queue SET due=?+cooldown WHERE repo=? AND stage=?", (now, repo, stage))
         db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
-        return {"ticket": token, "excluded": [row["number"] for row in peers], "exact": exact}
+        excluded = {row["number"] for row in peers}
+        excluded.update(row["number"] for row in recovery if row["node"] != node["name"])
+        return {"ticket": token, "excluded": sorted(excluded), "exact": exact}
 
     def control(self, db, action, data, now):
         if action == "status":
             def rows(sql):
                 return [dict(row) for row in db.execute(sql)]
             return {"now": now, "stale": STALE,
+                    "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
                     "nodes": rows("SELECT name,repo,stages,seen,models,state FROM nodes ORDER BY name"),
                     "queue": rows("""SELECT q.*,r.queued FROM queue q LEFT JOIN requests r USING(repo,stage)
                                      ORDER BY q.repo,q.rowid"""),
                     "runs": rows("""SELECT id,node,repo,stage,attempt,model,started,seen,phase,finished,number,
                                     revision,result,status,cost FROM runs ORDER BY finished IS NULL DESC,id DESC LIMIT 100""")}
-        if action == "enqueue":
+        if action in ("pin-fix", "unpin-fix"):
+            require(type(data["id"]) is int)
+            run = db.execute("SELECT * FROM runs WHERE id=?", (data["id"],)).fetchone()
+            require(run and run["exact"] and run["stage"] == "fix" and run["finished"]
+                    and run["number"] and len(run["revision"]) == 40)
+            # Do not change election exclusions under an already claimed task.
+            require(not db.execute("SELECT 1 FROM runs WHERE repo=? AND stage='fix' AND finished IS NULL",
+                                   (run["repo"],)).fetchone())
+            if action == "unpin-fix":
+                cursor = db.execute("DELETE FROM fix_recovery WHERE run_id=?", (run["id"],))
+            else:
+                require(run["status"] == "completed" and run["result"] == "НЕ СМОГ")
+                require(not db.execute("SELECT 1 FROM runs WHERE repo=? AND number=? AND id>?",
+                                       (run["repo"], run["number"], run["id"])).fetchone())
+                require(db.execute("SELECT 1 FROM nodes WHERE name=? AND repo=? AND "
+                                   "instr(','||stages||',', ',fix,')>0",
+                                   (run["node"], run["repo"])).fetchone())
+                cursor = db.execute("INSERT OR IGNORE INTO fix_recovery VALUES(?,?,?,?)",
+                                    (run["repo"], run["number"], run["node"], run["id"]))
+        elif action == "enqueue":
             cursor = db.execute("""INSERT OR IGNORE INTO requests(repo,stage,queued)
                                    SELECT repo,stage,? FROM queue WHERE repo=? AND stage=? AND enabled""",
                                 (now, data["repo"], data["stage"]))
