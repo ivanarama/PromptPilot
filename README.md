@@ -16,6 +16,8 @@ PromptPilot ставит задачи в очередь, запускает их
 
 [Профили моделей и этапы конвейера](docs/pipeline-execution-profiles.md) · [Правила запуска задач](docs/pipeline-operation-policy.md) · [Что нового в v0.7.0](docs/releases/v0.7.0.md)
 
+[Как развернуть конвейер OneBase на другом компьютере с Windows](docs/onebase-windows.md)
+
 <p align="center">
   <img src="docs/screenshots/task-queue.png" alt="Очередь задач PromptPilot" width="960">
 </p>

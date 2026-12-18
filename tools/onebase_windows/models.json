@@ -1,0 +1,130 @@
+{
+  "full": {
+    "triage": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium"
+    },
+    "plan": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.3-astra",
+      "effort": "high"
+    },
+    "fix": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.3-astra",
+      "effort": "high"
+    },
+    "review": {
+      "provider": "onebase-codex-review",
+      "model": "gpt-6.3-astra",
+      "effort": "high"
+    },
+    "merge": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.3-astra",
+      "effort": "high"
+    },
+    "tail": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.3-astra",
+      "effort": "medium"
+    }
+  },
+  "economy": {
+    "triage": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.3-astra",
+      "effort": "low"
+    },
+    "plan": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.3-astra",
+      "effort": "low"
+    },
+    "fix": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.3-astra",
+      "effort": "low"
+    },
+    "review": {
+      "provider": "onebase-codex-review",
+      "model": "gpt-6.3-astra",
+      "effort": "low"
+    },
+    "merge": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.3-astra",
+      "effort": "low"
+    },
+    "tail": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.3-astra",
+      "effort": "low"
+    }
+  },
+  "flash": {
+    "triage": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.2-sol",
+      "effort": "low"
+    },
+    "plan": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "fix": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "review": {
+      "provider": "onebase-codex-review",
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "merge": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "tail": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.2-sol",
+      "effort": "low"
+    }
+  },
+  "flash-auto": {
+    "triage": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.2-sol",
+      "effort": "low"
+    },
+    "plan": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "fix": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "review": {
+      "provider": "onebase-codex-review",
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "merge": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "tail": {
+      "provider": "onebase-codex",
+      "model": "gpt-6.2-sol",
+      "effort": "low"
+    }
+  }
+}
