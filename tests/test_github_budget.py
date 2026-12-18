@@ -33,6 +33,29 @@ def _limits(*, core=5000, search=30, graphql=5000, reset=None):
     }
 
 
+@pytest.mark.parametrize("snapshot,live", [(4970, 1305), (800, 4300), (4700, 0)])
+def test_pool_claim_checks_rest_outside_scan(monkeypatch, snapshot, live):
+    from promptpilot import pool_worker
+    pi = pipeline_insights
+    limits = _limits(core=snapshot)
+    profile = _profile()
+    profile["github_budget"].update(
+        verify_rest_core=True, costs={k: {"core": 1200, "graphql": 1000, "search": 12}
+                                      for k in pi._GITHUB_BUDGET_ROUTES})
+    monkeypatch.setattr(pi, "_profiles", lambda: {"project": profile})
+    monkeypatch.setattr(pi, "_gh_api_json", lambda args, value=None: (
+        {"resources": limits} if args == ["rate_limit"] else
+        {"data": {"viewer": {"login": "owner"},
+                  "rateLimit": {**limits["graphql"], "resetAt": limits["graphql"]["reset_at"]}}}))
+    probes = []
+    monkeypatch.setattr(pi, "_live_rest_core", lambda login: probes.append(login) or _limits(core=live)["core"])
+    assert pool_worker.budget(profile)["remaining"]["core"] == min(snapshot, live)
+    assert probes == ["owner"]
+    monkeypatch.setattr(pi, "_live_rest_core", lambda _: pytest.fail("verification is off"))
+    profile["github_budget"]["verify_rest_core"] = False
+    assert pool_worker.budget(profile)["remaining"]["core"] == snapshot
+
+
 def _profile(*, execution=None, minimum=None):
     queue = {
         "id": "review", "title": "Review", "capacity": 1,

@@ -2269,7 +2269,7 @@ def _live_rest_core(login: str) -> dict:
         raise _GitHubRateLimitUnavailable("GitHub REST core verification failed") from None
 
 
-def _github_rate_limits() -> dict:
+def _github_rate_limits(*, verify_rest_core: bool = False) -> dict:
     """Read REST core/search and the authenticated GraphQL budget/identity.
 
     ``GET /rate_limit`` does not spend primary REST quota. The small GraphQL
@@ -2300,17 +2300,20 @@ def _github_rate_limits() -> dict:
         "graphql": _graphql_rate_limit_resource(graphql_payload),
     }
     lease = getattr(_scan_lease_context, "lease", None)
-    if isinstance(lease, _GitHubScanLease):
-        if lease.verify_rest_core:
-            login = graphql_payload["data"]["viewer"]["login"]
-            # GraphQL cost previews share the same short-lived observation.
-            probe = lease.core_probe
-            if (probe is None or probe[0] != login or time.monotonic() >= probe[1]
-                    or time.time() >= probe[2]["reset"]):
-                live = _live_rest_core(login)
-                probe = lease.core_probe = (login, time.monotonic() + 30, live)
-            if probe[2]["remaining"] <= core["remaining"]:
-                result["core"] = dict(probe[2])
+    scanning = isinstance(lease, _GitHubScanLease)
+    if verify_rest_core or (scanning and lease.verify_rest_core):
+        login = graphql_payload["data"]["viewer"]["login"]
+        # A pool claim precedes the local scan. Only that scan can reuse its own probe.
+        probe = lease.core_probe if scanning else None
+        if (probe is None or probe[0] != login or time.monotonic() >= probe[1]
+                or time.time() >= probe[2]["reset"]):
+            live = _live_rest_core(login)
+            probe = (login, time.monotonic() + 30, live)
+            if scanning:
+                lease.core_probe = probe
+        if probe[2]["remaining"] <= core["remaining"]:
+            result["core"] = dict(probe[2])
+    if scanning:
         rate = (graphql_payload.get("data") or {}).get("rateLimit") or {}
         cost = rate.get("cost")
         clean_errors = ("errors" not in graphql_payload or
