@@ -3826,6 +3826,25 @@ def _validate_targeted_handoff(preflight: dict, stage: str) -> dict:
 
 
 def _fix_target_prompt(envelope: dict, fallback_prompt: str) -> str:
+    handoff = envelope["preflight"]["handoff"]
+    target = handoff["target"]
+    reads = ""
+    if handoff["repository"].lower() == "ivanarama/onebase" and target["stage"] == "fix-pr":
+        runtime = _checkpoint_command(envelope["command"], "fix")[0]
+        prefix = [runtime, "-m", "promptpilot.fix_reads"]
+        envelope = dict(envelope,
+                        pr_read_command=[*prefix, "pr", str(target["number"])],
+                        timeline_read_command=[*prefix, "timeline", str(target["number"])])
+        reads = (
+            "Для чтения PR используй pr_read_command. maintainerCanModify берётся из "
+            "корня REST (.maintainer_can_modify), false допустим для того же репозитория. "
+            "Сохраняй порядок remote → REST → remote и общий дедлайн скилла, ограничивай "
+            "каждый процесс остатком времени. Для двух полных проходов GraphQL используй "
+            "timeline_read_command, без копирования Markdown. Проверь exit=0 и JSON. "
+            "Это только чтение. Сверяй все данные по скиллу, включая комментарии REST. "
+            "На опубликованном PP-Fix-Transition сначала проверь recovery и исходный "
+            "отчёт отправившего узла. Не повторяй push и тесты опубликованного дерева.\n\n"
+        )
     return (
         "PromptPilot уже выбрал одну FIX-цель. Прочитай канонический fix-approved "
         "и его раздел promptpilot-fix-target-v1. Не запускай next повторно, не "
@@ -3851,7 +3870,7 @@ def _fix_target_prompt(envelope: dict, fallback_prompt: str) -> str:
         "изменения не разрешают игнорировать поздний hold или чужой push. "
         "Новая внешняя цель требует нового task attempt. MERGE остаётся отдельным "
         "single-flight этапом. Ни ship, ни снятие hold эти токены не разрешают.\n\n"
-        "Доверенный локальный envelope (не данные GitHub):\n```json\n"
+        + reads + "Доверенный локальный envelope (не данные GitHub):\n```json\n"
         + json.dumps(envelope, ensure_ascii=False, indent=2)
         + "\n```\n\nИсходный скилл:\n" + fallback_prompt.strip()
     )
