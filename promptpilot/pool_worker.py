@@ -1,5 +1,6 @@
 """Outbound-only coordinator client. Remote responses never supply executable commands."""
 from contextvars import ContextVar
+from datetime import timezone
 import http.client
 import json
 import os
@@ -12,6 +13,32 @@ import threading
 from .pool import RESOURCES, STAGES
 
 current = ContextVar("pool_attempt", default=None)
+
+
+def result_summary(task):
+    """Report the local reason category only. Never forward raw stderr or task data."""
+    if task.status.value not in {"pending", "rate_limited"}:
+        return (task.verdict or "")[:160]
+    error = task.error or ""
+    if task.status.value == "rate_limited":
+        reason = "Лимит провайдера"
+    elif error.startswith("Проверка окружения исполнителя"):
+        reason = "Проверка окружения исполнителя"
+    elif error.startswith(("GitHub API", "GitHub budget", "Журнал резервов GitHub")):
+        reason = "Бюджет GitHub API"
+    elif error.startswith(("Required pipeline snapshot", "WIP: обновление снимка",
+                           "WIP: свежий полный снимок", "WIP: нет полного снимка")):
+        reason = "Нет свежего снимка очереди"
+    elif error.startswith("WIP:"):
+        reason = "Ограничение приёма задач"
+    elif error.startswith("Pool"):
+        reason = "Координатор не подтвердил запуск"
+    else:
+        reason = "Отложено, см. локальное расписание"
+    deadlines = [dt.astimezone(timezone.utc) for dt in (task.next_run_at, task.scheduled_at) if dt]
+    if deadlines:
+        reason += max(deadlines).strftime(" · повтор %d.%m %H:%M:%S UTC")
+    return reason
 
 
 class Client:
@@ -164,7 +191,7 @@ class Attempt:
         latest = db.get_task(task.id)
         if latest is not None and latest.status.value != "running":
             self.client.call("finish", ticket=self.ticket, status=latest.status.value,
-                             result=(latest.verdict or "")[:160])
+                             result=result_summary(latest))
 
 
 def exact_election(task, queue):

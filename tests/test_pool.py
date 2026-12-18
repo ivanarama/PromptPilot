@@ -16,6 +16,26 @@ def vector(n):
     return {k: n for k in pool.RESOURCES}
 
 
+@pytest.mark.parametrize("message, label", [
+    ("Required pipeline snapshot unavailable: missing", "Нет свежего снимка"),
+    ("Проверка окружения исполнителя не пройдена (exit 1)", "Проверка окружения"),
+    ("GitHub API-бюджет ниже безопасного остатка", "Бюджет GitHub"),
+    ("unknown provider", "локальное расписание"),
+])
+def test_deferred_summary_omits_secrets_and_uses_later_deadline(message, label):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from promptpilot.models import TaskStatus
+    task = SimpleNamespace(status=TaskStatus.PENDING, error=message + " secret", verdict="old secret",
+                           scheduled_at=datetime.fromisoformat("2026-12-19T03:10:00+03:00"),
+                           next_run_at=datetime.fromisoformat("2026-12-19T00:20:00+00:00"))
+    summary = pool_worker.result_summary(task)
+    assert label in summary and "00:20:00 UTC" in summary
+    assert "secret" not in summary
+    task.next_run_at = None
+    assert "00:10:00 UTC" in pool_worker.result_summary(task)
+
+
 def offer(stage="fix", exact=True):
     return dict(attempt="123@now", model="demo", stage=stage, exact=exact,
                 cost=vector(10), remaining=vector(30), reserve=vector(5))
