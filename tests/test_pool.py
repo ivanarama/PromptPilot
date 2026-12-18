@@ -170,6 +170,45 @@ def test_serial_mode_and_machines(hub):
         pool_worker.Client({"url": "http://other:8741"})
 
 
+def test_deferred_selection_allows_one_retry_by_original_node(hub, monkeypatch):
+    _, _, request = hub
+    clock = 10000
+    monkeypatch.setattr(pool.time, "time", lambda: clock)
+    request(None, "schedule", repo=REPO, stage="fix", enabled=True, cooldown=900)
+    offer1 = offer()
+    first = request(0, "claim", **offer1)
+    request(0, "finish", ticket=first["ticket"], status="pending")
+    clock += 29
+    assert request(0, "check", **offer1)["wait"] == "cooldown"
+    clock += 1
+    assert request(1, "claim", **offer1)["wait"] == "cooldown"
+    assert request(0, "claim", **offer(exact=False))["wait"] == "cooldown"
+    assert request(0, "check", **offer1)["ok"]
+    assert "budget" in request(0, "claim", **dict(offer1, remaining=vector(0)))["wait"]
+    retry = request(0, "claim", **offer1)
+    request(0, "finish", ticket=retry["ticket"], status="pending")
+    clock += 60
+    assert request(0, "claim", **offer1)["wait"] == "cooldown"
+    clock += 840
+    assert "ticket" in request(1, "claim", **offer1)
+
+
+@pytest.mark.parametrize("stage,bound,status", [
+    ("fix", True, "pending"), ("fix", False, "rate_limited"),
+    ("fix", False, "failed"), ("merge", False, "pending")])
+def test_retry_does_not_bypass_other_cooldowns(hub, monkeypatch, stage, bound, status):
+    _, _, request = hub
+    clock = 10000
+    monkeypatch.setattr(pool.time, "time", lambda: clock)
+    request(None, "schedule", repo=REPO, stage=stage, enabled=True, cooldown=900)
+    first = request(0, "claim", **offer(stage))
+    if bound:
+        request(0, "bind", ticket=first["ticket"], number=2804, revision="a"*40)
+    request(0, "finish", ticket=first["ticket"], status=status)
+    clock += 60
+    assert request(0, "claim", **offer(stage))["wait"] == "cooldown"
+
+
 def test_manual_request_waits_for_ready_node_and_is_consumed_once(hub):
     _, _, request = hub
     request(None, "enqueue", repo=REPO, stage="fix")

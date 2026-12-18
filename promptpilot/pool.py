@@ -150,6 +150,22 @@ class Coordinator:
             db.execute("UPDATE runs SET seen=? WHERE id=?", (now, rid))
             return {"ok": True}
 
+    @staticmethod
+    def retry_selection(db, node, queue, now):
+        # A deferred exact FIX without a bound target never reached a provider.
+        # Permit one local retry per interval, even after a coordinator restart.
+        recent = db.execute("""SELECT node,started,finished,exact,number,status FROM runs
+                                WHERE repo=? AND stage='fix' ORDER BY id DESC LIMIT 2""",
+                            (node["repo"],)).fetchall()
+        if not recent:
+            return False
+        last = recent[0]
+        interval = queue["due"] - last["started"]
+        return (last["node"] == node["name"] and last["exact"] and last["number"] is None
+                and last["status"] == "pending" and last["finished"] is not None
+                and now >= last["finished"] + 30
+                and (len(recent) == 1 or recent[1]["started"] <= last["started"] - interval))
+
     def claim(self, db, node, data, now, check):
         repo, stage = node["repo"], data["stage"]
         require(stage in STAGES)
@@ -172,7 +188,7 @@ class Coordinator:
             if (not exact or len(peers) >= 2 or any(not r["exact"] or r["phase"] != "running"
                                                     or r["seen"] < now - STALE for r in peers)):
                 return {"wait": "repository busy"}
-        elif queue["due"] > now:
+        elif queue["due"] > now and not (exact and self.retry_selection(db, node, queue, now)):
             return {"wait": "cooldown"}
         if check:
             return {"ok": True}
