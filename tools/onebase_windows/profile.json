@@ -1,0 +1,215 @@
+{
+  "title": "OneBase",
+  "repository": "ivanarama/onebase",
+  "queues": [
+    {
+      "id": "triage",
+      "title": "TRIAGE",
+      "series_contains": "OneBase - TRIAGE",
+      "capacity": 1,
+      "queries": [
+        "is:issue is:open -label:hold -label:manual -label:ready-fix -label:approved -label:needs-decision -label:in-work -label:plan-needed -label:plan-in-review"
+      ]
+    },
+    {
+      "id": "plan",
+      "title": "PLAN",
+      "series_contains": "OneBase - PLAN",
+      "capacity": 1,
+      "queries": [
+        "is:issue is:open label:plan-needed -label:hold -label:manual"
+      ],
+      "dispatch_gate": {
+        "defer_for": "15m",
+        "backpressure": {
+          "max_active": 10,
+          "active_fields": [
+            "review_backlog",
+            "reviewed_waiting_ship",
+            "merge_candidates"
+          ],
+          "candidate_field": "plan_candidates",
+          "allow_when_match": []
+        }
+      },
+      "backlog_diagnostic_field": "plan_candidates"
+    },
+    {
+      "id": "fix",
+      "title": "FIX",
+      "series_contains": "OneBase - FIX",
+      "capacity": 1,
+      "queries": [
+        "is:issue is:open label:ready-fix -label:hold -label:manual -label:in-work -label:needs-decision -label:plan-needed -label:plan-in-review",
+        "is:pr is:open label:changes-requested -label:hold -label:manual"
+      ],
+      "dispatch_gate": {
+        "defer_for": "15m",
+        "backpressure": {
+          "max_active": 10,
+          "active_fields": [
+            "review_backlog",
+            "reviewed_waiting_ship",
+            "merge_candidates"
+          ],
+          "candidate_field": "fix_candidates",
+          "allow_when_match": [
+            {
+              "key": "stage",
+              "values": [
+                "review"
+              ]
+            },
+            {
+              "key": "priority",
+              "values": [
+                0
+              ]
+            }
+          ],
+          "restrict_to_matches": true,
+          "candidate_environment": {
+            "rules": [
+              {
+                "number": 2201,
+                "head": "0e6e12ebab2bbc99df05b60ed1cba0821bc90646",
+                "git_tree": "947d7b04ee5a442e59e2b7c28c391f6252aaa688",
+                "linux_docker": true
+              },
+              {
+                "number": 2277,
+                "head": "d445b1d6249a99eed3964a1db20752f7434ef44a",
+                "host": "darwin/amd64"
+              },
+              {
+                "number": 2357,
+                "head": "f10a9eec669c99e667fb1c0428525549e0812469",
+                "host": "darwin/amd64"
+              },
+              {
+                "number": 2279,
+                "head": "fc7d100b8750a86d3ffb73d5d7426acd407e61c9",
+                "host": "linux/amd64"
+              },
+              {
+                "number": 2520,
+                "head": "d57a900fb1e204ecbd98d63b01f3d9a8a0c3d61a",
+                "host": "darwin/amd64",
+                "go_version": "1.26.11"
+              }
+            ],
+            "require_same_repo_write": true
+          }
+        },
+        "require_fresh_snapshot": true,
+        "defer_unlisted_fix_handoffs": true
+      },
+      "backlog_diagnostic_field": "fix_candidates",
+      "item_blockers": true,
+      "item_error_holds": true
+    },
+    {
+      "id": "review",
+      "title": "REVIEW",
+      "series_contains": "OneBase - REVIEW",
+      "capacity": 1,
+      "queries": [
+        "is:pr is:open -is:draft -label:reviewed -label:changes-requested -label:hold -label:manual"
+      ],
+      "execution": {
+        "mode": "tool",
+        "stage": "review",
+        "integration_review_provider": "onebase-codex"
+      },
+      "backlog_diagnostic_field": "review_candidates"
+    },
+    {
+      "id": "merge",
+      "title": "MERGE",
+      "series_contains": "OneBase - MERGE",
+      "capacity": 1,
+      "queries": [
+        "is:pr is:open -is:draft label:ship -label:hold -label:manual"
+      ],
+      "execution": {
+        "mode": "auto",
+        "stage": "merge",
+        "direct_complete": true,
+        "ready_owner_repository": "ivanarama/onebase",
+        "timeout_seconds": 600,
+        "forward_legacy_merge_fallback": true,
+        "merge_confirmation": "bounded-v1"
+      },
+      "backlog_diagnostic_field": "merge_executable",
+      "item_blockers": true
+    },
+    {
+      "id": "tail",
+      "title": "TAIL",
+      "series_contains": "OneBase - TAIL",
+      "capacity": 1,
+      "queries": []
+    }
+  ],
+  "execution_providers": [
+    "onebase-codex",
+    "onebase-codex-review"
+  ],
+  "priority_control": {
+    "trusted_account": "ivanarama"
+  },
+  "fix_delegation": {
+    "profile": "flash",
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "issues": [],
+    "zodchi_issues": []
+  },
+  "github_budget": {
+    "busy_retry_seconds": 120,
+    "costs": {
+      "fallback_targeted": {
+        "core": 1000,
+        "graphql": 1000,
+        "search": 8
+      },
+      "insights": {
+        "core": 50,
+        "graphql": 100,
+        "search": 0
+      },
+      "skill": {
+        "core": 1200,
+        "graphql": 1000,
+        "search": 12
+      },
+      "tool": {
+        "core": 900,
+        "graphql": 600,
+        "search": 5
+      },
+      "tool_preflight": {
+        "core": 600,
+        "graphql": 150,
+        "search": 4
+      }
+    },
+    "essential_snapshot_headroom": true,
+    "lease_seconds": 900,
+    "minimum_remaining": {
+      "core": 250,
+      "graphql": 100,
+      "search": 2
+    },
+    "priority_one_headroom": {
+      "core": 1200,
+      "graphql": 1000,
+      "search": 12
+    },
+    "refresh_ahead_seconds": 150,
+    "reset_grace_seconds": 60,
+    "source_cost_protocol": "source-graphql-cost-v1",
+    "starvation_timeout_seconds": 900,
+    "unavailable_retry_seconds": 300,
+    "verify_rest_core": true
+  }
+}
