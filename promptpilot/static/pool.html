@@ -38,14 +38,30 @@ async function ask(action,data={}){
  if(!r.ok)throw Error(r.status===403?'Нет доступа. Проверьте ключ.':'Операция отклонена. Обновите данные и проверьте паузу и параметры.')
  return await r.json()
 }
+function activity(s,n,live){
+ const runs=s.runs.filter(r=>!r.finished&&r.repo===n.repo), own=runs.find(r=>r.node===n.name)
+ if(!live)return 'Нет связи с исполнителем'
+ if(own)return s.now-own.seen>s.stale?'Нет подтверждения выполнения':own.stage.toUpperCase()+(own.number?' #'+own.number:own.phase==='selecting'?' · выбор задачи':' · выполняется')
+ if(n.state==='paused')return 'Локальная пауза'
+ const assigned=n.stages.split(',').filter(Boolean)
+ if(!assigned.length)return 'Нет назначенных этапов'
+ const on=s.queue.filter(q=>q.repo===n.repo&&q.enabled&&assigned.includes(q.stage))
+ if(!on.length)return 'Этапы на паузе у координатора'
+ const ready=on.filter(q=>(n.available||'').split(',').includes(q.stage))
+ if(!ready.length)return 'Нет ожидающих задач на ПК'
+ if(runs.length&&(runs.length>1||runs.some(r=>r.stage!=='fix'||!r.number||s.now-r.seen>s.stale)||!ready.some(q=>q.stage==='fix')))return 'Репозиторий занят'
+ if(!runs.length&&ready.every(q=>q.due>s.now))return 'Интервал до '+new Date(Math.min(...ready.map(q=>q.due))*1000).toLocaleTimeString('ru-RU')
+ return ready.some(q=>q.queued)?'Запрошен запуск':'Ожидание планировщика'
+}
 async function update(action,data){
  try{
  if(action)await ask(action,data)
  const s=await ask('status'), time=t=>new Date(t*1000).toLocaleString('ru-RU')
  $('error').textContent='';$('login').hidden=true;$('panel').hidden=false;$('stamp').textContent=time(s.now)
  $('cards').innerHTML=s.nodes.map((n,i)=>{
+ const minutes=Math.floor(n.busy_seconds/60)
  const live=s.now-n.seen<=s.stale, state=live?(n.state==='paused'?'Пауза':'На связи'):'Нет связи'
- return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live?'good':'wait')+'">'+state+'</span></div><p>'+esc(n.repo)+'</p><small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></article>'
+ return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live?'good':'wait')+'">'+state+'</span></div><p><b>'+esc(activity(s,n,live))+'</b></p><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p><small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></article>'
  }).join('')||'Добавьте первый компьютер командой pool add.'
  s.nodes.forEach((n,i)=>$('save'+i).onclick=()=>update('assign',{node:n.name,stages:[...$('node'+i).querySelectorAll(':checked')].map(c=>c.value)}))
  $('queues').innerHTML=s.queue.map((q,i)=>'<tr><td>'+esc(q.repo)+'</td><td>'+esc(q.stage.toUpperCase())+'</td><td>'+(q.enabled?'<span class="good">Включён</span>':'<span class="wait">Пауза</span>')+'</td><td><input aria-label="Секунды" type="number" min="0" max="86400" id="sec'+i+'" value="'+q.cooldown+'"> <button class="subtle" id="set'+i+'">Сохранить</button></td><td><button id="toggle'+i+'">'+(q.enabled?'Пауза':'Включить')+'</button></td><td>'+(q.queued||q.enabled?'<button class="subtle" id="wake'+i+'">'+(q.queued?'В очереди · снять':'В очередь')+'</button>':'—')+'</td></tr>').join('')
@@ -54,6 +70,8 @@ async function update(action,data){
  if($('wake'+i))$('wake'+i).onclick=()=>update(q.queued?'withdraw':'enqueue',{repo:q.repo,stage:q.stage})})
  const reviews=s.queue.filter(q=>q.stage==='review')
  $('links').innerHTML=reviews.map((q,i)=>'<p><label><input id="after'+i+'" type="checkbox" '+(q.after_fix?'checked':'')+'> '+esc(q.repo)+' · Будить REVIEW после успешной доработки PR в FIX</label></p>').join('')
+ $('links').innerHTML+=reviews.map((q,i)=>'<p><label><input id="fill'+i+'" type="checkbox" '+(s.refill.includes(q.repo)?'checked':'')+'> '+esc(q.repo)+' · Будить FIX после успешного этапа или при свободном месте для параллельного FIX</label></p>').join('')
+ reviews.forEach((q,i)=>$('fill'+i).onchange=e=>update('refill',{repo:q.repo,enabled:e.target.checked}))
  reviews.forEach((q,i)=>$('after'+i).onchange=e=>update('review-after-fix',{repo:q.repo,enabled:e.target.checked}))
  const busy=repo=>s.runs.some(r=>r.repo===repo&&r.stage==='fix'&&!r.finished)
  const entries=s.recovery.map(p=>({...p,pinned:true}))

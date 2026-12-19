@@ -407,3 +407,30 @@ def test_signed_exact_fix_via_http(hub, isolated_db, tmp_path, monkeypatch, real
         finally:
             http.shutdown()
             thread.join()
+
+
+def test_fill_free_slot_only_once(hub):
+    _, _, request = hub
+    ticket = request(0, "claim", **offer())["ticket"]
+    request(0, "bind", ticket=ticket, number=23, revision="a"*40)
+    assert not request(1, "hello", available=["fix"])["wake"]
+    request(None, "refill", repo=REPO, enabled=True)
+    assert not request(0, "hello", available=["fix"])["wake"]
+    assert not request(1, "hello", available=["fix"], paused=True)["wake"]
+    assert request(1, "hello", available=["fix"])["wake"] == ["fix"]
+    assert not request(2, "hello", available=["fix"])["wake"]
+    assert 23 in request(1, "claim", **offer())["excluded"]
+
+
+@pytest.mark.parametrize("result,expected", [("ГОТОВО", ["fix"]), ("ПУСТО", []), ("НЕ СМОГ", [])])
+def test_refill_after_merge_and_daily_usage(hub, monkeypatch, result, expected):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    request(None, "refill", repo=REPO, enabled=True)
+    ticket = request(0, "claim", **offer("merge", False))["ticket"]
+    monkeypatch.setattr(pool.time, "time", lambda: 100060)
+    request(0, "finish", ticket=ticket, status="completed", result=result)
+    assert request(1, "hello", available=["fix"])["wake"] == expected
+    assert request(None, "status")["nodes"][0]["busy_seconds"] == 60
+    monkeypatch.setattr(pool.time, "time", lambda: 186430)
+    assert request(None, "status")["nodes"][0]["busy_seconds"] == 30

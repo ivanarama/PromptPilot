@@ -35,6 +35,9 @@ CREATE INDEX IF NOT EXISTS live ON runs(repo,stage) WHERE finished IS NULL;
 CREATE TABLE IF NOT EXISTS fix_recovery (
  repo TEXT NOT NULL, number INTEGER NOT NULL, node TEXT NOT NULL, run_id INTEGER UNIQUE NOT NULL,
  PRIMARY KEY(repo,number));
+CREATE TABLE IF NOT EXISTS refill_notice (run_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS refill (repo TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS availability (name TEXT PRIMARY KEY, available TEXT);
 CREATE TABLE IF NOT EXISTS review_wake (repo TEXT PRIMARY KEY);
 """
 
@@ -102,8 +105,10 @@ class Coordinator:
                            (now, models, "paused" if data.get("paused") else "online", name))
                 enabled = stages(data.get("available", [])).split(",")
                 assigned = node["stages"].split(",") if node["stages"] else []
+                db.execute("INSERT OR REPLACE INTO availability VALUES(?,?)", (name, ",".join(enabled)))
                 wake = []
-                if not data.get("paused"):
+                if not data.get("paused") and not db.execute(
+                        "SELECT 1 FROM runs WHERE node=? AND finished IS NULL", (name,)).fetchone():
                     for row in db.execute("""SELECT r.stage FROM requests r JOIN queue q USING(repo,stage)
                         WHERE r.repo=? AND q.enabled AND r.notified_until<=? AND q.due<=?
                         AND (r.stage='fix' OR NOT EXISTS
@@ -115,6 +120,10 @@ class Coordinator:
                                        (now + STALE, node["repo"], stage))
                             wake.append(stage)
                             break
+                    # Only wake a pending local FIX. Admission, budgets and binding remain mandatory.
+                    if (not wake and "fix" in assigned and "fix" in enabled
+                            and db.execute("SELECT 1 FROM refill WHERE repo=?", (node["repo"],)).fetchone()):
+                        self.refill(db, node, now, wake)
                 return {"stages": assigned, "wake": wake}
             if action in ("claim", "check"):
                 return self.claim(db, node, data, now, action == "check")
@@ -179,6 +188,27 @@ class Coordinator:
                 and now >= last["finished"] + 30
                 and (len(recent) == 1 or recent[1]["started"] <= last["started"] - interval))
 
+    def refill(self, db, node, now, wake):
+        repo = node["repo"]
+        # Reserve one notification per productive run. Never accelerate a failed or empty poll.
+        last = db.execute("SELECT * FROM runs WHERE repo=? ORDER BY id DESC LIMIT 1", (repo,)).fetchone()
+        if not last or last["stage"] not in ("fix", "review", "merge"):
+            return
+        if last["stage"] == "fix" and not (last["exact"] and last["number"]):
+            return
+        active = last["finished"] is None
+        if active and last["stage"] != "fix":
+            return
+        if not active and (last["status"] != "completed" or last["result"] != "ГОТОВО"):
+            return
+        if db.execute("SELECT 1 FROM requests JOIN queue USING(repo,stage) WHERE repo=? AND enabled",
+                      (repo,)).fetchone():
+            return
+        if not self.claim(db, node, {"stage": "fix", "exact": True}, now, True).get("ok"):
+            return
+        if db.execute("INSERT OR IGNORE INTO refill_notice VALUES(?)", (last["id"],)).rowcount:
+            wake.append("fix")
+
     def claim(self, db, node, data, now, check):
         repo, stage = node["repo"], data["stage"]
         require(stage in STAGES)
@@ -229,15 +259,29 @@ class Coordinator:
         if action == "status":
             def rows(sql):
                 return [dict(row) for row in db.execute(sql)]
-            return {"now": now, "stale": STALE,
+            nodes = rows("""SELECT name,repo,stages,seen,models,state,available FROM nodes
+                            LEFT JOIN availability USING(name) ORDER BY name""")
+            for n in nodes:
+                n["busy_seconds"] = db.execute("""
+                    SELECT coalesce(sum(max(0,min(?,CASE WHEN phase='resolved' OR finished IS NULL AND seen<?
+                        THEN seen ELSE coalesce(finished,?) END)-max(started,?))),0)
+                    FROM runs WHERE node=? AND (finished IS NULL OR finished>?)""",
+                    (now, now-STALE, now, now-86400, n["name"], now-86400)).fetchone()[0]
+            return {"now": now, "stale": STALE, "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
                     "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
-                    "nodes": rows("SELECT name,repo,stages,seen,models,state FROM nodes ORDER BY name"),
+                    "nodes": nodes,
                     "queue": rows("""SELECT q.*,r.queued,w.repo IS NOT NULL AS after_fix
                                      FROM queue q LEFT JOIN requests r USING(repo,stage)
                                      LEFT JOIN review_wake w ON w.repo=q.repo AND q.stage='review'
                                      ORDER BY q.repo,q.rowid"""),
                     "runs": rows("""SELECT id,node,repo,stage,attempt,model,started,seen,phase,finished,number,
                                     revision,result,status,cost FROM runs ORDER BY finished IS NULL DESC,id DESC LIMIT 100""")}
+        if action == "refill":
+            require(type(data["enabled"]) is bool and db.execute(
+                "SELECT 1 FROM queue WHERE repo=? AND stage='fix'", (data["repo"],)).fetchone())
+            db.execute("INSERT OR IGNORE INTO refill VALUES(?)" if data["enabled"]
+                       else "DELETE FROM refill WHERE repo=?", (data["repo"],))
+            return {"ok": True}
         if action == "review-after-fix":
             require(type(data["enabled"]) is bool and db.execute(
                 "SELECT 1 FROM queue WHERE repo=? AND stage='review'", (data["repo"],)).fetchone())
