@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS fix_recovery (
  PRIMARY KEY(repo,number));
 CREATE TABLE IF NOT EXISTS refill_notice (run_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS refill (repo TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS budget_wait (
+ name TEXT PRIMARY KEY, stage TEXT, resource TEXT, remaining INTEGER, needed INTEGER, checked INTEGER);
 CREATE TABLE IF NOT EXISTS availability (name TEXT PRIMARY KEY, available TEXT);
 CREATE TABLE IF NOT EXISTS review_wake (repo TEXT PRIMARY KEY);
 """
@@ -244,6 +246,8 @@ class Coordinator:
         for k in RESOURCES:
             total = sum(json.loads(r["cost"])[k] for r in busy)
             if remaining[k] < total + cost[k] + reserve[k]:
+                db.execute("INSERT OR REPLACE INTO budget_wait VALUES(?,?,?,?,?,?)",
+                           (node["name"], stage, k, remaining[k], total + cost[k] + reserve[k], now))
                 return {"wait": "shared GitHub budget: " + k}
         attempt, model = data["attempt"], data["model"]
         require(isinstance(attempt, str) and 0 < len(attempt) < 120 and isinstance(model, str) and len(model) <= 160)
@@ -252,6 +256,7 @@ class Coordinator:
                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                    (digest(token), node["name"], repo, stage, attempt, model, now, now,
                     "selecting" if exact else "running", json.dumps(cost), exact))
+        db.execute("DELETE FROM budget_wait WHERE name=?", (node["name"],))
         db.execute("UPDATE queue SET due=?+cooldown WHERE repo=? AND stage=?", (now, repo, stage))
         db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
         excluded = {row["number"] for row in peers}
@@ -265,6 +270,9 @@ class Coordinator:
             nodes = rows("""SELECT name,repo,stages,seen,models,state,available FROM nodes
                             LEFT JOIN availability USING(name) ORDER BY name""")
             for n in nodes:
+                wait = db.execute("""SELECT stage,resource,remaining,needed,checked FROM budget_wait
+                                     WHERE name=? AND checked>?""", (n["name"], now-180)).fetchone()
+                n["budget_wait"] = dict(wait) if wait else None
                 n["busy_seconds"] = db.execute("""
                     SELECT coalesce(sum(max(0,min(?,CASE WHEN phase='resolved' OR finished IS NULL AND seen<?
                         THEN seen ELSE coalesce(finished,?) END)-max(started,?))),0)

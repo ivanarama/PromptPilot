@@ -451,3 +451,19 @@ def test_one_parallel_wake_does_not_chain_past_waiting_merge(hub, monkeypatch):
     assert not request(0, "hello", available=["merge", "fix"])["wake"]
     request(1, "finish", ticket=second, status="completed", result="ГОТОВО")
     assert request(0, "hello", available=["merge", "fix"])["wake"] == ["merge"]
+
+
+def test_last_budget_wait_is_scoped_expires_and_clears(hub, monkeypatch):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    denied = offer()
+    denied["remaining"]["core"] = 7
+    assert "wait" in request(0, "claim", **denied)
+    first, second, _ = request(None, "status")["nodes"]
+    assert first["budget_wait"]["needed"] == 15
+    assert second["budget_wait"] is None
+    monkeypatch.setattr(pool.time, "time", lambda: 100181)
+    assert request(None, "status")["nodes"][0]["budget_wait"] is None
+    request(0, "claim", **denied)
+    request(0, "claim", **offer())
+    assert request(None, "status")["nodes"][0]["budget_wait"] is None
