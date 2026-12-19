@@ -58,11 +58,12 @@ async function update(action,data){
  const busy=repo=>s.runs.some(r=>r.repo===repo&&r.stage==='fix'&&!r.finished)
  const entries=s.recovery.map(p=>({...p,pinned:true}))
  for(const r of s.runs){
- if(r.stage!=='fix'||r.result!=='НЕ СМОГ'||r.status!=='completed'||r.revision?.length!==40||!r.number)continue
+ const interrupted=r.status==='failed'||(r.status==='completed'&&r.result==='НЕ СМОГ')
+ if(r.stage!=='fix'||!interrupted||r.revision?.length!==40||!r.number)continue
  if(entries.some(p=>p.repo===r.repo&&p.number===r.number)||s.runs.some(p=>p.repo===r.repo&&p.number===r.number&&p.id>r.id))continue
  if(s.nodes.some(n=>n.name===r.node&&n.stages.split(',').includes('fix')))entries.push({...r,run_id:r.id})
  }
- $('recovery').innerHTML=entries.map(p=>'<p class="line"><span>'+esc(p.repo)+' #'+p.number+' · '+esc(p.node)+' · '+(p.pinned?'Закреплён':'НЕ СМОГ')+'</span><button class="subtle" id="fix'+p.run_id+'" '+(busy(p.repo)?'disabled':'')+'>'+(busy(p.repo)?'Дождитесь окончания FIX':p.pinned?'Снять закрепление':'Закрепить за этим ПК')+'</button></p>').join('')||'<small>Нет закреплённых PR и кандидатов на восстановление.</small>'
+ $('recovery').innerHTML=entries.map(p=>'<p class="line"><span>'+esc(p.repo)+' #'+p.number+' · '+esc(p.node)+' · '+(p.pinned?'Закреплён':p.status==='failed'?'Ошибка запуска':'НЕ СМОГ')+'</span><button class="subtle" id="fix'+p.run_id+'" '+(busy(p.repo)?'disabled':'')+'>'+(busy(p.repo)?'Дождитесь окончания FIX':p.pinned?'Снять закрепление':'Закрепить за этим ПК')+'</button></p>').join('')||'<small>Нет закреплённых PR и кандидатов на восстановление.</small>'
  for(const p of entries)$('fix'+p.run_id).onclick=()=>update(p.pinned?'unpin-fix':'pin-fix',{id:p.run_id})
  $('runs').innerHTML=s.runs.map(r=>{
  const stale=!r.finished&&s.now-r.seen>s.stale

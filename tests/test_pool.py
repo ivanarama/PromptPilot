@@ -107,6 +107,20 @@ def test_recovery_reversible_only_when_idle(hub):
     assert request(1, "claim", **offer())["excluded"] == []
 
 
+@pytest.mark.parametrize("status", ["failed", "pending", "rate_limited", "cancelled"])
+def test_interrupted_worker_pin_requires_terminal_failure(hub, status):
+    _, _, request = hub
+    t = request(0, "claim", **offer())["ticket"]
+    request(0, "bind", ticket=t, number=2833, revision="a"*40)
+    request(0, "finish", ticket=t, status=status)
+    if status == "failed":
+        request(None, "pin-fix", id=1)
+        assert request(1, "claim", **offer())["excluded"] == [2833]
+    else:
+        with pytest.raises(ValueError):
+            request(None, "pin-fix", id=1)
+
+
 def test_recovery_rejects_issue(hub):
     _, _, request = hub
     interrupted(request, "a"*64)

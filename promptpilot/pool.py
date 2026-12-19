@@ -252,7 +252,8 @@ class Coordinator:
             if action == "unpin-fix":
                 cursor = db.execute("DELETE FROM fix_recovery WHERE run_id=?", (run["id"],))
             else:
-                require(run["status"] == "completed" and run["result"] == "НЕ СМОГ")
+                require(run["status"] == "failed"
+                        or (run["status"] == "completed" and run["result"] == "НЕ СМОГ"))
                 require(not db.execute("SELECT 1 FROM runs WHERE repo=? AND number=? AND id>?",
                                        (run["repo"], run["number"], run["id"])).fetchone())
                 require(db.execute("SELECT 1 FROM nodes WHERE name=? AND repo=? AND "
