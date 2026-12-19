@@ -154,6 +154,32 @@ def test_competing_claims_and_stale_ticket(hub):
     assert ticket not in json.dumps(request(None, "status"))
 
 
+def test_finish_retry_after_lost_reply_does_not_touch_next_run(hub, monkeypatch):
+    _, _, request = hub
+    first = request(0, "claim", **offer())["ticket"]
+    calls = []
+    monkeypatch.setattr(pool_worker.time, "sleep", lambda _: None)
+
+    class Transport:
+        def call(self, action, **params):
+            calls.append(action)
+            if len(calls) == 1:
+                raise TimeoutError
+            response = request(0, action, **params)
+            if len(calls) == 2:
+                request(0, "claim", **offer())
+                raise TimeoutError
+            return response
+
+    assert pool_worker.deliver_finish(Transport(), first, "failed", "")["ok"]
+    assert calls == ["finish"] * 3
+    assert request(None, "status")["runs"][0]["finished"] is None
+    with pytest.raises(PermissionError):
+        request(0, "finish", ticket=first, status="completed")
+    with pytest.raises(PermissionError):
+        request(1, "finish", ticket=first, status="failed")
+
+
 def test_lost_heartbeat_holds_after_restart(hub, tmp_path):
     server, nodes, request = hub
     first = request(0, "claim", **offer())

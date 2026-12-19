@@ -216,8 +216,19 @@ class Attempt:
         from . import db
         latest = db.get_task(task.id)
         if latest is not None and latest.status.value != "running":
-            self.client.call("finish", ticket=self.ticket, status=latest.status.value,
-                             result=result_summary(latest))
+            deliver_finish(self.client, self.ticket, latest.status.value, result_summary(latest))
+
+
+def deliver_finish(client, ticket, status, result):
+    """Retry only a terminal receipt. A lost reply must not restart the stage."""
+    for delay in (0, 3, 10, 30):
+        if delay:
+            time.sleep(delay)
+        try:
+            return client.call("finish", ticket=ticket, status=status, result=result)
+        except (OSError, subprocess.SubprocessError, http.client.HTTPException, json.JSONDecodeError):
+            if delay == 30:
+                raise
 
 
 def exact_election(task, queue):

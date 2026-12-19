@@ -120,9 +120,14 @@ class Coordinator:
                 return self.claim(db, node, data, now, action == "check")
             if action not in ("finish", "bind", "beat"):
                 raise PermissionError
-            run = db.execute("SELECT * FROM runs WHERE token=? AND node=? AND finished IS NULL",
+            run = db.execute("SELECT * FROM runs WHERE token=? AND node=?",
                              (digest(data["ticket"]), name)).fetchone()
             if not run:
+                raise PermissionError
+            if run["finished"] is not None:
+                if (action == "finish" and run["phase"] == "done"
+                        and run["status"] == data.get("status") and run["result"] == data.get("result", "")):
+                    return {"ok": True}
                 raise PermissionError
             rid = run["id"]
             if action == "finish":
