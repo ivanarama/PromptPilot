@@ -23,7 +23,8 @@ th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
 <div class="line"><h2>Компьютеры</h2><button class="subtle" id="refresh">Обновить</button></div>
 <div id="cards"></div>
 <section><h2>Этапы</h2><p>Укажите минимальный интервал между запусками в секундах. Локальное расписание тоже действует. Пауза останавливает выдачу новых задач.</p>
-<table><thead><tr><th>Проект</th><th>Этап</th><th>Состояние</th><th>Интервал</th><th>Действие</th><th>Запрос запуска</th></tr></thead><tbody id="queues"></tbody></table></section>
+<table><thead><tr><th>Проект</th><th>Этап</th><th>Состояние</th><th>Интервал</th><th>Действие</th><th>Запрос запуска</th></tr></thead><tbody id="queues"></tbody></table>
+<div id="links"></div></section>
 <section><h2>Восстановление FIX</h2>
 <p>Если отчёт и журналы остались на одном ПК, закрепите за ним PR. Другие ПК пропустят этот номер. Расписание и проверки допуска сохраняются.</p>
 <div id="recovery"></div></section>
@@ -51,6 +52,9 @@ async function update(action,data){
  s.queue.forEach((q,i)=>{const save=enabled=>update('schedule',{repo:q.repo,stage:q.stage,enabled,cooldown:Number($('sec'+i).value)})
  $('toggle'+i).onclick=()=>save(!q.enabled);$('set'+i).onclick=()=>save(!!q.enabled)
  if($('wake'+i))$('wake'+i).onclick=()=>update(q.queued?'withdraw':'enqueue',{repo:q.repo,stage:q.stage})})
+ const reviews=s.queue.filter(q=>q.stage==='review')
+ $('links').innerHTML=reviews.map((q,i)=>'<p><label><input id="after'+i+'" type="checkbox" '+(q.after_fix?'checked':'')+'> '+esc(q.repo)+' · Будить REVIEW после успешной доработки PR в FIX</label></p>').join('')
+ reviews.forEach((q,i)=>$('after'+i).onchange=e=>update('review-after-fix',{repo:q.repo,enabled:e.target.checked}))
  const busy=repo=>s.runs.some(r=>r.repo===repo&&r.stage==='fix'&&!r.finished)
  const entries=s.recovery.map(p=>({...p,pinned:true}))
  for(const r of s.runs){

@@ -35,6 +35,7 @@ CREATE INDEX IF NOT EXISTS live ON runs(repo,stage) WHERE finished IS NULL;
 CREATE TABLE IF NOT EXISTS fix_recovery (
  repo TEXT NOT NULL, number INTEGER NOT NULL, node TEXT NOT NULL, run_id INTEGER UNIQUE NOT NULL,
  PRIMARY KEY(repo,number));
+CREATE TABLE IF NOT EXISTS review_wake (repo TEXT PRIMARY KEY);
 """
 
 
@@ -105,6 +106,8 @@ class Coordinator:
                 if not data.get("paused"):
                     for row in db.execute("""SELECT r.stage FROM requests r JOIN queue q USING(repo,stage)
                         WHERE r.repo=? AND q.enabled AND r.notified_until<=? AND q.due<=?
+                        AND (r.stage='fix' OR NOT EXISTS
+                             (SELECT 1 FROM runs WHERE repo=r.repo AND finished IS NULL))
                         ORDER BY r.queued""", (node["repo"], now, now)):
                         stage = row["stage"]
                         if stage in assigned and stage in enabled:
@@ -132,6 +135,11 @@ class Coordinator:
                         and result in ("ГОТОВО", "УЖЕ СДЕЛАНО")):
                     db.execute("DELETE FROM fix_recovery WHERE repo=? AND number=? AND node=?",
                                (run["repo"], run["number"], name))
+                    if result == "ГОТОВО" and run["number"] and len(run["revision"]) == 40:
+                        # Only wake the normal REVIEW queue. Never nominate a target or pass a lease.
+                        db.execute("""INSERT OR IGNORE INTO requests(repo,stage,queued)
+                                      SELECT repo,stage,? FROM queue JOIN review_wake USING(repo)
+                                      WHERE repo=? AND stage='review' AND enabled""", (now, run["repo"]))
                 return {"ok": True}
             if run["seen"] < now - STALE:
                 return {"ok": False, "reason": "quarantine"}
@@ -219,10 +227,20 @@ class Coordinator:
             return {"now": now, "stale": STALE,
                     "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
                     "nodes": rows("SELECT name,repo,stages,seen,models,state FROM nodes ORDER BY name"),
-                    "queue": rows("""SELECT q.*,r.queued FROM queue q LEFT JOIN requests r USING(repo,stage)
+                    "queue": rows("""SELECT q.*,r.queued,w.repo IS NOT NULL AS after_fix
+                                     FROM queue q LEFT JOIN requests r USING(repo,stage)
+                                     LEFT JOIN review_wake w ON w.repo=q.repo AND q.stage='review'
                                      ORDER BY q.repo,q.rowid"""),
                     "runs": rows("""SELECT id,node,repo,stage,attempt,model,started,seen,phase,finished,number,
                                     revision,result,status,cost FROM runs ORDER BY finished IS NULL DESC,id DESC LIMIT 100""")}
+        if action == "review-after-fix":
+            require(type(data["enabled"]) is bool and db.execute(
+                "SELECT 1 FROM queue WHERE repo=? AND stage='review'", (data["repo"],)).fetchone())
+            if data["enabled"]:
+                db.execute("INSERT OR IGNORE INTO review_wake(repo) VALUES(?)", (data["repo"],))
+            else:
+                db.execute("DELETE FROM review_wake WHERE repo=?", (data["repo"],))
+            return {"ok": True}
         if action in ("pin-fix", "unpin-fix"):
             require(type(data["id"]) is int)
             run = db.execute("SELECT * FROM runs WHERE id=?", (data["id"],)).fetchone()

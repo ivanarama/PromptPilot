@@ -170,6 +170,61 @@ def test_serial_mode_and_machines(hub):
         pool_worker.Client({"url": "http://other:8741"})
 
 
+def test_cross_node_review_wake_is_durable_and_coalesced(hub, tmp_path):
+    _, _, request = hub
+    request(None, "assign", node="third", stages=["review"])
+    request(None, "schedule", repo=REPO, stage="review", cooldown=900, enabled=True)
+    request(None, "review-after-fix", repo=REPO, enabled=True)
+    tickets = []
+    for i in range(2):
+        ticket = request(i, "claim", **offer())["ticket"]
+        request(i, "bind", ticket=ticket, number=2804+i, revision="a"*40)
+        tickets.append(ticket)
+    request(0, "finish", ticket=tickets[0], status="completed", result="ГОТОВО")
+    assert not request(2, "hello", available=["review"])["wake"]
+    request(1, "finish", ticket=tickets[1], status="completed", result="ГОТОВО")
+    pool.Coordinator(tmp_path / "server")
+    assert not request(0, "hello", available=["review"])["wake"]
+    assert not request(2, "hello", available=["review"], paused=True)["wake"]
+    assert request(2, "hello", available=["review"])["wake"] == ["review"]
+    assert not request(2, "hello", available=["review"])["wake"]
+    assert "ticket" in request(2, "claim", **offer("review", False))
+    assert not any(q["queued"] for q in request(None, "status")["queue"])
+
+
+@pytest.mark.parametrize("fault", ["opt-out", "paused", "issue", "unbound", "failed", "already"])
+def test_cross_node_wake_requires_successful_exact_fix(hub, fault):
+    _, _, request = hub
+    request(None, "schedule", repo=REPO, stage="review", cooldown=900, enabled=fault != "paused")
+    with pytest.raises(PermissionError):
+        request(0, "review-after-fix", repo=REPO, enabled=True)
+    if fault != "opt-out":
+        request(None, "review-after-fix", repo=REPO, enabled=True)
+    ticket = request(0, "claim", **offer())["ticket"]
+    if fault != "unbound":
+        request(0, "bind", ticket=ticket, number=2804, revision="a"*(64 if fault == "issue" else 40))
+    request(0, "finish", ticket=ticket, status="failed" if fault == "failed" else "completed",
+            result="УЖЕ СДЕЛАНО" if fault == "already" else "ГОТОВО")
+    assert not any(q["queued"] for q in request(None, "status")["queue"])
+
+
+@pytest.mark.parametrize("outcome", ["ready", "changed", "cancel", "timeout"])
+def test_local_scan_wait_before_pool_claim(monkeypatch, outcome):
+    from promptpilot import merge_checkpoint, merge_election_source
+    from types import SimpleNamespace
+    elapsed = []
+    monkeypatch.setattr(pool_worker, "time", SimpleNamespace(
+        monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    monkeypatch.setattr(pi, "_github_budget_policy", lambda _: {"lease_scope": "test", "busy_retry_seconds": 120})
+    monkeypatch.setattr(merge_election_source, "_scan_owner",
+                        lambda _: "busy" if not elapsed or outcome == "timeout" else None)
+    monkeypatch.setattr(merge_checkpoint, "_live_claim", lambda _: outcome != "cancel")
+    monkeypatch.setattr(pi, "_matching_queue", lambda _: ("test", {"changed": outcome == "changed"}, {}))
+    result = pool_worker.wait_for_local_scan(object(), {"changed": False})
+    assert (result is None) == (outcome == "ready")
+    assert sum(elapsed) == {"ready": 3, "changed": 3, "cancel": 0, "timeout": 60}[outcome]
+
+
 def test_deferred_selection_allows_one_retry_by_original_node(hub, monkeypatch):
     _, _, request = hub
     clock = 10000

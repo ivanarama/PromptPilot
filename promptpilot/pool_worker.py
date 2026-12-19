@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 
 from .pool import RESOURCES, STAGES
 
@@ -26,6 +27,8 @@ def result_summary(task):
         reason = "Проверка окружения исполнителя"
     elif error.startswith(("GitHub API", "GitHub budget", "Журнал резервов GitHub")):
         reason = "Бюджет GitHub API"
+    elif error.startswith(("GitHub scan уже выполняется", "Required pipeline snapshot unavailable: refresh_blocked=scan_in_progress")):
+        reason = "Идёт локальное сканирование GitHub"
     elif error.startswith(("Required pipeline snapshot", "WIP: обновление снимка",
                            "WIP: свежий полный снимок", "WIP: нет полного снимка")):
         reason = "Нет свежего снимка очереди"
@@ -118,6 +121,26 @@ def budget(profile):
             "reserve": policy["minimum_remaining"]}
 
 
+def wait_for_local_scan(task, profile):
+    """Do not occupy the pool or spend a stage cooldown waiting for a dashboard scan."""
+    from . import merge_checkpoint, merge_election_source, pipeline_insights as pi
+    policy = pi._github_budget_policy(profile)
+    if not policy or merge_election_source._scan_owner(policy["lease_scope"]) is None:
+        return None
+    deadline = time.monotonic() + min(60, policy["busy_retry_seconds"])
+    while True:
+        if not merge_checkpoint._live_claim(task):
+            return "local task paused or changed"
+        if merge_election_source._scan_owner(policy["lease_scope"]) is None:
+            if pi._matching_queue(task)[1] != profile:
+                return "local profile changed"
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "local GitHub scan still running"
+        time.sleep(min(3, remaining))
+
+
 def acquire(task):
     from . import pipeline_insights as pi
     from .config import DEFAULT_CLI, load_providers
@@ -139,6 +162,9 @@ def acquire(task):
     check = client.call("check", **params)
     if not check.get("ok"):
         return None, check.get("wait", "not admitted")
+    wait = wait_for_local_scan(task, profile)
+    if wait:
+        return None, wait
     reply = client.call("claim", **params, attempt=f"{task.id}@{task.started_at.isoformat()}",
                         model=f"{task.model or task.provider} {task.effort or ''}".strip(), **budget(profile))
     if "ticket" not in reply:
