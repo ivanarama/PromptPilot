@@ -434,3 +434,20 @@ def test_refill_after_merge_and_daily_usage(hub, monkeypatch, result, expected):
     assert request(None, "status")["nodes"][0]["busy_seconds"] == 60
     monkeypatch.setattr(pool.time, "time", lambda: 186430)
     assert request(None, "status")["nodes"][0]["busy_seconds"] == 30
+
+
+def test_one_parallel_wake_does_not_chain_past_waiting_merge(hub, monkeypatch):
+    _, _, request = hub
+    request(None, "refill", repo=REPO, enabled=True)
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    first = request(0, "claim", **offer())["ticket"]
+    request(0, "bind", ticket=first, number=23, revision="a"*40)
+    monkeypatch.setattr(pool.time, "time", lambda: 100010)
+    request(None, "enqueue", repo=REPO, stage="merge")
+    assert request(1, "hello", available=["merge", "fix"])["wake"] == ["fix"]
+    second = request(1, "claim", **offer())["ticket"]
+    request(1, "bind", ticket=second, number=24, revision="b"*40)
+    request(0, "finish", ticket=first, status="completed", result="ГОТОВО")
+    assert not request(0, "hello", available=["merge", "fix"])["wake"]
+    request(1, "finish", ticket=second, status="completed", result="ГОТОВО")
+    assert request(0, "hello", available=["merge", "fix"])["wake"] == ["merge"]

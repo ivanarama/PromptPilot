@@ -201,8 +201,11 @@ class Coordinator:
             return
         if not active and (last["status"] != "completed" or last["result"] != "ГОТОВО"):
             return
-        if db.execute("SELECT 1 FROM requests JOIN queue USING(repo,stage) WHERE repo=? AND enabled",
-                      (repo,)).fetchone():
+        # A queued whole-repository stage must not starve. Fill a parallel slot only
+        # beside a FIX already running when that request arrived, never chain past it.
+        if db.execute("""SELECT 1 FROM requests JOIN queue USING(repo,stage)
+                       WHERE repo=? AND enabled AND (stage='fix' OR queued<=?)""",
+                      (repo, last["started"] if active else now)).fetchone():
             return
         if not self.claim(db, node, {"stage": "fix", "exact": True}, now, True).get("ok"):
             return

@@ -50,6 +50,7 @@ function activity(s,n,live){
  const ready=on.filter(q=>(n.available||'').split(',').includes(q.stage))
  if(!ready.length)return 'Нет ожидающих задач на ПК'
  if(runs.length&&(runs.length>1||runs.some(r=>r.stage!=='fix'||!r.number||s.now-r.seen>s.stale)||!ready.some(q=>q.stage==='fix')))return 'Репозиторий занят'
+ if(runs.length&&ready.some(q=>q.queued&&q.stage!=='fix'))return 'Ожидание завершения FIX для '+ready.find(q=>q.queued&&q.stage!=='fix').stage.toUpperCase()
  if(!runs.length&&ready.every(q=>q.due>s.now))return 'Интервал до '+new Date(Math.min(...ready.map(q=>q.due))*1000).toLocaleTimeString('ru-RU')
  return ready.some(q=>q.queued)?'Запрошен запуск':'Ожидание планировщика'
 }
