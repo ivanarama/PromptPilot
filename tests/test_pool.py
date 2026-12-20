@@ -531,3 +531,34 @@ def test_observer_skips_only_configured_profile_and_falls_back(monkeypatch):
     monkeypatch.setattr(observer, "reserve", lambda k, p: 1/0)
     observer.sample([], ["a"], {"a": {}})
     assert calls[-1] == {"a"}
+
+
+def test_observer_yields_to_active_stage_and_resumes_after_finish(hub):
+    _, _, request = hub
+    ticket = request(0, "claim", **offer("merge", exact=False))["ticket"]
+    for who in (0, 1):
+        assert request(who, "observe") == {"wait": 60}
+    request(0, "finish", ticket=ticket, status="completed", result="ok")
+    assert "ticket" in request(1, "observe")
+
+
+def test_observer_respects_shared_rest_retry_without_blocking_release(hub, monkeypatch):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    ticket = request(1, "observe")["ticket"]
+    low = offer("merge", exact=False)
+    low["remaining"]["core"] = 11
+    assert "wait" in request(0, "claim", **low, core_reset=100100)
+    request(1, "release", ticket=ticket)
+    monkeypatch.setattr(pool.time, "time", lambda: 100030)
+    assert request(1, "observe") == {"wait": 60}
+    monkeypatch.setattr(pool.time, "time", lambda: 100100)
+    assert "ticket" in request(1, "observe")
+
+
+def test_stale_execution_does_not_freeze_observer(hub, monkeypatch):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    request(0, "claim", **offer("merge", exact=False))
+    monkeypatch.setattr(pool.time, "time", lambda: 100001 + pool.STALE)
+    assert "ticket" in request(1, "observe")

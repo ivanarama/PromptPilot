@@ -207,6 +207,15 @@ class Coordinator:
         db.execute("INSERT OR IGNORE INTO observations(repo) VALUES(?)", (repo,))
         row = db.execute("SELECT * FROM observations WHERE repo=?", (repo,)).fetchone()
         if action == "observe":
+            # Background counters must not compete with either worker's live
+            # execution or spend its remaining REST reserve. Never block a
+            # publish/release, a foreground scan or an admission check here.
+            if (db.execute("""SELECT 1 FROM runs WHERE repo=? AND finished IS NULL
+                              AND seen>=? LIMIT 1""", (repo, now-STALE)).fetchone()
+                    or db.execute("""SELECT 1 FROM quota_retry JOIN nodes USING(name)
+                                     WHERE repo=? AND retry>? LIMIT 1""", (repo, now)).fetchone()):
+                db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
+                return {"wait": 60}
             if row["expires"] > now or row["due"] > now:
                 db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
                 return {"wait": min(120, max(row["expires"], row["due"]) - now)}
