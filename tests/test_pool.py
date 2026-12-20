@@ -493,3 +493,41 @@ def test_peer_reservation_is_not_cached_as_exhaustion(hub, monkeypatch):
     assert "wait" in request(1, "claim", **dict(offer(), remaining=vector(20), core_reset=101000))
     request(0, "finish", ticket=ticket, status="failed")
     assert request(1, "check", **offer())["ok"]
+
+
+def test_observation_expiry_fencing_and_advisory_only(hub, monkeypatch):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    old = request(0, "observe")["ticket"]
+    assert request(1, "observe")["wait"] == 120
+    monkeypatch.setattr(pool.time, "time", lambda: 100301)
+    current = request(1, "observe")["ticket"]
+    data = dict(queues={"fix": 23}, captured=100301, delivery="a"*64)
+    for who, ticket in [(0, old), (0, current)]:
+        with pytest.raises(ValueError):
+            request(who, "publish", ticket=ticket, **data)
+    with pytest.raises(ValueError):
+        request(1, "publish", ticket=current, queues={"fix": "unsafe"}, captured=100301)
+    request(1, "publish", ticket=current, **data)
+    assert request(0, "observe")["wait"] == 120
+    monkeypatch.setattr(pool.time, "time", lambda: 100451)
+    check = request(0, "observe")
+    assert check["delivery"] == "a"*64
+    assert request(0, "release", ticket=check["ticket"], unchanged=True)["wait"] == 90
+    status = request(None, "status")
+    assert not status["runs"]
+    assert json.loads(status["observations"][0]["queues"]) == {"fix": 23}
+    assert "ticket" not in status["observations"][0]
+    assert not any(q["queued"] for q in status["queue"])
+
+
+def test_observer_skips_only_configured_profile_and_falls_back(monkeypatch):
+    from promptpilot import pool_observer as observer
+    calls = []
+    monkeypatch.setattr(pi, "sample_active_profiles", lambda series, profile_ids: calls.append(profile_ids) or {})
+    monkeypatch.setattr(observer, "reserve", lambda k, p: 45 if k == "a" else None)
+    assert observer.sample([], ["a", "b"], {"a": {}, "b": {}})[1] == {"a": 45}
+    assert calls == [{"b"}]
+    monkeypatch.setattr(observer, "reserve", lambda k, p: 1/0)
+    observer.sample([], ["a"], {"a": {}})
+    assert calls[-1] == {"a"}

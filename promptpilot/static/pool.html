@@ -21,7 +21,7 @@ th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
 <p id="error" role="alert"></p>
 <main hidden id="panel">
 <div class="line"><h2>Компьютеры</h2><button class="subtle" id="refresh">Обновить</button></div>
-<div id="cards"></div>
+<div id="cards"></div><div id="observations"></div>
 <section><h2>Этапы</h2><p>Укажите минимальный интервал между запусками в секундах. Локальное расписание тоже действует. Пауза останавливает выдачу новых задач.</p>
 <table><thead><tr><th>Проект</th><th>Этап</th><th>Состояние</th><th>Интервал</th><th>Действие</th><th>Запрос запуска</th></tr></thead><tbody id="queues"></tbody></table>
 <div id="links"></div></section>
@@ -61,6 +61,11 @@ async function update(action,data){
  if(action)await ask(action,data)
  const s=await ask('status'), time=t=>new Date(t*1000).toLocaleString('ru-RU')
  $('error').textContent='';$('login').hidden=true;$('panel').hidden=false;$('stamp').textContent=time(s.now)
+ $('observations').innerHTML=(s.observations||[]).map(o=>{
+ const age=s.now-o.captured, counts=Object.entries(JSON.parse(o.queues)).map(([k,v])=>esc(k.toUpperCase())+' '+esc(v)).join(' · ')
+ const stamp=o.captured?esc(o.producer)+' · '+time(o.captured)+(age>=300?' · устарело':''):'Ожидание первого снимка'
+ return '<section><h2>Общая очередь · '+esc(o.repo)+'</h2><b>'+counts+'</b><p>'+stamp+'</p><small>Снимков '+o.scans+' · пропущено фоновых опросов '+o.skips+(o.expires>s.now?' · обновляет '+esc(o.owner):'')+'</small></section>'
+ }).join('')
  $('cards').innerHTML=s.nodes.map((n,i)=>{
  const minutes=Math.floor(n.busy_seconds/60)
  const live=s.now-n.seen<=s.stale, state=live?(n.state==='paused'?'Пауза':'На связи'):'Нет связи'

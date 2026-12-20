@@ -73,12 +73,16 @@ def sample_scheduled_profiles(series, interval, state):
             logging.getLogger(__name__).warning("pipeline profile %s: %s", key, exc)
     failed = set()
     if due:
-        outcomes = insights.sample_active_profiles(series, profile_ids=set(due))
+        from .pool_observer import sample
+        outcomes, skipped = sample(series, due, active)
         failed = {key for key in due if not outcomes.get(key, "").startswith("ok")}
         # Even a refused or failed sample gets the normal retry interval unless
         # its existing scan status supplies a different explicit defer deadline.
         completed = time.time()
         for key in due:
+            if key in skipped:
+                deadlines[key] = retries[key] = completed + skipped[key]
+                continue
             deadlines[key] = completed + interval
             if key in failed:
                 retries[key] = deadlines[key]

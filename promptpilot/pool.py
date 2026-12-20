@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS fix_recovery (
  PRIMARY KEY(repo,number));
 CREATE TABLE IF NOT EXISTS refill_notice (run_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS refill (repo TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS observations (
+ repo TEXT PRIMARY KEY, owner TEXT, ticket TEXT, expires INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
+ producer TEXT, captured INTEGER DEFAULT 0, queues TEXT DEFAULT '{}', delivery TEXT DEFAULT '',
+ scans INTEGER DEFAULT 0, skips INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS quota_samples (
  name TEXT, checked INTEGER, stage TEXT, remaining INTEGER, reset INTEGER, PRIMARY KEY(name,checked,stage));
 CREATE TABLE IF NOT EXISTS quota_retry (
@@ -104,6 +108,8 @@ class Coordinator:
             if not node or node["name"] != data.get("node") or node["repo"] != data.get("repository"):
                 raise PermissionError
             name = node["name"]
+            if action in ("observe", "publish", "release"):
+                return self.observe(db, action, node, data, now)
             if action == "hello":
                 models = data.get("models", "")
                 require(isinstance(models, str) and len(models) <= 500)
@@ -193,6 +199,40 @@ class Coordinator:
                 and last["status"] == "pending" and last["finished"] is not None
                 and now >= last["finished"] + 30
                 and (len(recent) == 1 or recent[1]["started"] <= last["started"] - interval))
+
+    @staticmethod
+    def observe(db, action, node, data, now):
+        # Advisory counters only. Neither dispatch nor a write gate reads this table.
+        repo, name = node["repo"], node["name"]
+        db.execute("INSERT OR IGNORE INTO observations(repo) VALUES(?)", (repo,))
+        row = db.execute("SELECT * FROM observations WHERE repo=?", (repo,)).fetchone()
+        if action == "observe":
+            if row["expires"] > now or row["due"] > now:
+                db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
+                return {"wait": min(120, max(row["expires"], row["due"]) - now)}
+            ticket = secrets.token_urlsafe(32)
+            db.execute("UPDATE observations SET owner=?,ticket=?,expires=? WHERE repo=?",
+                       (name, digest(ticket), now+300, repo))
+            return {"ticket": ticket, "delivery": row["delivery"], "age": now-row["captured"]}
+        require(row["owner"] == name and row["expires"] > now
+                and secrets.compare_digest(row["ticket"], digest(data["ticket"])))
+        due = now + 20
+        if action == "publish":
+            queues = data["queues"]
+            require(isinstance(queues, dict) and queues and set(queues) <= set(STAGES)
+                    and all(type(v) is int and 0 <= v < 10**8 for v in queues.values()))
+            captured = data["captured"]
+            require(type(captured) is int and now-300 < captured <= now+15 and captured >= row["captured"])
+            delivery = data.get("delivery", "")
+            require(isinstance(delivery, str) and re.fullmatch(r"[a-f0-9]{0,64}", delivery))
+            db.execute("""UPDATE observations SET producer=?,captured=?,queues=?,delivery=?,scans=scans+1
+                          WHERE repo=?""", (name, captured, json.dumps(queues), delivery, repo))
+            due = max(now+30, captured+150)
+        elif data.get("unchanged") and row["delivery"] and now-row["captured"] < 240:
+            due = row["captured"] + 240
+            db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
+        db.execute("UPDATE observations SET owner=NULL,ticket=NULL,expires=0,due=? WHERE repo=?", (due, repo))
+        return {"wait": max(1, due-now)}
 
     def refill(self, db, node, now, wake):
         repo = node["repo"]
@@ -302,6 +342,8 @@ class Coordinator:
                     (now, now-STALE, now, now-86400, n["name"], now-86400)).fetchone()[0]
             return {"now": now, "stale": STALE, "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
                     "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
+                    "observations": rows("""SELECT repo,producer,captured,queues,scans,skips,owner,expires
+                                            FROM observations ORDER BY repo"""),
                     "nodes": nodes,
                     "queue": rows("""SELECT q.*,r.queued,w.repo IS NOT NULL AS after_fix
                                      FROM queue q LEFT JOIN requests r USING(repo,stage)
@@ -409,7 +451,7 @@ def exchange():
     """One node message on SSH stdin. No administrative actions or arbitrary destinations."""
     request = json.loads(sys.stdin.buffer.readline(16385))
     action = request["action"]
-    require(action in ("hello", "check", "claim", "beat", "bind", "finish"))
+    require(action in ("hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release"))
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}", request["token"]))
     with closing(http.client.HTTPConnection("127.0.0.1", 8741, timeout=8)) as connection:
         connection.request("POST", "/v1/" + action, json.dumps(request["data"]),
