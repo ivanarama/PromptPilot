@@ -562,3 +562,16 @@ def test_stale_execution_does_not_freeze_observer(hub, monkeypatch):
     request(0, "claim", **offer("merge", exact=False))
     monkeypatch.setattr(pool.time, "time", lambda: 100001 + pool.STALE)
     assert "ticket" in request(1, "observe")
+
+
+def test_alternating_stage_probes_preserve_each_denial(hub, monkeypatch):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    fix, merge = offer(), offer("merge", False)
+    for args, reset in [(fix, 100050), (merge, 100090)]:
+        assert "wait" in request(0, "claim", **dict(args, core_reset=reset, remaining=vector(0)))
+    assert all("wait" in request(0, "check", **args) for args in (fix, merge))
+    monkeypatch.setattr(pool.time, "time", lambda: 100050)
+    assert request(0, "check", **fix)["ok"]
+    assert "wait" in request(0, "check", **merge)
+    assert request(1, "check", **merge)["ok"]

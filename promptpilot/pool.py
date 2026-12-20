@@ -307,7 +307,10 @@ class Coordinator:
         db.execute("DELETE FROM quota_samples WHERE checked<?", (now-86400,))
         db.execute("INSERT OR REPLACE INTO quota_samples VALUES(?,?,?,?,?)",
                    (node["name"], now, stage, remaining["core"], reset))
-        db.execute("DELETE FROM quota_retry WHERE name=?", (node["name"],))
+        # Alternating FIX and MERGE probes must not evict each other's
+        # unexpired denials. A fresh claim replaces only its own hint.
+        db.execute("DELETE FROM quota_retry WHERE retry<=? OR (name=? AND stage=?)",
+                   (now, node["name"], stage))
         for k in RESOURCES:
             total = sum(json.loads(r["cost"])[k] for r in busy)
             if remaining[k] < total + cost[k] + reserve[k]:
