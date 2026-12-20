@@ -575,3 +575,27 @@ def test_alternating_stage_probes_preserve_each_denial(hub, monkeypatch):
     assert request(0, "check", **fix)["ok"]
     assert "wait" in request(0, "check", **merge)
     assert request(1, "check", **merge)["ok"]
+
+
+def test_scheduled_fix_yields_to_available_queued_merge(hub, monkeypatch):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    request(None, "enqueue", repo=REPO, stage="merge")
+    assert request(0, "hello", available=["merge"])["wake"] == ["merge"]
+    assert request(1, "check", **offer())["wait"] == "queued MERGE has priority"
+    assert request(1, "claim", **offer())["wait"] == "queued MERGE has priority"
+    assert "ticket" in request(0, "claim", **offer("merge", False))
+
+
+@pytest.mark.parametrize("reason", ["paused", "stale", "quota", "unavailable"])
+def test_unavailable_merge_does_not_block_fix(hub, monkeypatch, reason):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    request(None, "enqueue", repo=REPO, stage="merge")
+    request(0, "hello", available=[] if reason == "unavailable" else ["merge"], paused=reason == "paused")
+    if reason == "stale":
+        monkeypatch.setattr(pool.time, "time", lambda: 100001 + pool.STALE)
+    if reason == "quota":
+        low = dict(offer("merge", False), remaining=vector(0), core_reset=100120)
+        assert "wait" in request(0, "claim", **low)
+    assert "ticket" in request(1, "claim", **offer())

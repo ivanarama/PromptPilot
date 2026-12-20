@@ -284,6 +284,23 @@ class Coordinator:
         peers = [r for r in busy if r["repo"] == repo]
         if any(r["node"] == node["name"] for r in busy):
             return {"wait": "node busy"}
+        # A scheduled FIX can race a queued MERGE even without a refill
+        # notification. Preserve one parallel slot only for FIX work that
+        # already started before the request. Never preempt a running task.
+        if stage == "fix" and not recovery:
+            waiting = db.execute("""SELECT r.queued FROM requests r JOIN queue q USING(repo,stage)
+                WHERE r.repo=? AND r.stage='merge' AND q.enabled AND q.due<=?
+                AND EXISTS (SELECT 1 FROM nodes n JOIN availability a USING(name)
+                    WHERE n.repo=r.repo AND n.state='online' AND n.seen>=?
+                    AND instr(','||n.stages||',', ',merge,')>0
+                    AND instr(','||a.available||',', ',merge,')>0
+                    AND NOT EXISTS (SELECT 1 FROM quota_retry t WHERE t.name=n.name
+                                    AND t.stage='merge' AND t.retry>?))
+                AND NOT EXISTS (SELECT 1 FROM requests f WHERE f.repo=r.repo
+                                AND f.stage='fix' AND f.queued<r.queued)""",
+                (repo, now, now-STALE, now)).fetchone()
+            if waiting and (not peers or waiting["queued"] <= peers[0]["started"]):
+                return {"wait": "queued MERGE has priority"}
         if peers:
             # A whole-stage skill can touch any item. Only signed exact FIX work may overlap.
             if (not exact or len(peers) >= 2 or any(not r["exact"] or r["phase"] != "running"
