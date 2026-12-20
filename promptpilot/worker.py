@@ -3033,6 +3033,7 @@ def run_worker():
             if task_id not in active:
                 task_lanes.pop(task_id, None)
 
+    launcher_reload = False
     while running:
         reap()
 
@@ -3044,6 +3045,11 @@ def run_worker():
                 time.sleep(POLL_INTERVAL)
                 continue
             print("Код обновился — перезапускаю worker...", flush=True)
+            # Windows execv detaches from the scheduled task. Let the owning
+            # launcher start the successor only after the heartbeat is closed.
+            if os.environ.get("PP_POOL_CONFIG") and os.environ.get("PP_RELOAD_VIA_LAUNCHER") == "1":
+                launcher_reload = True
+                break
             os.execv(sys.executable, [sys.executable, "-m", "promptpilot", "worker"])
 
         if (db.is_paused()
@@ -3115,3 +3121,5 @@ def run_worker():
     heartbeat_thread.join(timeout=2)
     db.mark_worker_stopped(os.getpid())
     print("Worker stopped.")
+    if launcher_reload:
+        raise SystemExit(75)

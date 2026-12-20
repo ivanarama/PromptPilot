@@ -33,8 +33,12 @@ $cliArgs = @($Mode)
 if ($Mode -eq 'server') { $cliArgs += @('--host','127.0.0.1','--port','8420') }
 Push-Location -LiteralPath $root
 try {
-    & $python -m promptpilot.cli @cliArgs
-    $code = $LASTEXITCODE
+    $poolWorker = $Mode -eq 'worker' -and $PSBoundParameters.ContainsKey('PoolConfig')
+    if ($poolWorker) { $env:PP_RELOAD_VIA_LAUNCHER = '1' }
+    do {
+        & $python -m promptpilot.cli @cliArgs
+        $code = $LASTEXITCODE
+    } while ($poolWorker -and $code -eq 75)
 } finally {
     Pop-Location
 }

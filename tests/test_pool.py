@@ -633,3 +633,21 @@ def test_catalog_only_contains_bounded_numeric_links():
     items = [{"kind": "issue", "number": 9, "body": "private"}]
     items += [{"kind": "pr", "number": i, "title": "private"} for i in range(10, 210)]
     assert entries({"fix": {"items": items}}) == {"fix": [-9] + list(range(10, 159))}
+
+
+def test_launcher_reload_finishes_worker_before_handoff(isolated_db, monkeypatch):
+    from promptpilot import workflows
+    monkeypatch.setenv("PP_POOL_CONFIG", "no-network")
+    monkeypatch.setenv("PP_RELOAD_VIA_LAUNCHER", "1")
+    monkeypatch.setattr(pool_worker, "announce", lambda stop: None)
+    monkeypatch.setattr(worker, "CONCURRENCY", 1)
+    monkeypatch.setattr(worker.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(worker, "live_task_ids", lambda: set())
+    monkeypatch.setattr(workflows, "sync_all_tasks", lambda: None)
+    monkeypatch.setattr(worker.os, "execv", lambda *_: pytest.fail("detached worker"))
+    versions = iter((1, 2))
+    monkeypatch.setattr(worker, "_code_snapshot", lambda: next(versions))
+    with pytest.raises(SystemExit) as reload:
+        worker.run_worker()
+    assert reload.value.code == 75
+    assert isolated_db.worker_runtime_status()["state"] != "online"
