@@ -21,7 +21,7 @@ th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
 <p id="error" role="alert"></p>
 <main hidden id="panel">
 <div class="line"><h2>Компьютеры</h2><button class="subtle" id="refresh">Обновить</button></div>
-<div id="cards"></div><div id="observations"></div>
+<div id="cards"></div><div id="observations"></div><div id="catalogs"></div>
 <section><h2>Этапы</h2><p>Укажите минимальный интервал между запусками в секундах. Локальное расписание тоже действует. Пауза останавливает выдачу новых задач.</p>
 <table><thead><tr><th>Проект</th><th>Этап</th><th>Состояние</th><th>Интервал</th><th>Действие</th><th>Запрос запуска</th></tr></thead><tbody id="queues"></tbody></table>
 <div id="links"></div></section>
@@ -65,6 +65,15 @@ async function update(action,data){
  const age=s.now-o.captured, counts=Object.entries(JSON.parse(o.queues)).map(([k,v])=>esc(k.toUpperCase())+' '+esc(v)).join(' · ')
  const stamp=o.captured?esc(o.producer)+' · '+time(o.captured)+(age>=300?' · устарело':''):'Ожидание первого снимка'
  return '<section><h2>Общая очередь · '+esc(o.repo)+'</h2><b>'+counts+'</b><p>'+stamp+'</p><small>Снимков '+o.scans+' · пропущено фоновых опросов '+o.skips+(o.expires>s.now?' · обновляет '+esc(o.owner):'')+'</small></section>'
+ }).join('')
+ const opened=new Set(Array.from($('catalogs').querySelectorAll('details[open]'),e=>e.dataset.key))
+ $('catalogs').innerHTML=(s.catalogs||[]).map(c=>{
+ const groups=Object.entries(JSON.parse(c.entries)).map(([stage,items])=>{
+ const key=esc(c.repo+'/'+stage)
+ const links=items.map(n=>'<a style="display:inline-block;margin:4px 10px 4px 0;color:inherit" target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(c.repo)+(n>0?'/pull/':'/issues/')+Math.abs(n)+'">'+(n>0?'PR ':'')+'#'+Math.abs(n)+'</a>').join('')
+ return '<details data-key="'+key+'" '+(opened.has(key)?'open':'')+'><summary>'+esc(stage.toUpperCase())+' · '+items.length+'</summary>'+links+'</details>'
+ }).join('')
+ return '<section><h2>Задачи · '+esc(c.repo)+'</h2><p>'+esc(c.producer)+' · '+time(c.captured)+(s.now-c.captured>=300?' · устарело':'')+'</p>'+groups+'<small>До 150 ссылок на этап. В счётчик очереди могут входить задачи без ссылок. Допуск проверяется отдельно.</small></section>'
  }).join('')
  $('cards').innerHTML=s.nodes.map((n,i)=>{
  const minutes=Math.floor(n.busy_seconds/60)

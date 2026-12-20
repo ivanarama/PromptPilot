@@ -109,6 +109,16 @@ def announce(stop):
             stop.wait(30)
     threading.Thread(target=loop, daemon=True, name="pp-pool-node").start()
 
+    def catalog_loop():
+        from . import pool_catalog
+        while not stop.is_set():
+            try:
+                pool_catalog.sync(client)
+            except Exception as exc:
+                print(f"Pool catalog unavailable ({type(exc).__name__})", flush=True)
+            stop.wait(90)
+    threading.Thread(target=catalog_loop, daemon=True, name="pp-pool-catalog").start()
+
 
 def budget(profile):
     from . import pipeline_insights as pi

@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS fix_recovery (
  PRIMARY KEY(repo,number));
 CREATE TABLE IF NOT EXISTS refill_notice (run_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS refill (repo TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS catalog (
+ repo TEXT PRIMARY KEY, producer TEXT, captured INTEGER, entries TEXT);
 CREATE TABLE IF NOT EXISTS observations (
  repo TEXT PRIMARY KEY, owner TEXT, ticket TEXT, expires INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
  producer TEXT, captured INTEGER DEFAULT 0, queues TEXT DEFAULT '{}', delivery TEXT DEFAULT '',
@@ -108,6 +110,8 @@ class Coordinator:
             if not node or node["name"] != data.get("node") or node["repo"] != data.get("repository"):
                 raise PermissionError
             name = node["name"]
+            if action == "catalog":
+                return self.catalog(db, node, data, now)
             if action in ("observe", "publish", "release"):
                 return self.observe(db, action, node, data, now)
             if action == "hello":
@@ -199,6 +203,32 @@ class Coordinator:
                 and last["status"] == "pending" and last["finished"] is not None
                 and now >= last["finished"] + 30
                 and (len(recent) == 1 or recent[1]["started"] <= last["started"] - interval))
+
+    @staticmethod
+    def catalog(db, node, data, now):
+        # Discovery only. Never expose GitHub bodies, credentials or execution authority.
+        repo = node["repo"]
+        if "entries" in data:
+            entries, captured = data["entries"], data["captured"]
+            require(type(captured) is int and now - 300 < captured <= now + 15)
+            require(isinstance(entries, dict) and entries and set(entries) <= set(STAGES))
+            for items in entries.values():
+                require(isinstance(items, list) and len(items) <= 150 and
+                        all(type(n) is int and 0 < abs(n) < 10**9 for n in items)
+                        and len(set(map(abs, items))) == len(items))
+            changed = db.execute("""INSERT INTO catalog VALUES(?,?,?,?)
+                ON CONFLICT(repo) DO UPDATE SET producer=excluded.producer,
+                captured=excluded.captured,entries=excluded.entries
+                WHERE excluded.captured>catalog.captured""",
+                (repo, node["name"], captured, json.dumps(entries))).rowcount
+            if changed:
+                # A foreground scan also satisfies the background discovery interval.
+                db.execute("INSERT OR IGNORE INTO observations(repo) VALUES(?)", (repo,))
+                db.execute("UPDATE observations SET due=max(due,?) WHERE repo=?", (captured+150, repo))
+        row = db.execute("SELECT * FROM catalog WHERE repo=?", (repo,)).fetchone()
+        if not row or now-row["captured"] >= 900:
+            return {"catalog": None}
+        return {"catalog": {**dict(row), "entries": json.loads(row["entries"])}}
 
     @staticmethod
     def observe(db, action, node, data, now):
@@ -371,6 +401,7 @@ class Coordinator:
                     (now, now-STALE, now, now-86400, n["name"], now-86400)).fetchone()[0]
             return {"now": now, "stale": STALE, "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
                     "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
+                    "catalogs": rows("SELECT * FROM catalog WHERE captured>%d" % (now-900)),
                     "observations": rows("""SELECT repo,producer,captured,queues,scans,skips,owner,expires
                                             FROM observations ORDER BY repo"""),
                     "nodes": nodes,
@@ -480,7 +511,7 @@ def exchange():
     """One node message on SSH stdin. No administrative actions or arbitrary destinations."""
     request = json.loads(sys.stdin.buffer.readline(16385))
     action = request["action"]
-    require(action in ("hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release"))
+    require(action in ("catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release"))
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}", request["token"]))
     with closing(http.client.HTTPConnection("127.0.0.1", 8741, timeout=8)) as connection:
         connection.request("POST", "/v1/" + action, json.dumps(request["data"]),

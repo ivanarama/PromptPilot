@@ -599,3 +599,37 @@ def test_unavailable_merge_does_not_block_fix(hub, monkeypatch, reason):
         low = dict(offer("merge", False), remaining=vector(0), core_reset=100120)
         assert "wait" in request(0, "claim", **low)
     assert "ticket" in request(1, "claim", **offer())
+
+
+def test_shared_discovery_is_advisory_and_monotonic(hub, monkeypatch):
+    server, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    assert request(0, "catalog") == {"catalog": None}
+    ids = {"fix": [-5, 9], "merge": [2975]}
+    request(0, "catalog", captured=99990, entries=ids)
+    old = request(1, "catalog", captured=99989, entries={"fix": [8]})
+    assert old["catalog"]["entries"] == ids
+    assert request(1, "catalog")["catalog"]["producer"] == "first"
+    assert request(1, "observe") == {"wait": 120}
+    other = server.add("other", "sample/else", ["fix"])
+    assert server.call("catalog", other["token"], other)["catalog"] is None
+    assert request(1, "claim", **offer())["ticket"]
+    monkeypatch.setattr(pool.time, "time", lambda: 100890)
+    assert request(0, "catalog")["catalog"] is None
+    assert not request(None, "status")["catalogs"]
+
+
+@pytest.mark.parametrize("bad", [[True], [0], ["body"], [-5, 5], [10**9], list(range(1, 152))])
+def test_shared_catalog_rejects_invalid_entries(hub, monkeypatch, bad):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    with pytest.raises(ValueError):
+        request(0, "catalog", captured=100000, entries={"merge": bad})
+    assert request(1, "catalog")["catalog"] is None
+
+
+def test_catalog_only_contains_bounded_numeric_links():
+    from promptpilot.pool_catalog import entries
+    items = [{"kind": "issue", "number": 9, "body": "private"}]
+    items += [{"kind": "pr", "number": i, "title": "private"} for i in range(10, 210)]
+    assert entries({"fix": {"items": items}}) == {"fix": [-9] + list(range(10, 159))}
