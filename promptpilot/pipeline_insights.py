@@ -2227,12 +2227,24 @@ def _graphql_rate_limit_resource(payload: dict) -> dict:
     }
 
 
+_user_validator = None
+
+
 def _live_rest_core(login: str) -> dict:
-    """Observe a charged REST request. Never log the private /user response."""
+    """Always read live REST headers. Retain only the validated login and validator."""
+    global _user_validator
+    from . import rest_revalidate as rr
     _ensure_github_scan_lease(renew=True)
     try:
+        cmd = [_gh_executable(), "api", "--include", "user"]
+        conditional = rr.enabled()
+        previous = _user_validator if conditional else None
+        if previous and previous[0] == login.casefold():
+            cmd += ["-H", "If-None-Match: " + previous[1]]
+        else:
+            previous = None
         run = subprocess.run(
-            [_gh_executable(), "api", "--include", "user"], capture_output=True,
+            cmd, capture_output=True,
             text=True, timeout=30, encoding="utf-8", errors="strict")
         _ensure_github_scan_lease()
         header, body = run.stdout.replace("\r\n", "\n").split("\n\n", 1)
@@ -2259,9 +2271,15 @@ def _live_rest_core(login: str) -> dict:
             raise ValueError
         if code in ("403", "429") and core["remaining"] == 0:
             return core
+        tag = rr.validator(lines)
+        if (code == "304" and previous and previous[1] == tag
+                and run.returncode in (0, 1) and not body.strip()):
+            return core
         if (code != "200" or run.returncode
                 or json.loads(body)["login"].casefold() != login.casefold()):
             raise ValueError
+        if conditional:
+            _user_validator = (login.casefold(), tag) if tag else None
         return core
     except _GitHubScanLeaseFailure:
         raise
