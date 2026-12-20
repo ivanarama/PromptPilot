@@ -4549,7 +4549,10 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         # ordinary audits, malformed handoffs or unavailable-tool paths.
         integration_provider = None
         if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
-                and execution.get("prepare_review") and command[-2:] == ["next", "review"]
+                and (execution.get("prepare_review") or
+                     (execution.get("standard_integration_review") is True
+                      and command[1:3] == ["-m", "promptpilot.project_pipeline"]))
+                and command[-2:] == ["next", "review"]
                 and preflight == {"action": "fallback",
                                   "reason": "integration/base-sync state requires the full skill"}):
             configured = execution.get("integration_review_provider")
