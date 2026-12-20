@@ -467,3 +467,29 @@ def test_last_budget_wait_is_scoped_expires_and_clears(hub, monkeypatch):
     request(0, "claim", **denied)
     request(0, "claim", **offer())
     assert request(None, "status")["nodes"][0]["budget_wait"] is None
+
+
+@pytest.mark.parametrize("reset,delay", [(100500, 500), (103000, 600), (None, 0), (99999, 0), (200000, 0)])
+def test_negative_quota_hint_is_bounded_and_node_stage_local(hub, monkeypatch, reset, delay):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    args = dict(offer(), core_reset=reset, remaining=vector(0))
+    assert "wait" in request(0, "claim", **args)
+    assert request(1, "check", **offer())["ok"]
+    assert request(0, "check", **offer("merge", False))["ok"]
+    if delay:
+        assert "wait" in request(0, "check", **offer())
+        assert request(None, "status")["nodes"][0]["budget_wait"]["skipped"] == 1
+    monkeypatch.setattr(pool.time, "time", lambda: 100000 + delay)
+    assert request(0, "check", **offer())["ok"]
+    assert "wait" in request(0, "claim", **args)
+
+
+def test_peer_reservation_is_not_cached_as_exhaustion(hub, monkeypatch):
+    _, _, request = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    ticket = request(0, "claim", **offer())["ticket"]
+    request(0, "bind", ticket=ticket, number=3, revision="a"*40)
+    assert "wait" in request(1, "claim", **dict(offer(), remaining=vector(20), core_reset=101000))
+    request(0, "finish", ticket=ticket, status="failed")
+    assert request(1, "check", **offer())["ok"]

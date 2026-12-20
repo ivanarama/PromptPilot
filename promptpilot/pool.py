@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS fix_recovery (
  PRIMARY KEY(repo,number));
 CREATE TABLE IF NOT EXISTS refill_notice (run_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS refill (repo TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS quota_samples (
+ name TEXT, checked INTEGER, stage TEXT, remaining INTEGER, reset INTEGER, PRIMARY KEY(name,checked,stage));
+CREATE TABLE IF NOT EXISTS quota_retry (
+ name TEXT, stage TEXT, retry INTEGER, skipped INTEGER DEFAULT 0, PRIMARY KEY(name,stage));
 CREATE TABLE IF NOT EXISTS budget_wait (
  name TEXT PRIMARY KEY, stage TEXT, resource TEXT, remaining INTEGER, needed INTEGER, checked INTEGER);
 CREATE TABLE IF NOT EXISTS availability (name TEXT PRIMARY KEY, available TEXT);
@@ -239,15 +243,31 @@ class Coordinator:
         elif queue["due"] > now and not (exact and self.retry_selection(db, node, queue, now)):
             return {"wait": "cooldown"}
         if check:
+            # Negative hint only. An admission still requires fresh worker measurements.
+            if db.execute("""UPDATE quota_retry SET skipped=skipped+1
+                             WHERE name=? AND stage=? AND retry>?""",
+                          (node["name"], stage, now)).rowcount:
+                return {"wait": "shared GitHub budget: core"}
             return {"ok": True}
         cost = counts(data["cost"])
         remaining = counts(data["remaining"])
         reserve = counts(data["reserve"])
+        reset = data.get("core_reset")
+        if type(reset) is not int or not now < reset <= now + 3660:
+            reset = None
+        db.execute("DELETE FROM quota_samples WHERE checked<?", (now-86400,))
+        db.execute("INSERT OR REPLACE INTO quota_samples VALUES(?,?,?,?,?)",
+                   (node["name"], now, stage, remaining["core"], reset))
+        db.execute("DELETE FROM quota_retry WHERE name=?", (node["name"],))
         for k in RESOURCES:
             total = sum(json.loads(r["cost"])[k] for r in busy)
             if remaining[k] < total + cost[k] + reserve[k]:
                 db.execute("INSERT OR REPLACE INTO budget_wait VALUES(?,?,?,?,?,?)",
                            (node["name"], stage, k, remaining[k], total + cost[k] + reserve[k], now))
+                # Never cache a denial caused solely by another run's temporary reservation.
+                if k == "core" and remaining[k] < cost[k] + reserve[k] and reset:
+                    db.execute("INSERT INTO quota_retry(name,stage,retry) VALUES(?,?,?)",
+                               (node["name"], stage, min(now + 600, reset)))
                 return {"wait": "shared GitHub budget: " + k}
         attempt, model = data["attempt"], data["model"]
         require(isinstance(attempt, str) and 0 < len(attempt) < 120 and isinstance(model, str) and len(model) <= 160)
@@ -270,8 +290,10 @@ class Coordinator:
             nodes = rows("""SELECT name,repo,stages,seen,models,state,available FROM nodes
                             LEFT JOIN availability USING(name) ORDER BY name""")
             for n in nodes:
-                wait = db.execute("""SELECT stage,resource,remaining,needed,checked FROM budget_wait
-                                     WHERE name=? AND checked>?""", (n["name"], now-180)).fetchone()
+                wait = db.execute("""SELECT stage,resource,remaining,needed,checked,retry,skipped
+                                     FROM budget_wait LEFT JOIN quota_retry USING(name,stage)
+                                     WHERE name=? AND (checked>? OR retry>?)""",
+                                  (n["name"], now-180, now)).fetchone()
                 n["budget_wait"] = dict(wait) if wait else None
                 n["busy_seconds"] = db.execute("""
                     SELECT coalesce(sum(max(0,min(?,CASE WHEN phase='resolved' OR finished IS NULL AND seen<?

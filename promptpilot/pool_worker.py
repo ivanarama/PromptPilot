@@ -117,6 +117,7 @@ def budget(profile):
         raise ValueError("pool requires a costed GitHub budget")
     limits = pi._github_rate_limits(verify_rest_core=policy.get("verify_rest_core", False))
     return {"cost": {k: max(row[k] for row in policy["costs"].values()) for k in RESOURCES},
+            "core_reset": limits["core"]["reset"],
             "remaining": {k: limits[k]["remaining"] for k in RESOURCES},
             "reserve": policy["minimum_remaining"]}
 
