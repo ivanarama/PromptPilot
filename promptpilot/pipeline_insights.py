@@ -1589,6 +1589,9 @@ def _reserve_execution_admission(
             return admission
         policy = _with_shared_budget_floor(policy)
         policy = _budget_policy_for_route(policy, budget_route)
+        if os.environ.get("PP_POOL_CONFIG"):
+            from .pool_worker import adaptive_policy
+            policy = adaptive_policy(policy, queue, budget_route)
         policy = _budget_policy_for_admission_priority(
             policy, effective_priority)
         policy = _with_execution_snapshot_floor(policy)
@@ -2287,7 +2290,7 @@ def _live_rest_core(login: str) -> dict:
         raise _GitHubRateLimitUnavailable("GitHub REST core verification failed") from None
 
 
-def _github_rate_limits(*, verify_rest_core: bool = False) -> dict:
+def _github_rate_limits(*, verify_rest_core: bool = False, measured_core=None) -> dict:
     """Read REST core/search and the authenticated GraphQL budget/identity.
 
     ``GET /rate_limit`` does not spend primary REST quota. The small GraphQL
@@ -2329,6 +2332,10 @@ def _github_rate_limits(*, verify_rest_core: bool = False) -> dict:
             probe = (login, time.monotonic() + 30, live)
             if scanning:
                 lease.core_probe = probe
+        if measured_core is not None:
+            # Compare like-for-like /user headers at both ends of a pool run.
+            # /rate_limit can describe another reset window. Keep admission conservative.
+            measured_core.update(probe[2])
         if probe[2]["remaining"] <= core["remaining"]:
             result["core"] = dict(probe[2])
     if scanning:
@@ -4012,10 +4019,12 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         from .pool_worker import exact_election
         election = exact_election(task, queue)
         if election:
-            execution, remote_exclusions = election
+            pool_execution, remote_exclusions = election
             exclusions = sorted(set(exclusions) | set(remote_exclusions))
             # Two coordinator slots, one local series on each independent machine.
-            replicated, replica_count = True, 2
+            if pool_execution is not None:
+                execution = pool_execution
+                replicated, replica_count = True, 2
     if not isinstance(execution, dict):
         if replicated:
             return {

@@ -170,3 +170,15 @@ def test_windows_docker_desktop_fallback(monkeypatch):
         returncode=0, stdout="windows" if args[2] == "default" else "linux"))
     item = {"number": 1, "head": "a"*40}
     assert env.unavailable({"rules": [dict(item, linux_docker=True)]}, [item]) == {}
+
+
+def test_external_handoff_reserves_only_pinned_revision():
+    rule = {"number": 7, "head": "a"*40, "external_handoff": True}
+    config = {"rules": [rule]}
+    rows = [{"number": n, "head": "a"*40} for n in (7, 8)]
+    assert set(env.unavailable(config, rows)) == {7}
+    rows[0]["head"] = "b"*40
+    assert not env.unavailable(config, rows)
+    rule["external_handoff"] = "yes"
+    with pytest.raises(ValueError):
+        env.unavailable(config, rows)

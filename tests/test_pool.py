@@ -58,6 +58,68 @@ def hub(tmp_path):
     return hub, clients, request
 
 
+@pytest.mark.parametrize("scheduled,expected", [(True, []), (False, ["fix"])])
+def test_schedule_only_heartbeat(monkeypatch, scheduled, expected):
+    from types import SimpleNamespace
+    from promptpilot import db
+
+    calls, wakes = [], []
+    stop = threading.Event()
+    def hello(action, **data):
+        assert action == "hello"
+        calls.append(data["available"])
+        stop.set()
+        return {"wake": ["fix"]}
+
+    client = SimpleNamespace(config={"repository": REPO, "scheduled_only": scheduled}, call=hello)
+    monkeypatch.setattr(pool_worker.Client, "local", lambda: client)
+    monkeypatch.setattr(db, "list_series", lambda: [dict(id=3, paused=False, ended=False,
+                                                        next_status="pending", next_task_id=8)])
+    monkeypatch.setattr(db, "get_task", lambda _: object())
+    monkeypatch.setattr(db, "is_paused", lambda: False)
+    monkeypatch.setattr(db, "request_pipeline_series_wake", wakes.append)
+    monkeypatch.setattr(pi, "_matching_queue", lambda _: ("test", {"repository": REPO}, {"id": "fix"}))
+    monkeypatch.setattr(threading, "Thread", lambda target, **kw: SimpleNamespace(start=target))
+    pool_worker.announce(stop)
+    assert calls == [expected]
+    assert wakes == ([] if scheduled else [3])
+
+
+def test_dispatch_idle(hub, monkeypatch):
+    _, _, req = hub
+    now = int(pool.time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    for name in ("first", "second"):
+        req(None, "assign", node=name, stages=["review", "merge"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=30, enabled=True)
+
+    def hello(n=0):
+        return req(n, "hello", available=["review", "merge"])["wake"]
+
+    req(0, "catalog", captured=now, entries={"review": [2, 3]})
+    assert not hello()
+    req(None, "idle-dispatch", repo=REPO, enabled=True)
+    assert not req(0, "hello", available=["review"], paused=True)["wake"]
+    assert hello() == ["review"]
+    assert not hello(1)
+    t = req(0, "claim", **offer("review", False))["ticket"]
+    now += 200
+    req(1, "catalog", captured=now, entries={"review": [3], "merge": [1]})
+    assert not hello(1)
+    req(0, "finish", ticket=t, status="completed")
+    now += 1
+    req(1, "catalog", captured=now, entries={"review": [3, 2]})
+    assert not hello()
+    now += 301
+    assert not hello()
+    req(1, "catalog", captured=now, entries={"review": [3], "merge": [1]})
+    assert hello(1) == ["merge"]
+    now += 301
+    assert not hello()
+    req(1, "catalog", captured=now, entries={"review": [3]})
+    assert hello() == ["review"]
+
+
 def merge_facts():
     return {"number": 2767, "intent": 123, "from": "a"*40, "base": "b"*40, "to": "c"*40, "tree": "d"*40}
 
@@ -743,3 +805,137 @@ def test_launcher_reload_finishes_worker_before_handoff(isolated_db, monkeypatch
         worker.run_worker()
     assert reload.value.code == 75
     assert isolated_db.worker_runtime_status()["state"] != "online"
+
+
+@pytest.mark.parametrize("first", ["fix", "review"])
+def test_signed_review_concurrent_fix(hub, first):
+    _, _, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    review = dict(offer("review", False), signed_review=True)
+    one, two = ((0, offer()), (1, review)) if first == "fix" else ((1, review), (0, offer()))
+    ticket = req(one[0], "claim", **one[1])["ticket"]
+    assert "wait" in req(two[0], "claim", **two[1])
+    req(one[0], "bind", ticket=ticket, number=10, revision="a"*40)
+    reply = req(two[0], "claim", **two[1])
+    assert reply["excluded"] == [10]
+    if first == "fix":
+        assert not req(1, "bind", ticket=reply["ticket"], exclusive=True)["ok"]
+    with pytest.raises(sqlite3.IntegrityError):
+        req(two[0], "bind", ticket=reply["ticket"], number=10, revision="b"*40)
+    assert req(two[0], "bind", ticket=reply["ticket"], number=11, revision="b"*40)["ok"]
+    assert "wait" in req(2, "claim", **offer("merge"))
+
+
+def test_signed_review_worker_verifies_lease_and_exclusive_fallback(hub, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import time
+    _, clients, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    monkeypatch.setenv("PP_PIPELINE_LEASE_KEY_FILE", str(tmp_path / "key"))
+    client = SimpleNamespace(config=clients[1], call=lambda action, **kw: req(1, action, **kw))
+    for fallback in (False, True):
+        reply = req(1, "claim", **offer("review", False), signed_review=True)
+        attempt = pool_worker.Attempt(client, reply, "review", None)
+        try:
+            target = dict(stage="review", number=42, head="a"*40)
+            lease = pp.encode_signed_lease(dict(target, version=1, repository=REPO,
+                        completion_gate="target-v1", expires_at=int(time.time())+3600))
+            preflight = dict(action="audit", target=dict(target, number=43), lease=lease)
+            route = dict(queue_id="review", mode="tool", preflight=preflight)
+            assert not attempt.confirm(None, route)
+            preflight["target"] = target
+            if fallback:
+                preflight["action"] = "fallback"
+            assert attempt.confirm(None, route)
+            assert req(0, "check", **offer()).get("ok", False) == (not fallback)
+            req(1, "finish", ticket=reply["ticket"], status="completed")
+        finally:
+            attempt.close(None, False)
+
+def test_control_profile_round_trip(hub):
+    _, _, req = hub
+    info = dict(profiles={"fast": "FIX low", "full": "FIX high"}, active="fast", secret="no")
+    req(0, "hello", fleet=info)
+    assert "secret" not in req(None, "status")["nodes"][0]["fleet"]
+    with pytest.raises(ValueError):
+        req(None, "profile", node="first", name="other")
+    with pytest.raises(PermissionError):
+        req(0, "profile", name="full")
+    req(None, "profile", node="first", name="full")
+    assert req(0, "hello", fleet=info)["profile"] == "full"
+    assert "profile" not in req(1, "hello", fleet=info)
+    assert "profile" not in req(0, "hello", fleet=dict(info, active="full"))
+
+
+def test_control_endpoint_scoped(hub):
+    import http.client
+    import secrets
+    server, _, _ = hub
+    key = secrets.token_urlsafe(32)
+    server.key.with_name("control.key").write_text(key)
+    with pool.ThreadingHTTPServer(("127.0.0.1", 0), pool.Handler) as httpd:
+        httpd.pool, httpd.control = server, True
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            for action, token, expected in [("status", key, 200), ("status", server.key.read_text(), 403),
+                                            ("resolve", key, 403), ("team-link", key, 403), ("hello", key, 403)]:
+                conn = http.client.HTTPConnection(*httpd.server_address)
+                conn.request("POST", "/v1/"+action, "{}", {"Authorization": "Bearer "+token})
+                assert conn.getresponse().status == expected
+                conn.close()
+        finally:
+            httpd.shutdown()
+
+
+def test_usage_window_is_selected_by_duration(tmp_path):
+    from datetime import datetime
+    import time
+    now = int(time.time())
+    root = tmp_path / datetime.fromtimestamp(now).strftime("%Y/%m/%d")
+    root.mkdir(parents=True)
+    event = {"type": "event_msg", "timestamp": datetime.fromtimestamp(now).isoformat(),
+             "payload": {"type": "token_count", "rate_limits": {"limit_id": "codex", "primary":
+                         {"used_percent": 17, "window_minutes": 10080, "resets_at": now+1200}}}}
+    (root / "rollout-sample.jsonl").write_text(json.dumps(event))
+    result = pool_worker.codex_windows(tmp_path, now)
+    assert result == {"10080": [17, now+1200, now]}
+    assert pool.fleet_info(result, now+1200)["limits"] == {}
+
+@pytest.mark.parametrize("stamp,allowed", [
+    ("2026-12-21T22:59:59+00:00", False),
+    ("2026-12-21T23:00:00+00:00", True),
+    ("2026-12-22T06:59:59+00:00", True),
+    ("2026-12-22T07:00:00+00:00", False),
+    ("2026-07-21T22:00:00+00:00", True),
+    ("2026-07-22T06:00:00+00:00", False),
+])
+def test_belgrade_window(hub, monkeypatch, stamp, allowed):
+    from datetime import datetime
+    coordinator, _, req = hub
+    now = datetime.fromisoformat(stamp).timestamp()
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    coordinator.hours["first"] = dict(start=0, end=8, zone="Europe/Belgrade")
+    req(0, "hello", available=["fix"])
+    first, second = req(None, "status")["nodes"][:2]
+    assert first["outside"] is not allowed
+    assert not second["outside"]
+    assert first["available"] == ("fix" if allowed else "")
+    if not allowed:
+        for action in ("check", "claim"):
+            assert req(0, action, stage="fix")["wait"] == "outside working hours"
+
+
+def test_balance_uses_local_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(pool_worker, "_limit_cache", {})
+    calls = []
+    def measure(path):
+        calls.append(path)
+        return {"300": [92, int(pool.time.time())+600, int(pool.time.time())]}
+    monkeypatch.setattr(pool_worker, "account_windows", measure)
+    config = dict(quota_cli=str(tmp_path/"cli"), usage_home=str(tmp_path), share_limits=True, quota_balance=True)
+    for _ in range(2):
+        info = pool_worker.fleet_snapshot(config)
+        assert info["balance"] and info["300"][0] == 92
+    assert len(calls) == 1

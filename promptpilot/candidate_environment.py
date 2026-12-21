@@ -92,8 +92,8 @@ def unavailable(config, candidates, *, queue=None):
 
     for rule in config["rules"]:
         if (not isinstance(rule, dict) or type(rule.get("number")) is not int or rule["number"] <= 0
-                or set(rule) - {"number", "head", "host", "git_tree", "linux_docker", "go_version"}
-                or not ({"host", "git_tree", "linux_docker", "go_version"} & rule.keys())):
+                or set(rule) - {"number", "head", "host", "git_tree", "linux_docker", "go_version", "external_handoff"}
+                or not ({"host", "git_tree", "linux_docker", "go_version", "external_handoff"} & rule.keys())):
             raise ValueError("invalid environment rule")
         number, head = rule["number"], _sha(rule.get("head"))
         if "host" in rule and (not isinstance(rule["host"], str)
@@ -108,9 +108,14 @@ def unavailable(config, candidates, *, queue=None):
         if "go_version" in rule and (not isinstance(rule["go_version"], str)
                                      or not re.fullmatch(r"1\.[0-9]{1,3}\.[0-9]{1,3}", rule["go_version"])):
             raise ValueError("expected Go version 1.x.y")
+        if "external_handoff" in rule and rule["external_handoff"] is not True:
+            raise ValueError("invalid external handoff flag")
         if number not in current or _sha(current[number]) != head:
             continue
 
+        if rule.get("external_handoff"):
+            blocked.setdefault(number, []).append("reserved for another FIX installation")
+            continue
         missing = []
         if "host" in rule and rule["host"] != host:
             missing.append(rule["host"])

@@ -13,6 +13,7 @@ classifiers = [
     "Environment :: Console",
 ]
 dependencies = [
+    "tzdata; sys_platform == 'win32'",
     "fastapi>=0.115",
     "python-multipart>=0.0.9",  # multipart-формы: /api/upload (вложения к задачам)
     "uvicorn[standard]>=0.34",
@@ -35,6 +36,7 @@ dev = [
 
 [project.scripts]
 pp = "promptpilot.entrypoint:main"
+pp-team = "promptpilot.team_worker:main"
 promptpilot = "promptpilot.entrypoint:main"
 
 [build-system]

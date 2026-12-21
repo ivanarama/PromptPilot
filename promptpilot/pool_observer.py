@@ -52,7 +52,7 @@ def reserve(key, profile):
     if "ticket" not in reply:
         return min(120, max(5, int(reply["wait"])))
     ticket = reply["ticket"]
-    mark = delivery(profile, settings.get("hook_id"))
+    mark = "" if reply.get("events") else delivery(profile, settings.get("hook_id"))
     if mark and mark == reply.get("delivery") and 0 <= reply["age"] < 240:
         result = client.call("release", ticket=ticket, unchanged=True)
         return min(120, max(5, int(result["wait"])))

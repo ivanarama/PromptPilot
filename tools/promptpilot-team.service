@@ -1,0 +1,32 @@
+[Unit]
+Description=PromptPilot external team API (WireGuard only)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=orangepi
+Group=orangepi
+UMask=0077
+StateDirectory=promptpilot-team
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -B /opt/promptpilot-team/pool_team.py --wireguard --data /var/lib/promptpilot-team/team.sqlite
+Restart=on-failure
+RestartSec=20
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=10.0.0.1/32
+MemoryMax=96M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

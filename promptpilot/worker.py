@@ -3055,6 +3055,11 @@ def run_worker():
                 break
             os.execv(sys.executable, [sys.executable, "-m", "promptpilot", "worker"])
 
+        if os.environ.get("PP_POOL_CONFIG"):
+            from .pool_worker import outside_hours
+            if outside_hours():
+                time.sleep(POLL_INTERVAL)
+                continue
         if (db.is_paused()
                 or _occupied_worker_slots(in_flight, stuck_recoveries) >= CONCURRENCY):
             time.sleep(POLL_INTERVAL)
