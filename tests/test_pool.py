@@ -778,3 +778,51 @@ def test_launcher_reload_finishes_worker_before_handoff(isolated_db, monkeypatch
         worker.run_worker()
     assert reload.value.code == 75
     assert isolated_db.worker_runtime_status()["state"] != "online"
+
+
+@pytest.mark.parametrize("first", ["fix", "review"])
+def test_signed_review_concurrent_fix(hub, first):
+    _, _, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    review = dict(offer("review", False), signed_review=True)
+    one, two = ((0, offer()), (1, review)) if first == "fix" else ((1, review), (0, offer()))
+    ticket = req(one[0], "claim", **one[1])["ticket"]
+    assert "wait" in req(two[0], "claim", **two[1])
+    req(one[0], "bind", ticket=ticket, number=10, revision="a"*40)
+    reply = req(two[0], "claim", **two[1])
+    assert reply["excluded"] == [10]
+    if first == "fix":
+        assert not req(1, "bind", ticket=reply["ticket"], exclusive=True)["ok"]
+    with pytest.raises(sqlite3.IntegrityError):
+        req(two[0], "bind", ticket=reply["ticket"], number=10, revision="b"*40)
+    assert req(two[0], "bind", ticket=reply["ticket"], number=11, revision="b"*40)["ok"]
+    assert "wait" in req(2, "claim", **offer("merge"))
+
+
+def test_signed_review_worker_verifies_lease_and_exclusive_fallback(hub, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import time
+    _, clients, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    monkeypatch.setenv("PP_PIPELINE_LEASE_KEY_FILE", str(tmp_path / "key"))
+    client = SimpleNamespace(config=clients[1], call=lambda action, **kw: req(1, action, **kw))
+    for fallback in (False, True):
+        reply = req(1, "claim", **offer("review", False), signed_review=True)
+        attempt = pool_worker.Attempt(client, reply, "review", None)
+        try:
+            target = dict(stage="review", number=42, head="a"*40)
+            lease = pp.encode_signed_lease(dict(target, version=1, repository=REPO,
+                        completion_gate="target-v1", expires_at=int(time.time())+3600))
+            preflight = dict(action="audit", target=dict(target, number=43), lease=lease)
+            route = dict(queue_id="review", mode="tool", preflight=preflight)
+            assert not attempt.confirm(None, route)
+            preflight["target"] = target
+            if fallback:
+                preflight["action"] = "fallback"
+            assert attempt.confirm(None, route)
+            assert req(0, "check", **offer()).get("ok", False) == (not fallback)
+            req(1, "finish", ticket=reply["ticket"], status="completed")
+        finally:
+            attempt.close(None, False)

@@ -4012,10 +4012,12 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         from .pool_worker import exact_election
         election = exact_election(task, queue)
         if election:
-            execution, remote_exclusions = election
+            pool_execution, remote_exclusions = election
             exclusions = sorted(set(exclusions) | set(remote_exclusions))
             # Two coordinator slots, one local series on each independent machine.
-            replicated, replica_count = True, 2
+            if pool_execution is not None:
+                execution = pool_execution
+                replicated, replica_count = True, 2
     if not isinstance(execution, dict):
         if replicated:
             return {

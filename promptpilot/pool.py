@@ -249,6 +249,13 @@ class Coordinator:
                 return {"ok": True}
             if action == "bind":
                 require(run["phase"] == "selecting" and run["exact"])
+                if data.get("exclusive") is True:
+                    require(run["stage"] == "review")
+                    if db.execute("SELECT 1 FROM runs WHERE repo=? AND id<>? AND finished IS NULL",
+                                  (run["repo"], rid)).fetchone():
+                        return {"ok": False}
+                    db.execute("UPDATE runs SET phase='running',exact=0,seen=? WHERE id=?", (now, rid))
+                    return {"ok": True}
                 number, revision = data["number"], data["revision"]
                 require(type(number) is int and 0 < number < 2**63 and
                         re.fullmatch(r"[a-f0-9]{40}([a-f0-9]{24})?", revision))
@@ -398,7 +405,7 @@ class Coordinator:
         if last["stage"] == "fix" and not (last["exact"] and last["number"]):
             return
         active = last["finished"] is None
-        if active and last["stage"] != "fix":
+        if active and not (last["exact"] and last["number"]):
             return
         if not active and (last["status"] != "completed" or last["result"] != "ГОТОВО"):
             return
@@ -421,7 +428,8 @@ class Coordinator:
         queue = db.execute("SELECT * FROM queue WHERE repo=? AND stage=?", (repo, stage)).fetchone()
         if not queue["enabled"]:
             return {"wait": "central pause"}
-        exact = stage == "fix" and data.get("exact") is True
+        exact = ((stage == "fix" and data.get("exact") is True)
+                 or (stage == "review" and data.get("signed_review") is True))
         recovery = (db.execute("SELECT number,node FROM fix_recovery WHERE repo=?", (repo,)).fetchall()
                     if stage == "fix" else [])
         if recovery and not exact:
@@ -433,7 +441,7 @@ class Coordinator:
         # A scheduled FIX can race a queued MERGE even without a refill
         # notification. Preserve one parallel slot only for FIX work that
         # already started before the request. Never preempt a running task.
-        if stage == "fix" and not recovery:
+        if (stage == "fix" or (stage == "review" and exact and peers)) and not recovery:
             waiting = db.execute("""SELECT r.queued FROM requests r JOIN queue q USING(repo,stage)
                 WHERE r.repo=? AND r.stage='merge' AND q.enabled AND q.due<=?
                 AND EXISTS (SELECT 1 FROM nodes n JOIN availability a USING(name)
@@ -448,11 +456,11 @@ class Coordinator:
             if waiting and (not peers or waiting["queued"] <= peers[0]["started"]):
                 return {"wait": "queued MERGE has priority"}
         if peers:
-            # A whole-stage skill can touch any item. Only signed exact FIX work may overlap.
-            if (not exact or len(peers) >= 2 or any(not r["exact"] or r["phase"] != "running"
+            # A whole-stage skill can touch any item. Only bound FIX and signed REVIEW work may overlap.
+            if (not exact or len(peers) >= 2 or any(not r["exact"] or not r["number"] or r["phase"] != "running"
                                                     or r["seen"] < now - STALE for r in peers)):
                 return {"wait": "repository busy"}
-        elif queue["due"] > now and not (exact and self.retry_selection(db, node, queue, now)):
+        elif queue["due"] > now and not (stage == "fix" and exact and self.retry_selection(db, node, queue, now)):
             return {"wait": "cooldown"}
         if check:
             # Negative hint only. An admission still requires fresh worker measurements.

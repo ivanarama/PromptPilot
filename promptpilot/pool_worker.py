@@ -176,6 +176,9 @@ def acquire(task):
     if fix and (not Path(fix).is_absolute() or not Path(fix).is_file() or queue.get("execution")):
         return None, "invalid exact FIX configuration"
     params = {"stage": stage, "exact": bool(fix)}
+    review = stage == "review" and client.config.get("signed_review") is True and review_tool(queue)
+    if review:
+        params["signed_review"] = True
     check = client.call("check", **params)
     if not check.get("ok"):
         return None, check.get("wait", "not admitted")
@@ -186,7 +189,7 @@ def acquire(task):
                         model=f"{task.model or task.provider} {task.effort or ''}".strip(), **budget(profile))
     if "ticket" not in reply:
         return None, reply.get("wait", "not admitted")
-    if reply["exact"] != bool(fix):
+    if reply["exact"] and not (fix or review) or (fix and not reply["exact"]):
         raise RuntimeError("Unexpected pool assignment")
     return Attempt(client, reply, stage, fix), None
 
@@ -197,6 +200,7 @@ class Attempt:
         self.ticket = reply["ticket"]
         self.sharing = stage == "merge" and client.config.get("merge_watch") is True
         self.merge_hint = reply.get("merge_hint") if self.sharing else None
+        self.review = stage == "review" and reply.get("exact") is True
         self.excluded = reply["excluded"]
         self.allowed = None
         self.stop = threading.Event()
@@ -215,6 +219,22 @@ class Attempt:
     def confirm(self, task, route):
         if route.get("queue_id") != self.stage:
             return False
+        if self.review:
+            preflight = route.get("preflight") or {}
+            if preflight.get("action") != "audit":
+                # Escalation and integration skills may re-elect. Require sole ownership.
+                return self.client.call("bind", ticket=self.ticket, exclusive=True)["ok"]
+            from .project_pipeline import decode_signed_lease
+            lease = decode_signed_lease(preflight["lease"])
+            target = preflight.get("target") or {}
+            number, head = target.get("number"), target.get("head")
+            if (route.get("mode") != "tool" or target.get("stage") != "review"
+                    or lease.get("stage") != "review" or lease.get("completion_gate") != "target-v1"
+                    or lease.get("repository", "").lower() != self.client.config["repository"]
+                    or number in self.excluded or number != lease.get("number")
+                    or not head or head != lease.get("head") or lease.get("expires_at", 0) <= time.time()):
+                return False
+            return self.client.call("bind", ticket=self.ticket, number=number, revision=head)["ok"]
         if not self.fix:
             return self.client.call("beat", ticket=self.ticket)["ok"]
         reservation = route.get("pipeline_target_reservation") or {}
@@ -256,8 +276,22 @@ def deliver_finish(client, ticket, status, result):
                 raise
 
 
+def review_tool(queue):
+    execution = queue.get("execution") or {}
+    command = execution.get("command") or []
+    return (execution.get("mode") == "tool" and execution.get("stage") == "review"
+            and not any(execution.get(k) for k in ("prompt", "prepare_review", "review_routing_protocol"))
+            and command[1:4] == ["-m", "promptpilot.project_pipeline", "--config"]
+            and command[5:] == ["next", "review"])
+
+
 def exact_election(task, queue):
     attempt = current.get()
+    if getattr(attempt, "review", False):
+        if queue["id"] != "review" or not review_tool(queue):
+            raise RuntimeError("pool REVIEW changed during admission")
+        # REVIEW uses its signed target-v1 lease, without local replica reservations.
+        return None, attempt.excluded
     if not attempt or not attempt.fix:
         return None
     if queue["id"] != "fix" or queue.get("execution") or task.machine or task.detached:
