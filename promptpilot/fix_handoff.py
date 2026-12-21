@@ -231,7 +231,8 @@ def gate(gh, config: dict, lease_value: str, *, config_path=None,
     if consumer_digest(config, lease["health_checkout"]) != lease["consumer_sha256"]:
         raise pp.PipelineError("paired FIX consumer changed")
     health = pp.run_health(config, config_path=config_path,
-                           working_dir=lease["health_checkout"])
+                           working_dir=lease["health_checkout"],
+                           **({"verify_only": True} if config.get("verify_base_at_fallback") else {}))
     if (config.get("parallel_fix_enabled") is not True
             or config.get("repository") != lease["repository"]
             or pp.digest(config) != lease["config_sha256"]):

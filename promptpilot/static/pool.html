@@ -129,6 +129,9 @@ function overview(s){
   const profiles=Object.keys(f.profiles||{})
   box.innerHTML=(r?'<p>В работе '+Math.floor((s.now-r.started)/60)+' мин · '+esc(r.model)+'</p>':'')+
    '<p><small>'+esc(n.repo)+' · '+(n.seen?Math.max(0,Math.floor((s.now-n.seen)/60))+' мин назад':'нет связи')+'</small></p>'+
+   (f.disk_floor?'<p class="'+(f.disk_mib<f.disk_floor?'bad':'')+'"><b>Диск · '+
+    (f.disk_mib<0?'нет замера':(f.disk_mib/1024).toFixed(1)+' ГиБ свободно')+'</b>'+
+    (f.disk_mib<f.disk_floor?' · FIX, REVIEW и MERGE ждут '+f.disk_floor/1024+' ГиБ':'')+'</p>':'')+
    (n.hours?'<p><b>'+String(n.hours.start).padStart(2,'0')+':00 – '+String(n.hours.end).padStart(2,'0')+':00</b> · '+esc(n.hours.zone)+'</p>':'')+
    '<p><b>Codex</b> · '+(f.scheduled?'По расписанию':f.balance?'Автобаланс':'Обычный режим')+'</p>'+windows+
    '<p><b>Готово '+sum(n,'done')+'</b> · попыток '+sum(n,'total')+' · ошибок '+sum(n,'errors')+'</p><div class="bars">'+bars.map(h=>'<i title="Готово '+h.done+' из '+h.total+'" style="height:'+100*h.total/peak+'%"><em style="height:'+100*h.done/(h.total||1)+'%"></em></i>').join('')+'</div><small>7 суток · зелёным отмечены готовые</small>'+
@@ -187,6 +190,7 @@ function activity(s,n,live){
  const runs=s.runs.filter(r=>!r.finished&&r.repo===n.repo), own=runs.find(r=>r.node===n.name)
  if(!live)return 'Нет связи с исполнителем'
  if(own)return s.now-own.seen>s.stale?'Нет подтверждения выполнения':own.stage.toUpperCase()+(own.number?' #'+own.number:own.phase==='selecting'?' · выбор задачи':' · выполняется')
+ if(n.fleet?.disk_mib<n.fleet?.disk_floor)return 'Недостаточно места или диск недоступен'
  if(n.outside)return 'Вне рабочего времени'
  if(n.state==='paused')return 'Локальная пауза'
  const assigned=n.stages.split(',').filter(Boolean)

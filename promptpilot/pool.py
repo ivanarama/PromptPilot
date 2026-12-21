@@ -128,7 +128,11 @@ def fleet_info(raw, now):
             if (all(type(x) is int for x in sample) and 0 <= used <= 100
                     and now-86400 <= at <= now+60 and now < reset <= now+int(key)*60+120):
                 limits[key] = sample
-    return dict(profiles=profiles, active=raw.get("active") if raw.get("active") in profiles else None,
+    disk = {}
+    free, floor = raw.get("disk_mib"), raw.get("disk_floor")
+    if type(free) is int and -1 <= free < 2**50 and type(floor) is int and 0 < floor < 2**40:
+        disk = {"disk_mib": free, "disk_floor": floor}
+    return dict(**disk, profiles=profiles, active=raw.get("active") if raw.get("active") in profiles else None,
                 scheduled=raw.get("scheduled") is True, limits=limits, balance=raw.get("balance") is True)
 
 

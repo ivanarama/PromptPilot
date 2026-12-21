@@ -83,3 +83,31 @@ def test_reads_only_for_signed_onebase_pr(repository, stage, enabled):
             assert rendered[key] == [sys.executable, "-m", "promptpilot.fix_reads", kind, "42"]
         else:
             assert key not in rendered
+
+
+def test_second_review_keeps_full_history_and_uses_current_head(monkeypatch):
+    from promptpilot import project_pipeline as pp
+    head = 'a'*40
+    edges = []
+    def add(kind, **data):
+        edges.append(dict(cursor=str(len(edges)), node=dict(__typename=kind, **data)))
+    def comment(body):
+        add("IssueComment", id=str(len(edges)), author=dict(login="ivanarama"), lastEditedAt=None,
+            fullDatabaseId=str(len(edges)), body=body)
+    add("PullRequestCommit", id="old", commit=dict(oid='b'*40))
+    comment("first round")
+    add("PullRequestCommit", id="new", commit=dict(oid=head))
+    comment("prior FIX report")
+    add("UnlabeledEvent")
+    timeline = dict(headRefOid=head, edges=edges, labelsComplete=True, updatedAt="t")
+    epoch = pp.epoch(timeline, "ivanarama")["hash"]
+    comment(f"Reviewed-SHA: {head}\nOutcome-Label: changes-requested\n<!-- pp:review pp:tail=0 -->")
+    comment(f"<!-- pp:review-claim {head} review-comment=5 epoch-sha256={epoch} -->")
+    add("LabeledEvent")
+    comment(f"<!-- pp:head-reviewed {head} review-comment=5 claim=6 epoch-sha256={epoch} -->")
+    monkeypatch.setattr(fix_reads, "stable_timeline", lambda *_: timeline)
+    out = fix_reads.read(Reader(), 42, "timeline")
+    assert out["current_epoch"]["completion"]["review_id"] == 5
+    assert len(out["timeline"]["edges"]) == 9 and not out["mutation_authorized"]
+    add("CommentDeletedEvent")
+    assert "epoch_error" in fix_reads.read(Reader(), 42, "timeline")

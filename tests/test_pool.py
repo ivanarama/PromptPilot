@@ -939,3 +939,38 @@ def test_balance_uses_local_cache(monkeypatch, tmp_path):
         info = pool_worker.fleet_snapshot(config)
         assert info["balance"] and info["300"][0] == 92
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("stage", ["fix", "merge", "review"])
+def test_disk_floor_blocks_before_budget_or_claim(monkeypatch, stage):
+    import shutil
+    from types import SimpleNamespace
+    monkeypatch.setattr(pool_worker.Client, "local", lambda: SimpleNamespace(config={"repository": REPO}))
+    monkeypatch.setattr(pi, "_matching_queue", lambda _: ("test", {"repository": REPO}, {"id": stage}))
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=10*1024**3-1))
+    attempt, reason = pool_worker.acquire(SimpleNamespace(working_dir=None))
+    assert attempt is None and "disk space 10239 MiB" in reason
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=10*1024**3))
+    assert pool_worker.disk_snapshot()["disk_mib"] == 10240
+
+
+def test_unreadable_disk_does_not_hide_heartbeat(monkeypatch):
+    import shutil
+    def failed(path):
+        raise OSError()
+    monkeypatch.setattr(shutil, "disk_usage", failed)
+    assert pool.fleet_info(pool_worker.disk_snapshot(), 0)["disk_mib"] == -1
+
+
+def test_pool_scratch_local_only(tmp_path, monkeypatch):
+    import tempfile
+    import os
+    monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
+    for key in ("TEMP", "TMP", "TMPDIR"):
+        monkeypatch.setenv(key, "old")
+    with pytest.raises(ValueError):
+        pool_worker.configure_scratch({"scratch_dir": "relative"})
+    path = str(tmp_path.resolve())
+    pool_worker.configure_scratch({"scratch_dir": path})
+    assert tempfile.gettempdir() == path
+    assert all(os.environ[key] == path for key in ("TEMP", "TMP", "TMPDIR"))

@@ -419,3 +419,18 @@ def test_signed_lifetime_cannot_exceed_the_unchanged_configuration(
     code, result = _cli(monkeypatch, capsys, tmp_path, *command, '--lease', forged)
     assert code == 2 and 'lifetime contradicts configuration' in result['error']
     assert 'ownership_lease' not in result
+
+
+def test_signed_fix_uses_readonly_base_for_both_gates(isolated_db, monkeypatch, tmp_path):
+    candidate = {"stage": "review", "number": 10, "head": HEAD_A}
+    health = _setup_handoff(isolated_db, monkeypatch, tmp_path, [candidate])
+    config = dict(CONFIG, sync_base_before_health=True, verify_base_at_fallback=True)
+    admission = pipelinectl.next_fix(None, config)["handoff"]
+    calls = []
+    def run_health(config, **kwargs):
+        calls.append(kwargs)
+        return health
+    monkeypatch.setattr(pipelinectl, "run_health", run_health)
+    gate = fix_handoff.gate(None, config, admission["lease"])
+    fix_handoff.gate(None, config, gate["ownership_lease"], ownership_only=True)
+    assert len(calls) == 2 and all(call["verify_only"] for call in calls)
