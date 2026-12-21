@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import sys
 import time
@@ -109,6 +110,30 @@ def in_hours(window, now):
     require(type(start) is int and type(end) is int and 0 <= start < 24 and 0 <= end <= 24 and start != end)
     hour = datetime.fromtimestamp(now, ZoneInfo(window["zone"])).hour
     return start <= hour < end if start < end else hour >= start or hour < end
+
+
+def coordinator_resources(directory, logs=Path("/var/log"), meminfo=Path("/proc/meminfo")):
+    """Report capacity only, without disclosing paths or reading any log content."""
+    result = {}
+    for key, path in (("disk", directory), ("logs", logs)):
+        try:
+            if key == "logs" and (os.name != "posix" or path.stat().st_dev == directory.stat().st_dev):
+                continue
+            usage = shutil.disk_usage(path)
+            result[key] = {"total": usage.total, "available": usage.free}
+        except OSError:
+            result[key] = None
+    if sys.platform.startswith("linux"):
+        try:
+            fields = {}
+            for line in meminfo.read_text(encoding="ascii").splitlines():
+                name, _, data = line.partition(":")
+                if name in ("MemTotal", "MemAvailable"):
+                    fields[name] = int(data.split()[0]) * 1024
+            result["ram"] = {"total": fields["MemTotal"], "available": fields["MemAvailable"]}
+        except (OSError, ValueError, KeyError, IndexError):
+            result["ram"] = None
+    return result
 
 
 def fleet_info(raw, now):
@@ -659,7 +684,8 @@ class Coordinator:
                         THEN seen ELSE coalesce(finished,?) END)-max(started,?))),0)
                     FROM runs WHERE node=? AND (finished IS NULL OR finished>?)""",
                     (now, now-STALE, now, now-86400, n["name"], now-86400)).fetchone()[0]
-            return {"now": now, "stale": STALE, "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
+            return {"now": now, "stale": STALE, "resources": coordinator_resources(self.db.parent),
+                    "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
                     "team_enabled": self.team is not None,
                     "github": pool_meter.overview(now),
                     "quota": rows("""SELECT name,stage,remaining,checked,reset FROM quota_samples

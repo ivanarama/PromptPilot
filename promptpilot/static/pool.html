@@ -34,6 +34,9 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 #key{width:100%;margin:14px 0}#login button{width:100%}.remote #team :is(details,button,#tfeeds),.remote #links,.remote #recoveryPanel{display:none}
 .remote #team .private,.remote #team #toffer{display:none}
 @media(max-width:700px){body{padding:12px}#metrics{grid-template-columns:1fr 1fr;gap:8px}article,section{padding:14px}h1{font-size:23px}header{font-size:12px}td{white-space:normal;min-width:94px}td:last-child{min-width:135px}#stamp{font-size:11px}}
+#resources{display:flex;flex-wrap:wrap;gap:5px 18px;font-size:13px;align-items:center;margin:0 0 12px}
+#alerts:not(:empty){padding:12px 16px;border:1px solid #edb69b;background:#fff2e7;color:#84360f;border-radius:10px;margin:8px 0 16px;overflow-wrap:anywhere}
+#alerts div+div{margin-top:6px}
 </style>
 <header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
 
@@ -42,6 +45,7 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 <p id="error" role="alert"></p>
 <main hidden id="panel">
 <div class="line"><h1 id="title">Обзор конвейера</h1><div class="line"><select id="scope" aria-label="Проект"></select> <select aria-label="Период" id="period"><option value="1">24 часа</option><option value="7">7 дней</option></select> <button class="subtle" id="refresh">Обновить</button> <button class="subtle" id="logout">Выйти</button></div></div>
+<div id="resources"></div><div id="alerts" role="alert" aria-live="polite"></div>
 <nav id="nav"></nav><div id="metrics"></div>
 <div class="line"><h2 id="devices">Устройства</h2></div>
 <div id="cards"></div><div id="observations"></div>
@@ -208,11 +212,33 @@ function activity(s,n,live){
  if(!runs.length&&ready.every(q=>q.due>s.now))return 'Интервал до '+new Date(Math.min(...ready.map(q=>q.due))*1000).toLocaleTimeString('ru-RU')
  return ready.some(q=>q.queued)?'Запрошен запуск':'Ожидание планировщика'
 }
+function showResources(s){
+ const gib=2**30, alerts=[], parts=['<b>Координатор · доступно</b>']
+ const fmt=n=>n<gib?(n/2**20).toFixed(1)+' МиБ':(n/gib).toFixed(1)+' ГиБ'
+ for(const [key,label] of [['disk','Диск'],['logs','Журналы'],['ram','ОЗУ']]){
+  if(!(key in (s.resources||{})))continue
+  const data=s.resources[key]
+  if(!data||!data.total){alerts.push('Координатор · '+label+' · нет замера');continue}
+  const {available:a,total:t}=data
+  const low=key==='disk'?a<5*gib:a/t<(key==='logs'?0.2:0.15)
+  parts.push('<span class="'+(low?'bad':'')+'">'+label+' '+fmt(a)+' из '+fmt(t)+'</span>')
+  if(low)alerts.push('Координатор · '+label+' · осталось '+fmt(a)+' ('+Math.floor(100*a/t)+'%)')
+ }
+ for(const n of s.nodes){
+  const f=n.fleet
+  if(!f?.disk_floor||s.now-n.seen>s.stale||f.disk_mib>=f.disk_floor)continue
+  alerts.push(n.name+' · '+(f.disk_mib<0?'диск недоступен':fmt(f.disk_mib*2**20)+' свободно')+
+   ' · новые FIX, REVIEW и MERGE ждут '+f.disk_floor/1024+' ГиБ')
+ }
+ $('resources').innerHTML=parts.join('')
+ $('alerts').innerHTML=alerts.map(a=>'<div>'+esc(a)+'</div>').join('')
+}
 async function update(action,data){
  try{
  if(action)await ask(action,data)
  const s=await ask('status'), time=t=>new Date(t*1000).toLocaleString('ru-RU')
  $('error').textContent='';$('login').hidden=true;$('panel').hidden=false;$('stamp').textContent=time(s.now)
+ showResources(s)
  const projects=[...new Set(s.nodes.map(n=>n.repo))]
  const selected=$('scope').value||projects.find(p=>!p.startsWith('example/'))||'*'
  $('scope').innerHTML='<option value="*">Все проекты</option>'+projects.map(p=>'<option>'+esc(p)+'</option>').join('')
@@ -295,5 +321,9 @@ async function update(action,data){
 $('login').onsubmit=e=>{e.preventDefault();auth=$('key').value.trim();$('key').value='';update()}
 $('refresh').onclick=()=>update()
 $('panel').oninput=()=>{editing=true}
-setInterval(()=>{if(!$('panel').hidden&&!editing&&!document.hidden&&!['SELECT','INPUT'].includes(document.activeElement.tagName))update()},15000)
+setInterval(async()=>{
+ if($('panel').hidden||document.hidden)return
+ if(!editing&&!['SELECT','INPUT'].includes(document.activeElement.tagName))return update()
+ try{showResources(await ask('status'))}catch{$('alerts').textContent='Нет связи с координатором. Замеры устарели.'}
+},15000)
 </script></html>

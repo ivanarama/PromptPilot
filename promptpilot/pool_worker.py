@@ -177,7 +177,7 @@ def disk_snapshot(working_dir=None):
         free = min(shutil.disk_usage(p).free for p in paths)
     except OSError:
         free = -1
-    return {"disk_mib": free // (1024**2), "disk_floor": 10240}
+    return {"disk_mib": free // (1024**2), "disk_floor": 5120}
 
 
 def fleet_snapshot(config):

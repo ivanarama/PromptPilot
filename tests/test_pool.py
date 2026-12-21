@@ -947,11 +947,11 @@ def test_disk_floor_blocks_before_budget_or_claim(monkeypatch, stage):
     from types import SimpleNamespace
     monkeypatch.setattr(pool_worker.Client, "local", lambda: SimpleNamespace(config={"repository": REPO}))
     monkeypatch.setattr(pi, "_matching_queue", lambda _: ("test", {"repository": REPO}, {"id": stage}))
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=10*1024**3-1))
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=5*1024**3-1))
     attempt, reason = pool_worker.acquire(SimpleNamespace(working_dir=None))
-    assert attempt is None and "disk space 10239 MiB" in reason
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=10*1024**3))
-    assert pool_worker.disk_snapshot()["disk_mib"] == 10240
+    assert attempt is None and "disk space 5119 MiB" in reason
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=5*1024**3))
+    assert pool_worker.disk_snapshot()["disk_mib"] == 5120
 
 
 def test_unreadable_disk_does_not_hide_heartbeat(monkeypatch):
@@ -974,3 +974,23 @@ def test_pool_scratch_local_only(tmp_path, monkeypatch):
     pool_worker.configure_scratch({"scratch_dir": path})
     assert tempfile.gettempdir() == path
     assert all(os.environ[key] == path for key in ("TEMP", "TMP", "TMPDIR"))
+
+
+def test_coordinator_resources_separate_logs_and_available_memory(hub, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setattr(pool.sys, "platform", "linux")
+    dbdir = tmp_path / "server"
+    logs = SimpleNamespace(stat=lambda: SimpleNamespace(st_dev=dbdir.stat().st_dev+1))
+    memory = tmp_path/"meminfo"
+    memory.write_text("MemTotal: 1000 kB\nMemFree: 10 kB\nMemAvailable: 550 kB\n")
+    monkeypatch.setattr(pool.shutil, "disk_usage",
+                        lambda p: SimpleNamespace(total=500, free=0 if p is logs else 250))
+    sample = pool.coordinator_resources(dbdir, logs, memory)
+    assert sample["disk"]["available"] == 250
+    if pool.os.name == "posix":
+        assert sample["logs"]["available"] == 0
+    assert sample["ram"] == {"total": 1024000, "available": 563200}
+    memory.write_text("MemAvailable: invalid")
+    sample = pool.coordinator_resources(dbdir, dbdir, memory)
+    assert "logs" not in sample and sample["ram"] is None
+    assert "resources" in hub[2](None, "status")
