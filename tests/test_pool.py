@@ -902,3 +902,40 @@ def test_usage_window_is_selected_by_duration(tmp_path):
     result = pool_worker.codex_windows(tmp_path, now)
     assert result == {"10080": [17, now+1200, now]}
     assert pool.fleet_info(result, now+1200)["limits"] == {}
+
+@pytest.mark.parametrize("stamp,allowed", [
+    ("2026-12-21T22:59:59+00:00", False),
+    ("2026-12-21T23:00:00+00:00", True),
+    ("2026-12-22T06:59:59+00:00", True),
+    ("2026-12-22T07:00:00+00:00", False),
+    ("2026-07-21T22:00:00+00:00", True),
+    ("2026-07-22T06:00:00+00:00", False),
+])
+def test_belgrade_window(hub, monkeypatch, stamp, allowed):
+    from datetime import datetime
+    coordinator, _, req = hub
+    now = datetime.fromisoformat(stamp).timestamp()
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    coordinator.hours["first"] = dict(start=0, end=8, zone="Europe/Belgrade")
+    req(0, "hello", available=["fix"])
+    first, second = req(None, "status")["nodes"][:2]
+    assert first["outside"] is not allowed
+    assert not second["outside"]
+    assert first["available"] == ("fix" if allowed else "")
+    if not allowed:
+        for action in ("check", "claim"):
+            assert req(0, action, stage="fix")["wait"] == "outside working hours"
+
+
+def test_balance_uses_local_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(pool_worker, "_limit_cache", {})
+    calls = []
+    def measure(path):
+        calls.append(path)
+        return {"300": [92, int(pool.time.time())+600, int(pool.time.time())]}
+    monkeypatch.setattr(pool_worker, "account_windows", measure)
+    config = dict(quota_cli=str(tmp_path/"cli"), usage_home=str(tmp_path), share_limits=True, quota_balance=True)
+    for _ in range(2):
+        info = pool_worker.fleet_snapshot(config)
+        assert info["balance"] and info["300"][0] == 92
+    assert len(calls) == 1

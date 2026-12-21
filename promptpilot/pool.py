@@ -98,6 +98,19 @@ def stages(values):
     return ",".join(s for s in STAGES if s in values)
 
 
+def in_hours(window, now):
+    """Whole local hours, inclusive start and exclusive end. Missing means unrestricted."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    if window is None:
+        return True
+    start, end = window["start"], window["end"]
+    require(type(start) is int and type(end) is int and 0 <= start < 24 and 0 <= end <= 24 and start != end)
+    hour = datetime.fromtimestamp(now, ZoneInfo(window["zone"])).hour
+    return start <= hour < end if start < end else hour >= start or hour < end
+
+
 def fleet_info(raw, now):
     """Accept only bounded counters and locally configured profile names."""
     def label(v):
@@ -124,6 +137,10 @@ class Coordinator:
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = directory / "pool.sqlite"
+        hours = directory / "hours.json"
+        self.hours = json.loads(hours.read_text(encoding="utf-8-sig")) if hours.exists() else {}
+        for window in self.hours.values():
+            in_hours(window, time.time())
         self.team = None
         if os.environ.get("PP_TEAM_DB"):
             if __package__:
@@ -204,6 +221,8 @@ class Coordinator:
                            (name, now, info["active"]))
                 target = db.execute("SELECT target FROM fleet WHERE name=?", (name,)).fetchone()[0]
                 enabled = stages(data.get("available", [])).split(",")
+                if not in_hours(self.hours.get(name), now):
+                    enabled = []
                 assigned = node["stages"].split(",") if node["stages"] else []
                 db.execute("INSERT OR REPLACE INTO availability VALUES(?,?)", (name, ",".join(enabled)))
                 wake = []
@@ -475,6 +494,8 @@ class Coordinator:
             wake.append("fix")
 
     def claim(self, db, node, data, now, check):
+        if not in_hours(self.hours.get(node["name"]), now):
+            return {"wait": "outside working hours"}
         repo, stage = node["repo"], data["stage"]
         require(stage in STAGES)
         if stage not in node["stages"].split(","):
@@ -615,6 +636,8 @@ class Coordinator:
                 n["fleet"] = json.loads(f["info"]) if f else {}
                 if f and f["target"] and f["expires"] > now:
                     n["fleet"]["pending"] = f["target"]
+                n["hours"] = self.hours.get(n["name"])
+                n["outside"] = not in_hours(n["hours"], now)
                 n["history"] = [dict(r) for r in db.execute("""
                     SELECT CAST((?-finished)/86400 AS INTEGER) AS age, count(*) AS total,
                     sum(status='completed' AND result='ГОТОВО') AS done,

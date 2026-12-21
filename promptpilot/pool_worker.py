@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from .pool import RESOURCES, STAGES
+from .pool import RESOURCES, STAGES, in_hours
 
 current = ContextVar("pool_attempt", default=None)
 
@@ -197,6 +197,15 @@ def fleet_snapshot(config):
     return info
 
 
+def outside_hours():
+    if not os.environ.get("PP_POOL_CONFIG"):
+        return False
+    try:
+        return not in_hours(Client.local().config.get("hours"), time.time())
+    except (ValueError, KeyError, TypeError, OSError):
+        return True
+
+
 def announce(stop):
     from . import db, pipeline_insights as pi
     client = Client.local()
@@ -221,7 +230,8 @@ def announce(stop):
                         if match[2]["id"] == "merge" and client.config.get("merge_watch") is True:
                             watch = match[2]
                 info = fleet_snapshot(client.config)
-                if info.get("balance") and any(info.get(k, [0])[0] >= 90 for k in ("300", "10080")):
+                if (not in_hours(client.config.get("hours"), time.time()) or
+                        info.get("balance") and any(info.get(k, [0])[0] >= 90 for k in ("300", "10080"))):
                     ready.clear()
                     watch = None
                 reply = client.call("hello", fleet=info, models=", ".join(sorted(models))[:500],
@@ -292,6 +302,8 @@ def acquire(task):
     from . import pipeline_insights as pi
     from .config import DEFAULT_CLI, load_providers
     client = Client.local()
+    if not in_hours(client.config.get("hours"), time.time()):
+        return None, "outside working hours"
     match = pi._matching_queue(task)
     if not match or match[1]["repository"].lower() != client.config["repository"]:
         return None, "unassigned project"
