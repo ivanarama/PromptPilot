@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+from . import gh_meter  # noqa: F401 - optional pool CLI accounting
 from .pipeline_errors import PipelineError
 from .pipeline_markers import has_review_again
 

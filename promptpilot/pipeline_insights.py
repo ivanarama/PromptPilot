@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+from . import gh_meter  # noqa: F401 - optional pool CLI accounting
 from . import db
 from .config import (CONCURRENCY, DB_DIR, DEFAULT_CLI, POLL_INTERVAL,
                      TASK_TIMEOUT, load_providers)
@@ -1649,6 +1650,9 @@ def _reserve_execution_admission(
                 raise ValueError(
                     "running task identity is unavailable for GitHub reservation")
             token = uuid.uuid4().hex
+            if os.environ.get("PP_POOL_CONFIG"):
+                from .pool_worker import reserve_route
+                reserve_route(policy, limits)
             reserved = db.reserve_pipeline_github_budget(
                 policy["lease_scope"], token=token, task_id=task_id,
                 task_started_at=started_at, profile_id=profile_id,

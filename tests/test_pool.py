@@ -3,6 +3,7 @@ import json
 import sqlite3
 import sys
 import threading
+import time
 
 import pytest
 
@@ -1011,3 +1012,57 @@ def test_pause_one_node_preserves_running_task_and_assignments(hub):
     assert req(1, "hello", available=["fix"])["wake"] == ["fix"]
     req(None, "node-pause", node="first", paused=False)
     assert req(0, "check", **offer())["ok"]
+
+
+def test_staged_budget_rechecks_other_workers_and_ownership(hub):
+    _, _, req = hub
+    first = req(0, "claim", **offer())["ticket"]
+    req(0, "bind", ticket=first, number=17, revision="a"*40)
+    second = req(1, "claim", **offer())["ticket"]
+    resize = dict(ticket=second, cost=vector(17), reserve=vector(5), remaining=vector(30))
+    with pytest.raises(PermissionError):
+        req(2, "resize", **resize)
+    assert "wait" in req(1, "resize", **resize)
+    req(0, "finish", ticket=first, status="completed")
+    assert req(1, "resize", **resize)["ok"]
+    req(1, "finish", ticket=second, status="completed")
+    with pytest.raises(PermissionError):
+        req(1, "resize", **resize)
+
+
+def test_empty_hint_never_overrides_new_event_ship_or_explicit_request(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    mirror = dict(mode="app", generation=1, scanned=1, captured=now, last_event=now-40, rows={})
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *a: mirror)
+    ticket = req(0, "claim", **offer("merge", False))["ticket"]
+    req(0, "finish", ticket=ticket, status="completed", result="ПУСТО")
+    obs = req(0, "observe")
+    req(0, "publish", ticket=obs["ticket"], queues={"merge": 0}, captured=now)
+    assert req(1, "check", stage="merge")["wait"] == "recent empty queue"
+    mirror["generation"] += 1
+    assert req(1, "check", stage="merge")["ok"]
+    mirror["scanned"] += 1
+    mirror["rows"]["1"] = {"pr": True, "labels": ["ship"]}
+    assert req(1, "check", stage="merge")["ok"]
+    mirror["rows"].clear()
+    req(None, "enqueue", repo=REPO, stage="merge")
+    assert req(1, "check", stage="merge")["ok"]
+
+
+def test_background_scan_yields_to_scheduled_task(hub):
+    _, _, req = hub
+    req(0, "hello", fleet={"schedule": {"fix": int(time.time())+80}})
+    assert req(1, "observe") == {"wait": 60}
+    req(None, "node-pause", node="first", paused=True)
+    assert "ticket" in req(1, "observe")
+
+
+def test_cli_meter_never_stores_argv(tmp_path, monkeypatch):
+    from promptpilot import gh_meter
+    monkeypatch.setenv("PP_DATA_DIR", str(tmp_path))
+    (tmp_path / "gh-meter.enabled").touch()
+    gh_meter.observe("subprocess.Popen", ("gh.exe", ["gh", "api", "graphql", "secret-argv"]))
+    gh_meter.observe("subprocess.Popen", (None, '"gh.exe" api user'))
+    assert gh_meter.recent() == {"graphql": 1, "quota": 1}
+    assert b"secret-argv" not in (tmp_path / "gh-meter.db").read_bytes()

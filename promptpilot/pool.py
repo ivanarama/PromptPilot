@@ -158,6 +158,14 @@ def fleet_info(raw, now):
     free, floor = raw.get("disk_mib"), raw.get("disk_floor")
     if type(free) is int and -1 <= free < 2**50 and type(floor) is int and 0 < floor < 2**40:
         disk = {"disk_mib": free, "disk_floor": floor}
+    meter = raw.get("gh_calls")
+    if isinstance(meter, dict):
+        disk["gh_calls"] = {k: v for k, v in meter.items() if k in ("graphql", "quota", "rest", "other")
+                            and type(v) is int and 0 <= v <= 10**8}
+    schedule = raw.get("schedule", {})
+    if isinstance(schedule, dict):
+        disk["schedule"] = {k: v for k, v in schedule.items() if k in STAGES
+                            and type(v) is int and now - 86400 <= v <= now + 31 * 86400}
     return dict(**disk, profiles=profiles, active=raw.get("active") if raw.get("active") in profiles else None,
                 scheduled=raw.get("scheduled") is True, limits=limits, balance=raw.get("balance") is True)
 
@@ -296,7 +304,7 @@ class Coordinator:
                 return reply
             if action in ("claim", "check"):
                 return self.claim(db, node, data, now, action == "check")
-            if action not in ("forecast", "finish", "bind", "beat", "merge-share", "merge-send", "merge-confirmed"):
+            if action not in ("resize", "forecast", "finish", "bind", "beat", "merge-share", "merge-send", "merge-confirmed"):
                 raise PermissionError
             run = db.execute("SELECT * FROM runs WHERE token=? AND node=?",
                              (digest(data["ticket"]), name)).fetchone()
@@ -308,6 +316,18 @@ class Coordinator:
                     return {"ok": True}
                 raise PermissionError
             rid = run["id"]
+            if action == "resize":
+                # Serialized with claims. Only the ticket owner can grow its reservation.
+                cost, remaining, reserve = (counts(data[k]) for k in ("cost", "remaining", "reserve"))
+                old = json.loads(run["cost"])
+                others = [json.loads(r[0]) for r in db.execute(
+                    "SELECT cost FROM runs WHERE finished IS NULL AND id<>?", (rid,))]
+                for k in RESOURCES:
+                    cost[k] = max(cost[k], old[k])
+                    if remaining[k] < reserve[k] + cost[k] + sum(r[k] for r in others):
+                        return {"wait": "shared GitHub budget: " + k}
+                db.execute("UPDATE runs SET cost=? WHERE id=?", (json.dumps(cost), rid))
+                return {"ok": True}
             if action == "forecast":
                 return pool_meter.recommendation(db, run, now)
             if action == "finish":
@@ -423,7 +443,7 @@ class Coordinator:
 
     @staticmethod
     def observe(db, action, node, data, now):
-        # Advisory counters only. Neither dispatch nor a write gate reads this table.
+        # Advisory counters can defer idle scans, never authorize a write.
         repo, name = node["repo"], node["name"]
         db.execute("INSERT OR IGNORE INTO observations(repo) VALUES(?)", (repo,))
         row = db.execute("SELECT * FROM observations WHERE repo=?", (repo,)).fetchone()
@@ -435,6 +455,9 @@ class Coordinator:
                               AND seen>=? LIMIT 1""", (repo, now-STALE)).fetchone()
                     or db.execute("""SELECT 1 FROM quota_retry JOIN nodes USING(name)
                                      WHERE repo=? AND retry>? LIMIT 1""", (repo, now)).fetchone()):
+                db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
+                return {"wait": 60}
+            if pool_meter.upcoming(db, repo, now):
                 db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
                 return {"wait": 60}
             event_delay = pool_meter.observer_delay(db, row, now)
@@ -576,12 +599,14 @@ class Coordinator:
         elif queue["due"] > now and not (stage == "fix" and exact and self.retry_selection(db, node, queue, now)):
             return {"wait": "cooldown"}
         if check:
+            if stage in ("review", "merge") and pool_meter.idle_stage(db, repo, stage, now):
+                return {"wait": "recent empty queue"}
             # Negative hint only. An admission still requires fresh worker measurements.
             if db.execute("""UPDATE quota_retry SET skipped=skipped+1
                              WHERE name=? AND stage=? AND retry>?""",
                           (node["name"], stage, now)).rowcount:
                 return {"wait": "shared GitHub budget: core"}
-            return {"ok": True}
+            return {"ok": True, "resize": True}
         cost = counts(data["cost"])
         remaining = counts(data["remaining"])
         reserve = counts(data["reserve"])
@@ -841,7 +866,7 @@ def exchange():
     """One node message on SSH stdin. No administrative actions or arbitrary destinations."""
     request = json.loads(sys.stdin.buffer.readline(16385))
     action = request["action"]
-    require(action in ("cached-pr", "forecast", "catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
+    require(action in ("resize", "cached-pr", "forecast", "catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
                        "merge-ci", "merge-share", "merge-send", "merge-confirmed"))
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}", request["token"]))
     with closing(http.client.HTTPConnection("127.0.0.1", 8741, timeout=8)) as connection:

@@ -41,6 +41,10 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 #cards .node-actions{margin-top:auto;padding-top:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 #cards .node-actions small{font-weight:600}
 #cards details{overflow-wrap:anywhere}
+#cards .now{background:#f2f6fa;border-left:3px solid #91a5bb;margin-top:12px;padding:10px 12px;border-radius:6px;min-height:82px;overflow-wrap:anywhere}
+#cards .now.busy{background:#edf9f2;border-color:#1d9263}
+#cards .now b,#cards .now small{display:block}
+#cards .now b{margin:3px 0;font-size:15px}
 </style>
 <header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
 
@@ -194,6 +198,37 @@ async function teamView(s,time){
  if($(a+j.id))$(a+j.id).onclick=()=>{if(confirm('Подтвердить решение по #'+j.number+'?'))act('decision',{id:j.id,state})}
  }
 }
+function ghCalls(c){
+ if(!c)return ''
+ return '<p>Запуски gh из Python за час · '+Object.values(c).reduce((a,b)=>a+b,0)+'<br><small>REST '+(c.rest||0)+' · GraphQL '+(c.graphql||0)+' · лимиты и учётная запись '+(c.quota||0)+' · прочие '+(c.other||0)+'</small></p>'
+}
+function nodeNow(s,n,live){
+ const own=s.runs.find(r=>r.node===n.name&&!r.finished)
+ const last=s.runs.find(r=>r.node===n.name&&r.finished)
+ const clock=t=>new Date(t*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})
+ const enabled=s.queue.filter(q=>q.repo===n.repo&&q.enabled&&n.stages.split(',').includes(q.stage))
+ const next=Object.entries(n.fleet?.schedule||{}).filter(([stage])=>enabled.some(q=>q.stage===stage)).sort((a,b)=>a[1]-b[1])[0]
+ const paused=n.central_paused||n.state==='paused'||n.outside
+ const scanning=s.observations?.find(o=>o.owner===n.name&&o.expires>s.now)
+ const active=own&&live&&s.now-own.seen<=s.stale
+ let title=activity(s,n,live), hint=''
+ if(own){
+  const work=own.stage.toUpperCase()+(own.number?' #'+own.number:'')
+  title=work+' · '+(!active?'нет подтверждения':own.phase==='selecting'?'выбирает задачу':'выполняется')
+  hint='С '+clock(own.started)+' · '+Math.floor((s.now-own.started)/60)+' мин'+(n.central_paused?' · затем пауза':'')
+ }else if(live&&scanning){
+  title='Обновляет очереди GitHub'
+  hint='Фоновая проверка'+(n.central_paused?' · затем пауза':'')
+ }else if(live&&!paused&&next){
+  const [stage,at]=next
+  const b=n.budget_wait
+  if(b&&b.retry>s.now)title='Ждёт GitHub · '+b.stage.toUpperCase()+' · '+b.remaining+' из '+b.needed
+  else if(title==='Ожидание планировщика'||title==='По локальному расписанию')title='Свободен · ждёт запуска'
+  hint='По расписанию · '+stage.toUpperCase()+' '+(at>s.now?'в '+clock(at):'уже в очереди')
+ }
+ if(!hint&&last)hint='Последний запуск · '+last.stage.toUpperCase()+(last.number?' #'+last.number:'')+' · '+clock(last.finished)
+ return '<div class="now'+(active||scanning&&live?' busy':'')+'"><small>Сейчас</small><b>'+esc(title)+'</b><small>'+esc(hint)+'</small></div>'
+}
 function activity(s,n,live){
  const runs=s.runs.filter(r=>!r.finished&&r.repo===n.repo), own=runs.find(r=>r.node===n.name)
  if(n.central_paused)return own?'Завершает '+own.stage.toUpperCase()+' · затем пауза':'Новые задачи приостановлены'
@@ -288,7 +323,7 @@ async function update(action,data){
  $('cards').innerHTML=s.nodes.map((n,i)=>{
  const minutes=Math.floor(n.busy_seconds/60)
  const live=s.now-n.seen<=s.stale, state=n.central_paused?'Пауза узла':live?(n.state==='paused'?'Пауза':'На связи'):'Нет связи'
- return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live&&!n.central_paused?'good':'wait')+'">'+state+'</span></div><p><b>'+esc(activity(s,n,live))+'</b></p><div id="extra'+i+'"></div><div class="node-actions"><small>'+esc(n.stages.toUpperCase().split(',').join(' · ')||'Нет этапов')+'</small><button class="subtle" id="pause'+i+'">'+(n.central_paused?'Возобновить':'Пауза узла')+'</button></div><details data-node="'+esc(n.name)+'" '+(expanded.has(n.name)?'open':'')+'><summary>Этапы и загрузка</summary><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p><small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></details></article>'
+ return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live&&!n.central_paused?'good':'wait')+'">'+state+'</span></div>'+nodeNow(s,n,live)+'<div id="extra'+i+'"></div><div class="node-actions"><small>'+esc(n.stages.toUpperCase().split(',').join(' · ')||'Нет этапов')+'</small><button class="subtle" id="pause'+i+'">'+(n.central_paused?'Возобновить':'Пауза узла')+'</button></div><details data-node="'+esc(n.name)+'" '+(expanded.has(n.name)?'open':'')+'><summary>Этапы и загрузка</summary><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p>'+ghCalls(n.fleet?.gh_calls)+'<small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></details></article>'
  }).join('')||'Добавьте первый компьютер командой pool add.'
  overview(s)
  s.nodes.forEach((n,i)=>$('pause'+i).onclick=()=>{

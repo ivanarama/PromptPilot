@@ -43,15 +43,58 @@ def overview(now):
     return result
 
 
+def upcoming(db, repo, now):
+    # Background health scans hold a local scan lease for up to several minutes.
+    for row in db.execute("""SELECT stages,info FROM fleet JOIN nodes USING(name)
+            WHERE repo=? AND state='online' AND seen>=?
+            AND NOT EXISTS (SELECT 1 FROM node_pauses WHERE name=nodes.name)""", (repo, now-90)):
+        schedule = json.loads(row["info"]).get("schedule", {})
+        if any(now-30 <= schedule.get(stage, 0) <= now+180
+               for stage in row["stages"].split(",") if stage in schedule):
+            return True
+    return False
+
+
 def observer_delay(db, row, now):
     data = cache(now, row["repo"])
     if not data or not row["captured"] or row["expires"] > now:
         return None
+    if (db is not None and data.get("mode") == "app" and data["generation"] == data["scanned"]
+            and data["last_event"] < row["captured"]-5 and now-data["captured"] < 900):
+        # Use the App's fresh event mirror for quiet periods. Still refresh periodically.
+        return max(0, row["captured"]+1200-now)
     if data["last_event"] >= row["captured"]-5:
         # A new event wakes one observer, not the entire fleet.
         return max(0, row["captured"]+60-now, data["last_event"]+5-now
                    if now-row["captured"] < 180 else 0)
     return max(0, row["captured"]+600-now)
+
+
+def idle_stage(db, repo, stage, now):
+    """A short negative hint only. Never elect or authorize work from the App mirror."""
+    if stage not in ("review", "merge"):
+        return False
+    obs = db.execute("SELECT captured,queues FROM observations WHERE repo=?", (repo,)).fetchone()
+    if not obs or not 0 <= now - obs["captured"] < 600 or json.loads(obs["queues"]).get(stage) != 0:
+        return False
+    if db.execute("SELECT 1 FROM requests WHERE repo=? AND stage=?", (repo, stage)).fetchone():
+        return False
+    if db.execute("SELECT 1 FROM merge_observations WHERE repo=? AND confirmed=0 AND created>?",
+                  (repo, now-86400)).fetchone():
+        return False
+    last = db.execute("SELECT status,result,finished FROM runs WHERE repo=? AND stage=? ORDER BY id DESC LIMIT 1",
+                      (repo, stage)).fetchone()
+    if not last or last["status"] != "completed" or last["result"] != "ПУСТО" or not last["finished"]:
+        return False
+    if not 0 <= now-last["finished"] < 3600:
+        return False
+    mirror = cache(now, repo)
+    if (not mirror or mirror.get("mode") != "app" or mirror["generation"] != mirror["scanned"]
+            or mirror["last_event"] >= obs["captured"] - 5 or now-mirror["captured"] >= 900):
+        return False
+    if stage == "merge" and any(r["pr"] and "ship" in r["labels"] for r in mirror["rows"].values()):
+        return False
+    return True
 
 
 def record(db, rid, remaining, reset):
