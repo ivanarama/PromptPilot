@@ -50,6 +50,12 @@ CREATE TABLE IF NOT EXISTS quota_retry (
 CREATE TABLE IF NOT EXISTS budget_wait (
  name TEXT PRIMARY KEY, stage TEXT, resource TEXT, remaining INTEGER, needed INTEGER, checked INTEGER);
 CREATE TABLE IF NOT EXISTS availability (name TEXT PRIMARY KEY, available TEXT);
+CREATE TABLE IF NOT EXISTS merge_observations (
+ repo TEXT, number INTEGER, head TEXT, facts TEXT, origin TEXT, created INTEGER,
+ probe_after INTEGER, probe_owner TEXT, generation INTEGER DEFAULT 0,
+ ready INTEGER DEFAULT 0, confirmed INTEGER DEFAULT 0, PRIMARY KEY(repo,number,head));
+CREATE TABLE IF NOT EXISTS merge_sends (
+ repo TEXT, number INTEGER, head TEXT, run_id INTEGER, PRIMARY KEY(repo,number,head));
 CREATE TABLE IF NOT EXISTS review_wake (repo TEXT PRIMARY KEY);
 """
 
@@ -66,6 +72,15 @@ def require(ok):
 def counts(raw):
     require(isinstance(raw, dict) and all(type(raw.get(k)) is int and 0 <= raw[k] <= 10**9 for k in RESOURCES))
     return {k: raw[k] for k in RESOURCES}
+
+
+def portable_merge(facts):
+    require(isinstance(facts, dict) and set(facts) == {"number", "intent", "from", "base", "to", "tree"})
+    require(all(type(facts[k]) is int and 0 < facts[k] < 2**63 for k in ("number", "intent")))
+    require(all(isinstance(facts[k], str) and re.fullmatch("[a-f0-9]{40}", facts[k])
+                for k in ("from", "base", "to", "tree")))
+    require(len({facts[k] for k in ("from", "base", "to")}) == 3)
+    return json.dumps(facts, sort_keys=True)
 
 
 def stages(values):
@@ -114,6 +129,22 @@ class Coordinator:
                 return self.catalog(db, node, data, now)
             if action in ("observe", "publish", "release"):
                 return self.observe(db, action, node, data, now)
+            if action == "merge-ci":
+                require("merge" in node["stages"].split(",") and node["state"] == "online")
+                key = (node["repo"], data["number"], data["head"])
+                row = db.execute("""SELECT * FROM merge_observations WHERE repo=? AND number=? AND head=?
+                    AND probe_owner=? AND generation=? AND probe_after>? AND ready=0""",
+                    (*key, name, data["generation"], now)).fetchone()
+                if not row:
+                    return {"ok": False}
+                state = data["state"]
+                require(state in ("green", "stop", "wait", "backoff"))
+                db.execute("""UPDATE merge_observations SET probe_owner=NULL,ready=?,probe_after=?
+                              WHERE repo=? AND number=? AND head=?""",
+                           (int(state in ("green", "stop")), now + (300 if state == "backoff" else 45), *key))
+                if state == "green":
+                    self.wake_stage(db, node["repo"], "merge", now)
+                return {"ok": True}
             if action == "hello":
                 models = data.get("models", "")
                 require(isinstance(models, str) and len(models) <= 500)
@@ -140,10 +171,23 @@ class Coordinator:
                     if (not wake and "fix" in assigned and "fix" in enabled
                             and db.execute("SELECT 1 FROM refill WHERE repo=?", (node["repo"],)).fetchone()):
                         self.refill(db, node, now, wake)
-                return {"stages": assigned, "wake": wake}
+                reply = {"stages": assigned, "wake": wake}
+                if (data.get("merge_watch") is True and not data.get("paused") and not wake
+                        and "merge" in assigned and "merge" in enabled):
+                    row = db.execute("""SELECT m.* FROM merge_observations m JOIN queue q USING(repo)
+                        WHERE m.repo=? AND q.stage='merge' AND q.enabled AND m.ready=0
+                        AND m.created>? AND m.probe_after<=? AND NOT EXISTS
+                        (SELECT 1 FROM runs WHERE repo=m.repo AND finished IS NULL)
+                        ORDER BY m.probe_after LIMIT 1""", (node["repo"], now-86400, now)).fetchone()
+                    if row:
+                        db.execute("""UPDATE merge_observations SET generation=generation+1,
+                            probe_after=?,probe_owner=? WHERE repo=? AND number=? AND head=?""",
+                            (now+90, name, node["repo"], row["number"], row["head"]))
+                        reply["probe"] = dict(number=row["number"], head=row["head"], generation=row["generation"]+1)
+                return reply
             if action in ("claim", "check"):
                 return self.claim(db, node, data, now, action == "check")
-            if action not in ("finish", "bind", "beat"):
+            if action not in ("finish", "bind", "beat", "merge-share", "merge-send", "merge-confirmed"):
                 raise PermissionError
             run = db.execute("SELECT * FROM runs WHERE token=? AND node=?",
                              (digest(data["ticket"]), name)).fetchone()
@@ -173,6 +217,24 @@ class Coordinator:
                 return {"ok": True}
             if run["seen"] < now - STALE:
                 return {"ok": False, "reason": "quarantine"}
+            if action in ("merge-share", "merge-send", "merge-confirmed"):
+                require(run["stage"] == "merge" and run["phase"] == "running")
+                facts = data["facts"]
+                encoded = portable_merge(facts)
+                key = (run["repo"], facts["number"], facts["to"])
+                db.execute("""INSERT OR IGNORE INTO merge_observations
+                    (repo,number,head,facts,origin,created,probe_after) VALUES(?,?,?,?,?,?,?)""",
+                    (*key, encoded, name, now, now))
+                require(db.execute("SELECT facts FROM merge_observations WHERE repo=? AND number=? AND head=?",
+                                   key).fetchone()[0] == encoded)
+                if action == "merge-send":
+                    return {"ok": bool(db.execute("INSERT OR IGNORE INTO merge_sends VALUES(?,?,?,?)",
+                                                  (*key, rid)).rowcount)}
+                if action == "merge-confirmed":
+                    if db.execute("""UPDATE merge_observations SET confirmed=1,ready=1,probe_owner=NULL
+                            WHERE repo=? AND number=? AND head=? AND confirmed=0""", key).rowcount:
+                        self.wake_stage(db, run["repo"], "review", now)
+                return {"ok": True}
             if action == "bind":
                 require(run["phase"] == "selecting" and run["exact"])
                 number, revision = data["number"], data["revision"]
@@ -380,7 +442,19 @@ class Coordinator:
         db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
         excluded = {row["number"] for row in peers}
         excluded.update(row["number"] for row in recovery if row["node"] != node["name"])
-        return {"ticket": token, "excluded": sorted(excluded), "exact": exact}
+        reply = {"ticket": token, "excluded": sorted(excluded), "exact": exact}
+        if stage == "merge":
+            row = db.execute("""SELECT facts FROM merge_observations WHERE repo=? AND created>?
+                AND confirmed=0 ORDER BY created DESC,rowid DESC LIMIT 1""", (repo, now-86400)).fetchone()
+            if row:
+                reply["merge_hint"] = json.loads(row[0])
+        return reply
+
+    @staticmethod
+    def wake_stage(db, repo, stage, now):
+        db.execute("""INSERT OR IGNORE INTO requests(repo,stage,queued)
+                      SELECT repo,stage,? FROM queue WHERE repo=? AND stage=? AND enabled""",
+                   (now, repo, stage))
 
     def control(self, db, action, data, now):
         if action == "status":
@@ -511,7 +585,8 @@ def exchange():
     """One node message on SSH stdin. No administrative actions or arbitrary destinations."""
     request = json.loads(sys.stdin.buffer.readline(16385))
     action = request["action"]
-    require(action in ("catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release"))
+    require(action in ("catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
+                       "merge-ci", "merge-share", "merge-send", "merge-confirmed"))
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}", request["token"]))
     with closing(http.client.HTTPConnection("127.0.0.1", 8741, timeout=8)) as connection:
         connection.request("POST", "/v1/" + action, json.dumps(request["data"]),

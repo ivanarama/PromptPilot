@@ -4497,6 +4497,14 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                 from .config import PIPELINE_SNAPSHOT_INTERVAL
 
                 merge_checkpoint_hint = merge_checkpoint.recovery_hint(profile_id, fallback_lease)
+                if managed_confirmation:
+                    from . import pool_merge
+                    if merge_checkpoint_hint is not None:
+                        pool_merge.notify("merge-share", merge_checkpoint_hint)
+                    elif pool_merge.active_hint():
+                        observed = read_cached(profile_id, db.list_series())
+                        if merge_checkpoint.election_source_state(observed, profile_id, profile, fallback_lease) is None:
+                            merge_checkpoint_hint = pool_merge.elected_hint(profile_id, fallback_lease, observed)
                 if merge_checkpoint_hint is not None and not merge_checkpoint.blocks_fallback(
                         profile["repository"], fallback_lease["target"]):
                     # An incomplete initial snapshot cannot supply exclusions. A fresh

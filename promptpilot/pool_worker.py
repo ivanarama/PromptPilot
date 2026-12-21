@@ -91,6 +91,7 @@ def announce(stop):
                 rows = db.list_series()
                 models = {s.get("model") for s in rows if s.get("model")}
                 ready = {}
+                watch = None
                 for row in rows:
                     if row["paused"] or row["ended"] or row["next_status"] != "pending":
                         continue
@@ -99,8 +100,13 @@ def announce(stop):
                     if (match and match[1]["repository"].lower() == client.config["repository"]
                             and match[2]["id"] in STAGES):
                         ready[match[2]["id"]] = row["id"]
+                        if match[2]["id"] == "merge" and client.config.get("merge_watch") is True:
+                            watch = match[2]
                 reply = client.call("hello", models=", ".join(sorted(models))[:500],
-                                    available=list(ready), paused=db.is_paused())
+                                    available=list(ready), paused=db.is_paused(), merge_watch=bool(watch))
+                if watch and reply.get("probe") and not db.is_paused():
+                    from . import pool_merge
+                    pool_merge.probe(client, reply["probe"], watch)
                 for stage in reply["wake"]:
                     if stage in ready and not db.is_paused():
                         db.request_pipeline_series_wake(ready[stage])
@@ -189,6 +195,8 @@ class Attempt:
     def __init__(self, client, reply, stage, fix):
         self.client, self.stage, self.fix = client, stage, fix
         self.ticket = reply["ticket"]
+        self.sharing = stage == "merge" and client.config.get("merge_watch") is True
+        self.merge_hint = reply.get("merge_hint") if self.sharing else None
         self.excluded = reply["excluded"]
         self.allowed = None
         self.stop = threading.Event()
@@ -221,6 +229,12 @@ class Attempt:
 
     def close(self, task, stopped):
         self.stop.set()
+        if stopped and getattr(self, "sharing", False):
+            try:
+                from . import pool_merge
+                pool_merge.export(task)
+            except Exception as exc:
+                print(f"MERGE observation not shared ({type(exc).__name__})", flush=True)
         current.reset(self.context)
         if not stopped:
             return

@@ -58,6 +58,98 @@ def hub(tmp_path):
     return hub, clients, request
 
 
+def merge_facts():
+    return {"number": 2767, "intent": 123, "from": "a"*40, "base": "b"*40, "to": "c"*40, "tree": "d"*40}
+
+
+def test_pool_merge_cross_node_continuation(hub, tmp_path):
+    _, _, req = hub
+    facts = merge_facts()
+    ticket = req(0, "claim", **offer("merge", False))["ticket"]
+    with pytest.raises(PermissionError):
+        req(1, "merge-share", ticket=ticket, facts=facts)
+    with pytest.raises(ValueError):
+        req(0, "merge-share", ticket=ticket, facts=dict(facts, command="ignored"))
+    assert req(0, "merge-share", ticket=ticket, facts=facts)["ok"]
+    with pytest.raises(ValueError):
+        req(0, "merge-share", ticket=ticket, facts=dict(facts, intent=42))
+    req(0, "finish", ticket=ticket, status="completed")
+    pool.Coordinator(tmp_path / "server")
+    with pytest.raises(PermissionError):
+        req(0, "merge-share", ticket=ticket, facts=facts)
+    hello = dict(available=["merge"], merge_watch=True)
+    assert "probe" not in req(1, "hello", paused=True, **hello)
+    probe = req(0, "hello", **hello)["probe"]
+    assert "probe" not in req(1, "hello", **hello)
+    assert not req(1, "merge-ci", **probe, state="green")["ok"]
+    assert req(0, "merge-ci", **probe, state="green")["ok"]
+    assert not req(0, "merge-ci", **probe, state="green")["ok"]
+    assert req(1, "hello", **hello)["wake"] == ["merge"]
+    other = req(1, "claim", **offer("merge", False))
+    assert other["merge_hint"] == facts
+    assert req(1, "merge-send", ticket=other["ticket"], facts=facts)["ok"]
+    req(1, "finish", ticket=other["ticket"], status="failed")
+    req(None, "assign", node="third", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=900, enabled=True)
+    again = req(0, "claim", **offer("merge", False))
+    assert not req(0, "merge-send", ticket=again["ticket"], facts=facts)["ok"]
+    assert req(0, "merge-confirmed", ticket=again["ticket"], facts=facts)["ok"]
+    req(0, "finish", ticket=again["ticket"], status="completed")
+    assert req(2, "hello", available=["review"])["wake"] == ["review"]
+    assert "merge_hint" not in req(1, "claim", **offer("merge", False))
+
+
+def test_pool_merge_wrong_stage_and_stale(hub, monkeypatch):
+    _, _, req = hub
+    ticket = req(0, "claim", **offer("fix", False))["ticket"]
+    with pytest.raises(ValueError):
+        req(0, "merge-share", ticket=ticket, facts=merge_facts())
+    req(0, "finish", ticket=ticket, status="completed")
+    t = req(0, "claim", **offer("merge", False))["ticket"]
+    now = pool.time.time()
+    monkeypatch.setattr(pool.time, "time", lambda: now+500)
+    assert not req(0, "merge-send", ticket=t, facts=merge_facts())["ok"]
+
+
+def test_pool_merge_ci_hints():
+    from promptpilot.pool_merge import ci_state
+    check = dict(name="build", status="COMPLETED", conclusion="SUCCESS")
+    commit = dict(oid="c"*40, statusCheckRollup=dict(contexts=dict(totalCount=1, nodes=[check])))
+    pr = dict(state="OPEN", isDraft=False, headRefOid=commit["oid"], baseRefName="main",
+              labels=dict(totalCount=1, nodes=[dict(name="ship")]), commits=dict(nodes=[dict(commit=commit)]))
+    payload = dict(data=dict(rateLimit=dict(remaining=400), repository=dict(pullRequest=pr)))
+    assert ci_state(payload, commit["oid"], ["build"]) == "green"
+    assert ci_state(payload, commit["oid"], ["build", "lint"]) == "wait"
+    assert ci_state(payload, "e"*40, ["build"]) == "stop"
+    check["conclusion"] = "FAILURE"
+    assert ci_state(payload, commit["oid"], ["build"]) == "backoff"
+    pr["labels"]["nodes"][0]["name"] = "hold"
+    assert ci_state(payload, commit["oid"], ["build"]) == "stop"
+
+
+def test_pool_merge_signed_hint_rebind(monkeypatch):
+    from types import SimpleNamespace
+    from promptpilot import merge_checkpoint as mc, pool_merge as pm
+    facts = merge_facts()
+    attempt = SimpleNamespace(sharing=True, merge_hint=facts, client=SimpleNamespace(config={"repository": REPO}))
+    token = pool_worker.current.set(attempt)
+    lease = dict(repository=REPO, config_sha256="f"*64,
+                 target=dict(stage=mc.RECOVERY, number=facts["number"], head=facts["to"]))
+    try:
+        monkeypatch.setattr(mc, "agrees_with_source", lambda data, *_: data.get("matches"))
+        assert not pm.elected_hint("p", lease, {})
+        cp = pm.elected_hint("p", lease, {"matches": True})
+        assert cp["config_sha256"] == lease["config_sha256"]
+        monkeypatch.setattr(mc, "_load", lambda *_: None)
+        assert attempt.elected_checkpoint == cp
+        assert mc.confirmation_matches(None, "p", lease, lease["target"], cp)
+        lease["target"]["head"] = "d"*40
+        assert not pm.elected_hint("p", lease, {"matches": True})
+        assert not mc.confirmation_matches(None, "p", lease, lease["target"], cp)
+    finally:
+        pool_worker.current.reset(token)
+
+
 def interrupted(request, revision="a"*40):
     ticket = request(0, "claim", **offer())["ticket"]
     request(0, "bind", ticket=ticket, number=2804, revision=revision)
