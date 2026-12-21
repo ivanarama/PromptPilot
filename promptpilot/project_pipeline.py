@@ -247,7 +247,7 @@ class GitHub:
         self.timeout_seconds = timeout_seconds
 
     def run(self, *args: str, input_value=None, allow=(0,),
-            timeout_seconds: int | None = None, graphql_errors: bool = False) -> str:
+            timeout_seconds: int | None = None, graphql_errors: bool = False, return_status=False) -> str | tuple[int, str]:
         data = None
         if input_value is not None:
             data = json.dumps(input_value, ensure_ascii=False)
@@ -276,9 +276,18 @@ class GitHub:
                     return result.stdout
             message = (result.stderr or result.stdout or f"gh exited {result.returncode}").strip()
             raise PipelineError(message)
-        return result.stdout
+        return (result.returncode, result.stdout) if return_status else result.stdout
 
     def json(self, *args: str, input_value=None, graphql_errors: bool = False):
+        if len(args) == 2 and args[0] == "api" and input_value is None and not graphql_errors:
+            from . import rest_revalidate as rr
+            if rr.READ.fullmatch(args[1]) and rr.enabled():
+                try:
+                    secret = pipeline_lease_key(create=False)
+                except (PipelineError, OSError):
+                    pass
+                else:
+                    return rr.read(self, args[1], secret)
         raw = self.run(*args, input_value=input_value, graphql_errors=graphql_errors)
         try:
             return json.loads(raw)

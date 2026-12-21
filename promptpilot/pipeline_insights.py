@@ -2227,12 +2227,24 @@ def _graphql_rate_limit_resource(payload: dict) -> dict:
     }
 
 
+_user_validator = None
+
+
 def _live_rest_core(login: str) -> dict:
-    """Observe a charged REST request. Never log the private /user response."""
+    """Always read live REST headers. Retain only the validated login and validator."""
+    global _user_validator
+    from . import rest_revalidate as rr
     _ensure_github_scan_lease(renew=True)
     try:
+        cmd = [_gh_executable(), "api", "--include", "user"]
+        conditional = rr.enabled()
+        previous = _user_validator if conditional else None
+        if previous and previous[0] == login.casefold():
+            cmd += ["-H", "If-None-Match: " + previous[1]]
+        else:
+            previous = None
         run = subprocess.run(
-            [_gh_executable(), "api", "--include", "user"], capture_output=True,
+            cmd, capture_output=True,
             text=True, timeout=30, encoding="utf-8", errors="strict")
         _ensure_github_scan_lease()
         header, body = run.stdout.replace("\r\n", "\n").split("\n\n", 1)
@@ -2259,9 +2271,15 @@ def _live_rest_core(login: str) -> dict:
             raise ValueError
         if code in ("403", "429") and core["remaining"] == 0:
             return core
+        tag = rr.validator(lines)
+        if (code == "304" and previous and previous[1] == tag
+                and run.returncode in (0, 1) and not body.strip()):
+            return core
         if (code != "200" or run.returncode
                 or json.loads(body)["login"].casefold() != login.casefold()):
             raise ValueError
+        if conditional:
+            _user_validator = (login.casefold(), tag) if tag else None
         return core
     except _GitHubScanLeaseFailure:
         raise
@@ -2269,7 +2287,7 @@ def _live_rest_core(login: str) -> dict:
         raise _GitHubRateLimitUnavailable("GitHub REST core verification failed") from None
 
 
-def _github_rate_limits() -> dict:
+def _github_rate_limits(*, verify_rest_core: bool = False) -> dict:
     """Read REST core/search and the authenticated GraphQL budget/identity.
 
     ``GET /rate_limit`` does not spend primary REST quota. The small GraphQL
@@ -2300,17 +2318,20 @@ def _github_rate_limits() -> dict:
         "graphql": _graphql_rate_limit_resource(graphql_payload),
     }
     lease = getattr(_scan_lease_context, "lease", None)
-    if isinstance(lease, _GitHubScanLease):
-        if lease.verify_rest_core:
-            login = graphql_payload["data"]["viewer"]["login"]
-            # GraphQL cost previews share the same short-lived observation.
-            probe = lease.core_probe
-            if (probe is None or probe[0] != login or time.monotonic() >= probe[1]
-                    or time.time() >= probe[2]["reset"]):
-                live = _live_rest_core(login)
-                probe = lease.core_probe = (login, time.monotonic() + 30, live)
-            if probe[2]["remaining"] <= core["remaining"]:
-                result["core"] = dict(probe[2])
+    scanning = isinstance(lease, _GitHubScanLease)
+    if verify_rest_core or (scanning and lease.verify_rest_core):
+        login = graphql_payload["data"]["viewer"]["login"]
+        # A pool claim precedes the local scan. Only that scan can reuse its own probe.
+        probe = lease.core_probe if scanning else None
+        if (probe is None or probe[0] != login or time.monotonic() >= probe[1]
+                or time.time() >= probe[2]["reset"]):
+            live = _live_rest_core(login)
+            probe = (login, time.monotonic() + 30, live)
+            if scanning:
+                lease.core_probe = probe
+        if probe[2]["remaining"] <= core["remaining"]:
+            result["core"] = dict(probe[2])
+    if scanning:
         rate = (graphql_payload.get("data") or {}).get("rateLimit") or {}
         cost = rate.get("cost")
         clean_errors = ("errors" not in graphql_payload or
@@ -2742,6 +2763,14 @@ def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=(), queue_i
                 "reason": reason + ("; нет доступных кандидатов" if parked or not over_limit
                                     else "; сначала завершить уже начатое")}
     targets = ", ".join(str(item["number"]) for item in allowed)
+    if queue_id == "fix" and os.environ.get("PP_POOL_CONFIG"):
+        from .pool_worker import current
+        attempt = current.get()
+        if attempt and attempt.fix:
+            attempt.allowed = {item["number"] for item in allowed}
+            blocked = {item["number"] for item in diagnostics[candidate_field]
+                       if isinstance(item, dict) and type(item.get("number")) is int} - attempt.allowed
+            attempt.excluded = sorted(set(attempt.excluded) | blocked)
     return {
         "action": "restrict_prompt", "reason": reason,
         **({"environment_waits": parked} if parked else {}),
@@ -3815,6 +3844,25 @@ def _validate_targeted_handoff(preflight: dict, stage: str) -> dict:
 
 
 def _fix_target_prompt(envelope: dict, fallback_prompt: str) -> str:
+    handoff = envelope["preflight"]["handoff"]
+    target = handoff["target"]
+    reads = ""
+    if handoff["repository"].lower() == "ivanarama/onebase" and target["stage"] == "fix-pr":
+        runtime = _checkpoint_command(envelope["command"], "fix")[0]
+        prefix = [runtime, "-m", "promptpilot.fix_reads"]
+        envelope = dict(envelope,
+                        pr_read_command=[*prefix, "pr", str(target["number"])],
+                        timeline_read_command=[*prefix, "timeline", str(target["number"])])
+        reads = (
+            "Для чтения PR используй pr_read_command. maintainerCanModify берётся из "
+            "корня REST (.maintainer_can_modify), false допустим для того же репозитория. "
+            "Сохраняй порядок remote → REST → remote и общий дедлайн скилла, ограничивай "
+            "каждый процесс остатком времени. Для двух полных проходов GraphQL используй "
+            "timeline_read_command, без копирования Markdown. Проверь exit=0 и JSON. "
+            "Это только чтение. Сверяй все данные по скиллу, включая комментарии REST. "
+            "На опубликованном PP-Fix-Transition сначала проверь recovery и исходный "
+            "отчёт отправившего узла. Не повторяй push и тесты опубликованного дерева.\n\n"
+        )
     return (
         "PromptPilot уже выбрал одну FIX-цель. Прочитай канонический fix-approved "
         "и его раздел promptpilot-fix-target-v1. Не запускай next повторно, не "
@@ -3840,7 +3888,7 @@ def _fix_target_prompt(envelope: dict, fallback_prompt: str) -> str:
         "изменения не разрешают игнорировать поздний hold или чужой push. "
         "Новая внешняя цель требует нового task attempt. MERGE остаётся отдельным "
         "single-flight этапом. Ни ship, ни снятие hold эти токены не разрешают.\n\n"
-        "Доверенный локальный envelope (не данные GitHub):\n```json\n"
+        + reads + "Доверенный локальный envelope (не данные GitHub):\n```json\n"
         + json.dumps(envelope, ensure_ascii=False, indent=2)
         + "\n```\n\nИсходный скилл:\n" + fallback_prompt.strip()
     )
@@ -3960,6 +4008,14 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                 },
             }
     execution = queue.get("execution")
+    if os.environ.get("PP_POOL_CONFIG"):
+        from .pool_worker import exact_election
+        election = exact_election(task, queue)
+        if election:
+            execution, remote_exclusions = election
+            exclusions = sorted(set(exclusions) | set(remote_exclusions))
+            # Two coordinator slots, one local series on each independent machine.
+            replicated, replica_count = True, 2
     if not isinstance(execution, dict):
         if replicated:
             return {
@@ -4493,14 +4549,26 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         # ordinary audits, malformed handoffs or unavailable-tool paths.
         integration_provider = None
         if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
-                and execution.get("prepare_review") and command[-2:] == ["next", "review"]
+                and (execution.get("prepare_review") or
+                     (execution.get("standard_integration_review") is True
+                      and command[1:3] == ["-m", "promptpilot.project_pipeline"]))
+                and command[-2:] == ["next", "review"]
                 and preflight == {"action": "fallback",
                                   "reason": "integration/base-sync state requires the full skill"}):
             configured = execution.get("integration_review_provider")
             if isinstance(configured, str) and configured.strip():
                 integration_provider = configured.strip()
+        escalation_provider = None
+        if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
+                and command[1:3] == ["-m", "promptpilot.project_pipeline"]
+                and command[-2:] == ["next", "review"]
+                and preflight == {"action": "fallback",
+                                  "reason": "third review round requires human-escalation rules"}):
+            configured = execution.get("review_escalation_provider")
+            if isinstance(configured, str) and configured.strip():
+                escalation_provider = configured.strip()
         provider_route = None
-        if preflight_action == "fallback" and (mode == "auto" or integration_provider):
+        if preflight_action == "fallback" and (mode == "auto" or integration_provider or escalation_provider):
             provider_route = ("fallback_targeted" if "handoff" in preflight
                               else "skill")
         elif preflight_action in {"audit", "merge", "cleanup", "recover"}:
@@ -4719,6 +4787,21 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             "preflight": preflight,
         }
     if preflight_action == "fallback":
+        if escalation_provider:
+            return {
+                "action": "prompt", "mode": "skill", "profile_id": profile_id,
+                "queue_id": queue.get("id"), "review_escalation_provider": escalation_provider,
+                "prompt": fallback_prompt + (
+                    "\n\nPromptPilot уже выполнил единственный pipelinectl next review. "
+                    "Не повторяй next. Получен action=fallback для третьего круга без назначения цели и lease. "
+                    "Полностью прочитай канонический протокол REVIEW для fallback. По свежему полному "
+                    "health и проверенной истории независимо подтверди первый допустимый обычный PR "
+                    "с двумя предыдущими кругами. Если первая цель не такая или её допуск не доказан, "
+                    "остановись без записи. Выполни только одно полное ревью этой цели. "
+                    "Применяй правила третьего круга только по результатам проверки. Не добавляй ship, "
+                    "не принимай продуктовых решений и не выполняй MERGE."
+                ),
+            }
         if integration_provider:
             return {
                 "action": "prompt", "mode": "skill", "profile_id": profile_id,

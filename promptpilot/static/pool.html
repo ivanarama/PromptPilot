@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PromptPilot · Исполнители</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:24px;max-width:1140px;background:#f1f5f9;color:#172842;font:15px/1.5 system-ui,sans-serif}
+header,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}header{color:#145a68;font-weight:650}
+h1{font-size:30px;letter-spacing:-1px;margin:16px 0}h2{font-size:19px;margin:0 0 12px}
+section,article,form{background:white;border:1px solid #d6e0ec;border-radius:14px;padding:18px;margin:10px 0 22px;overflow:auto}
+#cards{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}article{margin:0}
+button,input{font:inherit;border-radius:7px;padding:7px 10px;border:1px solid #a7bdc7}button{background:#126475;color:white;cursor:pointer}
+input[type=number]{width:100px}input[type=password]{width:min(380px,90%)}label{display:inline-flex;gap:3px;align-items:center;margin:6px 10px 4px 0;font-size:13px}
+small,th{color:#526782;font-weight:500}strong{font-size:18px}table{width:100%;border-collapse:collapse;text-align:left}
+th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
+.good,.wait{color:#075f51;background:#d5f6ea;padding:3px 9px;border-radius:6px}.wait{background:#f0f3f7;color:#465673}
+.bad,#error{color:#a53824}p{margin:8px 0}.subtle{background:white;color:#155869}
+</style>
+<header><span>PromptPilot &nbsp; / &nbsp; Координатор</span><span id="stamp"></span></header>
+<h1>Исполнители и очереди</h1>
+<form id="login"><p>Введите ключ администратора из файла <code>admin.key</code> на сервере. Он действует в этой вкладке до перезагрузки страницы.</p>
+<input type="password" id="key" autocomplete="off" aria-label="Ключ администратора" required> <button>Подключиться</button></form>
+<p id="error" role="alert"></p>
+<main hidden id="panel">
+<div class="line"><h2>Компьютеры</h2><button class="subtle" id="refresh">Обновить</button></div>
+<div id="cards"></div><div id="observations"></div><div id="catalogs"></div>
+<section><h2>Этапы</h2><p>Укажите минимальный интервал между запусками в секундах. Локальное расписание тоже действует. Пауза останавливает выдачу новых задач.</p>
+<table><thead><tr><th>Проект</th><th>Этап</th><th>Состояние</th><th>Интервал</th><th>Действие</th><th>Запрос запуска</th></tr></thead><tbody id="queues"></tbody></table>
+<div id="links"></div></section>
+<section><h2>Восстановление FIX</h2>
+<p>Если отчёт и журналы остались на одном ПК, закрепите за ним PR. Другие ПК пропустят этот номер. Расписание и проверки допуска сохраняются.</p>
+<div id="recovery"></div></section>
+<section><h2>Последние запуски</h2><table><thead><tr><th>Время</th><th>ПК</th><th>Этап</th><th>Цель</th><th>Модель</th><th>Состояние</th><th>Итог</th></tr></thead><tbody id="runs"></tbody></table></section>
+</main>
+<script>
+const $=id=>document.getElementById(id), esc=v=>String(v??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';')
+let auth='',editing=false
+async function ask(action,data={}){
+ const r=await fetch('/v1/'+action,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(data)})
+ if(!r.ok)throw Error(r.status===403?'Нет доступа. Проверьте ключ.':'Операция отклонена. Обновите данные и проверьте паузу и параметры.')
+ return await r.json()
+}
+function activity(s,n,live){
+ const runs=s.runs.filter(r=>!r.finished&&r.repo===n.repo), own=runs.find(r=>r.node===n.name)
+ if(!live)return 'Нет связи с исполнителем'
+ if(own)return s.now-own.seen>s.stale?'Нет подтверждения выполнения':own.stage.toUpperCase()+(own.number?' #'+own.number:own.phase==='selecting'?' · выбор задачи':' · выполняется')
+ if(n.state==='paused')return 'Локальная пауза'
+ const assigned=n.stages.split(',').filter(Boolean)
+ if(!assigned.length)return 'Нет назначенных этапов'
+ const on=s.queue.filter(q=>q.repo===n.repo&&q.enabled&&assigned.includes(q.stage))
+ if(!on.length)return 'Этапы на паузе у координатора'
+ const ready=on.filter(q=>(n.available||'').split(',').includes(q.stage))
+ if(!ready.length)return 'Нет ожидающих задач на ПК'
+ if(runs.length&&(runs.length>1||runs.some(r=>r.stage!=='fix'||!r.number||s.now-r.seen>s.stale)||!ready.some(q=>q.stage==='fix')))return 'Репозиторий занят'
+ const b=n.budget_wait
+ if(b&&ready.some(q=>q.stage===b.stage))return b.stage.toUpperCase()+' · бюджет GitHub '+b.resource+' при последней попытке '+b.remaining+' из необходимых '+b.needed+(b.retry>s.now?' · проверка после '+new Date(b.retry*1000).toLocaleTimeString('ru-RU')+' · пропущено опросов '+b.skipped:'')
+ if(runs.length&&ready.some(q=>q.queued&&q.stage!=='fix'))return 'Ожидание завершения FIX для '+ready.find(q=>q.queued&&q.stage!=='fix').stage.toUpperCase()
+ if(!runs.length&&ready.every(q=>q.due>s.now))return 'Интервал до '+new Date(Math.min(...ready.map(q=>q.due))*1000).toLocaleTimeString('ru-RU')
+ return ready.some(q=>q.queued)?'Запрошен запуск':'Ожидание планировщика'
+}
+async function update(action,data){
+ try{
+ if(action)await ask(action,data)
+ const s=await ask('status'), time=t=>new Date(t*1000).toLocaleString('ru-RU')
+ $('error').textContent='';$('login').hidden=true;$('panel').hidden=false;$('stamp').textContent=time(s.now)
+ $('observations').innerHTML=(s.observations||[]).map(o=>{
+ const age=s.now-o.captured, counts=Object.entries(JSON.parse(o.queues)).map(([k,v])=>esc(k.toUpperCase())+' '+esc(v)).join(' · ')
+ const stamp=o.captured?esc(o.producer)+' · '+time(o.captured)+(age>=300?' · устарело':''):'Ожидание первого снимка'
+ return '<section><h2>Общая очередь · '+esc(o.repo)+'</h2><b>'+counts+'</b><p>'+stamp+'</p><small>Снимков '+o.scans+' · пропущено фоновых опросов '+o.skips+(o.expires>s.now?' · обновляет '+esc(o.owner):'')+'</small></section>'
+ }).join('')
+ const opened=new Set(Array.from($('catalogs').querySelectorAll('details[open]'),e=>e.dataset.key))
+ $('catalogs').innerHTML=(s.catalogs||[]).map(c=>{
+ const groups=Object.entries(JSON.parse(c.entries)).map(([stage,items])=>{
+ const key=esc(c.repo+'/'+stage)
+ const links=items.map(n=>'<a style="display:inline-block;margin:4px 10px 4px 0;color:inherit" target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(c.repo)+(n>0?'/pull/':'/issues/')+Math.abs(n)+'">'+(n>0?'PR ':'')+'#'+Math.abs(n)+'</a>').join('')
+ return '<details data-key="'+key+'" '+(opened.has(key)?'open':'')+'><summary>'+esc(stage.toUpperCase())+' · '+items.length+'</summary>'+links+'</details>'
+ }).join('')
+ return '<section><h2>Задачи · '+esc(c.repo)+'</h2><p>'+esc(c.producer)+' · '+time(c.captured)+(s.now-c.captured>=300?' · устарело':'')+'</p>'+groups+'<small>До 150 ссылок на этап. В счётчик очереди могут входить задачи без ссылок. Допуск проверяется отдельно.</small></section>'
+ }).join('')
+ $('cards').innerHTML=s.nodes.map((n,i)=>{
+ const minutes=Math.floor(n.busy_seconds/60)
+ const live=s.now-n.seen<=s.stale, state=live?(n.state==='paused'?'Пауза':'На связи'):'Нет связи'
+ return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live?'good':'wait')+'">'+state+'</span></div><p><b>'+esc(activity(s,n,live))+'</b></p><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p><small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></article>'
+ }).join('')||'Добавьте первый компьютер командой pool add.'
+ s.nodes.forEach((n,i)=>$('save'+i).onclick=()=>update('assign',{node:n.name,stages:[...$('node'+i).querySelectorAll(':checked')].map(c=>c.value)}))
+ $('queues').innerHTML=s.queue.map((q,i)=>'<tr><td>'+esc(q.repo)+'</td><td>'+esc(q.stage.toUpperCase())+'</td><td>'+(q.enabled?'<span class="good">Включён</span>':'<span class="wait">Пауза</span>')+'</td><td><input aria-label="Секунды" type="number" min="0" max="86400" id="sec'+i+'" value="'+q.cooldown+'"> <button class="subtle" id="set'+i+'">Сохранить</button></td><td><button id="toggle'+i+'">'+(q.enabled?'Пауза':'Включить')+'</button></td><td>'+(q.queued||q.enabled?'<button class="subtle" id="wake'+i+'">'+(q.queued?'В очереди · снять':'В очередь')+'</button>':'—')+'</td></tr>').join('')
+ s.queue.forEach((q,i)=>{const save=enabled=>update('schedule',{repo:q.repo,stage:q.stage,enabled,cooldown:Number($('sec'+i).value)})
+ $('toggle'+i).onclick=()=>save(!q.enabled);$('set'+i).onclick=()=>save(!!q.enabled)
+ if($('wake'+i))$('wake'+i).onclick=()=>update(q.queued?'withdraw':'enqueue',{repo:q.repo,stage:q.stage})})
+ const reviews=s.queue.filter(q=>q.stage==='review')
+ $('links').innerHTML=reviews.map((q,i)=>'<p><label><input id="after'+i+'" type="checkbox" '+(q.after_fix?'checked':'')+'> '+esc(q.repo)+' · Будить REVIEW после успешной доработки PR в FIX</label></p>').join('')
+ $('links').innerHTML+=reviews.map((q,i)=>'<p><label><input id="fill'+i+'" type="checkbox" '+(s.refill.includes(q.repo)?'checked':'')+'> '+esc(q.repo)+' · Будить FIX после успешного этапа или при свободном месте для параллельного FIX</label></p>').join('')
+ reviews.forEach((q,i)=>$('fill'+i).onchange=e=>update('refill',{repo:q.repo,enabled:e.target.checked}))
+ reviews.forEach((q,i)=>$('after'+i).onchange=e=>update('review-after-fix',{repo:q.repo,enabled:e.target.checked}))
+ const busy=repo=>s.runs.some(r=>r.repo===repo&&r.stage==='fix'&&!r.finished)
+ const entries=s.recovery.map(p=>({...p,pinned:true}))
+ for(const r of s.runs){
+ const interrupted=r.status==='failed'||(r.status==='completed'&&r.result==='НЕ СМОГ')
+ if(r.stage!=='fix'||!interrupted||r.revision?.length!==40||!r.number)continue
+ if(entries.some(p=>p.repo===r.repo&&p.number===r.number)||s.runs.some(p=>p.repo===r.repo&&p.number===r.number&&p.id>r.id))continue
+ if(s.nodes.some(n=>n.name===r.node&&n.stages.split(',').includes('fix')))entries.push({...r,run_id:r.id})
+ }
+ $('recovery').innerHTML=entries.map(p=>'<p class="line"><span>'+esc(p.repo)+' #'+p.number+' · '+esc(p.node)+' · '+(p.pinned?'Закреплён':p.status==='failed'?'Ошибка запуска':'НЕ СМОГ')+'</span><button class="subtle" id="fix'+p.run_id+'" '+(busy(p.repo)?'disabled':'')+'>'+(busy(p.repo)?'Дождитесь окончания FIX':p.pinned?'Снять закрепление':'Закрепить за этим ПК')+'</button></p>').join('')||'<small>Нет закреплённых PR и кандидатов на восстановление.</small>'
+ for(const p of entries)$('fix'+p.run_id).onclick=()=>update(p.pinned?'unpin-fix':'pin-fix',{id:p.run_id})
+ $('runs').innerHTML=s.runs.map(r=>{
+ const stale=!r.finished&&s.now-r.seen>s.stale
+ return '<tr><td>'+time(r.started)+'</td><td>'+esc(r.node)+'</td><td>'+esc(r.stage.toUpperCase())+'</td><td>'+esc(r.repo)+(r.number?' #'+r.number:'')+'</td><td>'+esc(r.model)+'</td><td>'+(stale?'<button id="r'+r.id+'" class="subtle bad">Карантин</button>':esc(r.status|| (r.phase==='selecting'?'Выбор цели':'В работе')))+'</td><td>'+esc(r.result)+'</td></tr>'
+ }).join('')||'<tr><td colspan="7">Запусков пока нет.</td></tr>'
+ for(const r of s.runs)if($('r'+r.id))$('r'+r.id).onclick=()=>{
+ const confirmation=prompt('Сначала поставьте все этапы проекта на паузу. Проверьте остановку процесса на ПК и изменения в GitHub. Для снятия блокировки введите STOPPED '+r.id)
+ if(confirmation)update('resolve',{id:r.id,confirmation})}
+ editing=false
+ }catch(e){$('error').textContent=e.message}
+}
+$('login').onsubmit=e=>{e.preventDefault();auth=$('key').value.trim();$('key').value='';update()}
+$('refresh').onclick=()=>update()
+$('panel').oninput=()=>{editing=true}
+setInterval(()=>{if(!$('panel').hidden&&!editing&&!document.hidden&&document.activeElement.tagName!=='INPUT')update()},15000)
+</script></html>

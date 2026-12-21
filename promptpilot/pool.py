@@ -1,0 +1,552 @@
+"""Optional loopback-only PromptPilot coordinator. No providers, repositories or GitHub credentials."""
+import argparse
+from contextlib import closing
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import sys
+import time
+
+STAGES = ("triage", "plan", "fix", "review", "merge", "tail")
+RESOURCES = ("core", "graphql", "search")
+STALE = 120
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS nodes (
+ name TEXT PRIMARY KEY, secret TEXT UNIQUE NOT NULL, repo TEXT NOT NULL, stages TEXT NOT NULL,
+ seen INTEGER DEFAULT 0, models TEXT DEFAULT '', state TEXT DEFAULT 'offline');
+CREATE TABLE IF NOT EXISTS queue (
+ repo TEXT, stage TEXT, enabled INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
+ cooldown INTEGER DEFAULT 900, PRIMARY KEY(repo,stage));
+CREATE TABLE IF NOT EXISTS requests (
+ repo TEXT, stage TEXT, queued INTEGER, notified_until INTEGER DEFAULT 0, PRIMARY KEY(repo,stage));
+CREATE TABLE IF NOT EXISTS runs (
+ id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, node TEXT, repo TEXT, stage TEXT,
+ attempt TEXT, model TEXT, started INTEGER, seen INTEGER, phase TEXT, finished INTEGER,
+ number INTEGER, revision TEXT, result TEXT, cost TEXT, exact INTEGER, status TEXT DEFAULT '');
+CREATE UNIQUE INDEX IF NOT EXISTS owner ON runs(node) WHERE finished IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS target ON runs(repo,number) WHERE finished IS NULL;
+CREATE INDEX IF NOT EXISTS live ON runs(repo,stage) WHERE finished IS NULL;
+CREATE TABLE IF NOT EXISTS fix_recovery (
+ repo TEXT NOT NULL, number INTEGER NOT NULL, node TEXT NOT NULL, run_id INTEGER UNIQUE NOT NULL,
+ PRIMARY KEY(repo,number));
+CREATE TABLE IF NOT EXISTS refill_notice (run_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS refill (repo TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS catalog (
+ repo TEXT PRIMARY KEY, producer TEXT, captured INTEGER, entries TEXT);
+CREATE TABLE IF NOT EXISTS observations (
+ repo TEXT PRIMARY KEY, owner TEXT, ticket TEXT, expires INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
+ producer TEXT, captured INTEGER DEFAULT 0, queues TEXT DEFAULT '{}', delivery TEXT DEFAULT '',
+ scans INTEGER DEFAULT 0, skips INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS quota_samples (
+ name TEXT, checked INTEGER, stage TEXT, remaining INTEGER, reset INTEGER, PRIMARY KEY(name,checked,stage));
+CREATE TABLE IF NOT EXISTS quota_retry (
+ name TEXT, stage TEXT, retry INTEGER, skipped INTEGER DEFAULT 0, PRIMARY KEY(name,stage));
+CREATE TABLE IF NOT EXISTS budget_wait (
+ name TEXT PRIMARY KEY, stage TEXT, resource TEXT, remaining INTEGER, needed INTEGER, checked INTEGER);
+CREATE TABLE IF NOT EXISTS availability (name TEXT PRIMARY KEY, available TEXT);
+CREATE TABLE IF NOT EXISTS review_wake (repo TEXT PRIMARY KEY);
+"""
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("invalid request")
+
+
+def counts(raw):
+    require(isinstance(raw, dict) and all(type(raw.get(k)) is int and 0 <= raw[k] <= 10**9 for k in RESOURCES))
+    return {k: raw[k] for k in RESOURCES}
+
+
+def stages(values):
+    require(isinstance(values, list) and all(s in STAGES for s in values))
+    return ",".join(s for s in STAGES if s in values)
+
+
+class Coordinator:
+    def __init__(self, directory):
+        directory = Path(directory)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.db = directory / "pool.sqlite"
+        self.key = directory / "admin.key"
+        if not self.key.exists():
+            with self.key.open("x", encoding="ascii") as stream:
+                stream.write(secrets.token_urlsafe(32))
+            self.key.chmod(0o600)
+        self.admin = digest(self.key.read_text(encoding="ascii").strip())
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executescript(SCHEMA)
+        self.db.chmod(0o600)
+
+    def add(self, name, repo, allowed):
+        require(re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", name) and
+                re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repo))
+        repo = repo.lower()
+        token = secrets.token_urlsafe(32)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO nodes(name,secret,repo,stages) VALUES(?,?,?,?)",
+                       (name, digest(token), repo, stages(allowed)))
+            db.executemany("INSERT OR IGNORE INTO queue(repo,stage) VALUES(?,?)", [(repo, s) for s in STAGES])
+        return {"node": name, "repository": repo, "token": token, "url": "http://127.0.0.1:8741"}
+
+    def call(self, action, token, data):
+        with closing(sqlite3.connect(self.db, timeout=5)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            if secrets.compare_digest(self.admin, digest(token)):
+                return self.control(db, action, data, now)
+            node = db.execute("SELECT * FROM nodes WHERE secret=?", (digest(token),)).fetchone()
+            if not node or node["name"] != data.get("node") or node["repo"] != data.get("repository"):
+                raise PermissionError
+            name = node["name"]
+            if action == "catalog":
+                return self.catalog(db, node, data, now)
+            if action in ("observe", "publish", "release"):
+                return self.observe(db, action, node, data, now)
+            if action == "hello":
+                models = data.get("models", "")
+                require(isinstance(models, str) and len(models) <= 500)
+                db.execute("UPDATE nodes SET seen=?,models=?,state=? WHERE name=?",
+                           (now, models, "paused" if data.get("paused") else "online", name))
+                enabled = stages(data.get("available", [])).split(",")
+                assigned = node["stages"].split(",") if node["stages"] else []
+                db.execute("INSERT OR REPLACE INTO availability VALUES(?,?)", (name, ",".join(enabled)))
+                wake = []
+                if not data.get("paused") and not db.execute(
+                        "SELECT 1 FROM runs WHERE node=? AND finished IS NULL", (name,)).fetchone():
+                    for row in db.execute("""SELECT r.stage FROM requests r JOIN queue q USING(repo,stage)
+                        WHERE r.repo=? AND q.enabled AND r.notified_until<=? AND q.due<=?
+                        AND (r.stage='fix' OR NOT EXISTS
+                             (SELECT 1 FROM runs WHERE repo=r.repo AND finished IS NULL))
+                        ORDER BY r.queued""", (node["repo"], now, now)):
+                        stage = row["stage"]
+                        if stage in assigned and stage in enabled:
+                            db.execute("UPDATE requests SET notified_until=? WHERE repo=? AND stage=?",
+                                       (now + STALE, node["repo"], stage))
+                            wake.append(stage)
+                            break
+                    # Only wake a pending local FIX. Admission, budgets and binding remain mandatory.
+                    if (not wake and "fix" in assigned and "fix" in enabled
+                            and db.execute("SELECT 1 FROM refill WHERE repo=?", (node["repo"],)).fetchone()):
+                        self.refill(db, node, now, wake)
+                return {"stages": assigned, "wake": wake}
+            if action in ("claim", "check"):
+                return self.claim(db, node, data, now, action == "check")
+            if action not in ("finish", "bind", "beat"):
+                raise PermissionError
+            run = db.execute("SELECT * FROM runs WHERE token=? AND node=?",
+                             (digest(data["ticket"]), name)).fetchone()
+            if not run:
+                raise PermissionError
+            if run["finished"] is not None:
+                if (action == "finish" and run["phase"] == "done"
+                        and run["status"] == data.get("status") and run["result"] == data.get("result", "")):
+                    return {"ok": True}
+                raise PermissionError
+            rid = run["id"]
+            if action == "finish":
+                status, result = data["status"], data.get("result", "")
+                require(status in ("completed", "failed", "cancelled", "pending", "rate_limited")
+                        and isinstance(result, str) and len(result) <= 160)
+                db.execute("UPDATE runs SET finished=?,phase='done',status=?,result=? WHERE id=?",
+                           (now, status, result, rid))
+                if (run["exact"] and run["stage"] == "fix" and status == "completed"
+                        and result in ("ГОТОВО", "УЖЕ СДЕЛАНО")):
+                    db.execute("DELETE FROM fix_recovery WHERE repo=? AND number=? AND node=?",
+                               (run["repo"], run["number"], name))
+                    if result == "ГОТОВО" and run["number"] and len(run["revision"]) == 40:
+                        # Only wake the normal REVIEW queue. Never nominate a target or pass a lease.
+                        db.execute("""INSERT OR IGNORE INTO requests(repo,stage,queued)
+                                      SELECT repo,stage,? FROM queue JOIN review_wake USING(repo)
+                                      WHERE repo=? AND stage='review' AND enabled""", (now, run["repo"]))
+                return {"ok": True}
+            if run["seen"] < now - STALE:
+                return {"ok": False, "reason": "quarantine"}
+            if action == "bind":
+                require(run["phase"] == "selecting" and run["exact"])
+                number, revision = data["number"], data["revision"]
+                require(type(number) is int and 0 < number < 2**63 and
+                        re.fullmatch(r"[a-f0-9]{40}([a-f0-9]{24})?", revision))
+                require(not db.execute("SELECT 1 FROM fix_recovery WHERE repo=? AND number=? AND node<>?",
+                                       (run["repo"], number, name)).fetchone())
+                # A different PR can be admitted only after the first election is durable.
+                db.execute("UPDATE runs SET phase='running',number=?,revision=? WHERE id=?",
+                           (number, revision, rid))
+            elif action != "beat":
+                raise ValueError
+            db.execute("UPDATE runs SET seen=? WHERE id=?", (now, rid))
+            return {"ok": True}
+
+    @staticmethod
+    def retry_selection(db, node, queue, now):
+        # A deferred exact FIX without a bound target never reached a provider.
+        # Permit one local retry per interval, even after a coordinator restart.
+        recent = db.execute("""SELECT node,started,finished,exact,number,status FROM runs
+                                WHERE repo=? AND stage='fix' ORDER BY id DESC LIMIT 2""",
+                            (node["repo"],)).fetchall()
+        if not recent:
+            return False
+        last = recent[0]
+        interval = queue["due"] - last["started"]
+        return (last["node"] == node["name"] and last["exact"] and last["number"] is None
+                and last["status"] == "pending" and last["finished"] is not None
+                and now >= last["finished"] + 30
+                and (len(recent) == 1 or recent[1]["started"] <= last["started"] - interval))
+
+    @staticmethod
+    def catalog(db, node, data, now):
+        # Discovery only. Never expose GitHub bodies, credentials or execution authority.
+        repo = node["repo"]
+        if "entries" in data:
+            entries, captured = data["entries"], data["captured"]
+            require(type(captured) is int and now - 300 < captured <= now + 15)
+            require(isinstance(entries, dict) and entries and set(entries) <= set(STAGES))
+            for items in entries.values():
+                require(isinstance(items, list) and len(items) <= 150 and
+                        all(type(n) is int and 0 < abs(n) < 10**9 for n in items)
+                        and len(set(map(abs, items))) == len(items))
+            changed = db.execute("""INSERT INTO catalog VALUES(?,?,?,?)
+                ON CONFLICT(repo) DO UPDATE SET producer=excluded.producer,
+                captured=excluded.captured,entries=excluded.entries
+                WHERE excluded.captured>catalog.captured""",
+                (repo, node["name"], captured, json.dumps(entries))).rowcount
+            if changed:
+                # A foreground scan also satisfies the background discovery interval.
+                db.execute("INSERT OR IGNORE INTO observations(repo) VALUES(?)", (repo,))
+                db.execute("UPDATE observations SET due=max(due,?) WHERE repo=?", (captured+150, repo))
+        row = db.execute("SELECT * FROM catalog WHERE repo=?", (repo,)).fetchone()
+        if not row or now-row["captured"] >= 900:
+            return {"catalog": None}
+        return {"catalog": {**dict(row), "entries": json.loads(row["entries"])}}
+
+    @staticmethod
+    def observe(db, action, node, data, now):
+        # Advisory counters only. Neither dispatch nor a write gate reads this table.
+        repo, name = node["repo"], node["name"]
+        db.execute("INSERT OR IGNORE INTO observations(repo) VALUES(?)", (repo,))
+        row = db.execute("SELECT * FROM observations WHERE repo=?", (repo,)).fetchone()
+        if action == "observe":
+            # Background counters must not compete with either worker's live
+            # execution or spend its remaining REST reserve. Never block a
+            # publish/release, a foreground scan or an admission check here.
+            if (db.execute("""SELECT 1 FROM runs WHERE repo=? AND finished IS NULL
+                              AND seen>=? LIMIT 1""", (repo, now-STALE)).fetchone()
+                    or db.execute("""SELECT 1 FROM quota_retry JOIN nodes USING(name)
+                                     WHERE repo=? AND retry>? LIMIT 1""", (repo, now)).fetchone()):
+                db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
+                return {"wait": 60}
+            if row["expires"] > now or row["due"] > now:
+                db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
+                return {"wait": min(120, max(row["expires"], row["due"]) - now)}
+            ticket = secrets.token_urlsafe(32)
+            db.execute("UPDATE observations SET owner=?,ticket=?,expires=? WHERE repo=?",
+                       (name, digest(ticket), now+300, repo))
+            return {"ticket": ticket, "delivery": row["delivery"], "age": now-row["captured"]}
+        require(row["owner"] == name and row["expires"] > now
+                and secrets.compare_digest(row["ticket"], digest(data["ticket"])))
+        due = now + 20
+        if action == "publish":
+            queues = data["queues"]
+            require(isinstance(queues, dict) and queues and set(queues) <= set(STAGES)
+                    and all(type(v) is int and 0 <= v < 10**8 for v in queues.values()))
+            captured = data["captured"]
+            require(type(captured) is int and now-300 < captured <= now+15 and captured >= row["captured"])
+            delivery = data.get("delivery", "")
+            require(isinstance(delivery, str) and re.fullmatch(r"[a-f0-9]{0,64}", delivery))
+            db.execute("""UPDATE observations SET producer=?,captured=?,queues=?,delivery=?,scans=scans+1
+                          WHERE repo=?""", (name, captured, json.dumps(queues), delivery, repo))
+            due = max(now+30, captured+150)
+        elif data.get("unchanged") and row["delivery"] and now-row["captured"] < 240:
+            due = row["captured"] + 240
+            db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
+        db.execute("UPDATE observations SET owner=NULL,ticket=NULL,expires=0,due=? WHERE repo=?", (due, repo))
+        return {"wait": max(1, due-now)}
+
+    def refill(self, db, node, now, wake):
+        repo = node["repo"]
+        # Reserve one notification per productive run. Never accelerate a failed or empty poll.
+        last = db.execute("SELECT * FROM runs WHERE repo=? ORDER BY id DESC LIMIT 1", (repo,)).fetchone()
+        if not last or last["stage"] not in ("fix", "review", "merge"):
+            return
+        if last["stage"] == "fix" and not (last["exact"] and last["number"]):
+            return
+        active = last["finished"] is None
+        if active and last["stage"] != "fix":
+            return
+        if not active and (last["status"] != "completed" or last["result"] != "ГОТОВО"):
+            return
+        # A queued whole-repository stage must not starve. Fill a parallel slot only
+        # beside a FIX already running when that request arrived, never chain past it.
+        if db.execute("""SELECT 1 FROM requests JOIN queue USING(repo,stage)
+                       WHERE repo=? AND enabled AND (stage='fix' OR queued<=?)""",
+                      (repo, last["started"] if active else now)).fetchone():
+            return
+        if not self.claim(db, node, {"stage": "fix", "exact": True}, now, True).get("ok"):
+            return
+        if db.execute("INSERT OR IGNORE INTO refill_notice VALUES(?)", (last["id"],)).rowcount:
+            wake.append("fix")
+
+    def claim(self, db, node, data, now, check):
+        repo, stage = node["repo"], data["stage"]
+        require(stage in STAGES)
+        if stage not in node["stages"].split(","):
+            return {"wait": "stage not assigned"}
+        queue = db.execute("SELECT * FROM queue WHERE repo=? AND stage=?", (repo, stage)).fetchone()
+        if not queue["enabled"]:
+            return {"wait": "central pause"}
+        exact = stage == "fix" and data.get("exact") is True
+        recovery = (db.execute("SELECT number,node FROM fix_recovery WHERE repo=?", (repo,)).fetchall()
+                    if stage == "fix" else [])
+        if recovery and not exact:
+            return {"wait": "FIX recovery requires exact selection"}
+        busy = db.execute("SELECT * FROM runs WHERE finished IS NULL").fetchall()
+        peers = [r for r in busy if r["repo"] == repo]
+        if any(r["node"] == node["name"] for r in busy):
+            return {"wait": "node busy"}
+        # A scheduled FIX can race a queued MERGE even without a refill
+        # notification. Preserve one parallel slot only for FIX work that
+        # already started before the request. Never preempt a running task.
+        if stage == "fix" and not recovery:
+            waiting = db.execute("""SELECT r.queued FROM requests r JOIN queue q USING(repo,stage)
+                WHERE r.repo=? AND r.stage='merge' AND q.enabled AND q.due<=?
+                AND EXISTS (SELECT 1 FROM nodes n JOIN availability a USING(name)
+                    WHERE n.repo=r.repo AND n.state='online' AND n.seen>=?
+                    AND instr(','||n.stages||',', ',merge,')>0
+                    AND instr(','||a.available||',', ',merge,')>0
+                    AND NOT EXISTS (SELECT 1 FROM quota_retry t WHERE t.name=n.name
+                                    AND t.stage='merge' AND t.retry>?))
+                AND NOT EXISTS (SELECT 1 FROM requests f WHERE f.repo=r.repo
+                                AND f.stage='fix' AND f.queued<r.queued)""",
+                (repo, now, now-STALE, now)).fetchone()
+            if waiting and (not peers or waiting["queued"] <= peers[0]["started"]):
+                return {"wait": "queued MERGE has priority"}
+        if peers:
+            # A whole-stage skill can touch any item. Only signed exact FIX work may overlap.
+            if (not exact or len(peers) >= 2 or any(not r["exact"] or r["phase"] != "running"
+                                                    or r["seen"] < now - STALE for r in peers)):
+                return {"wait": "repository busy"}
+        elif queue["due"] > now and not (exact and self.retry_selection(db, node, queue, now)):
+            return {"wait": "cooldown"}
+        if check:
+            # Negative hint only. An admission still requires fresh worker measurements.
+            if db.execute("""UPDATE quota_retry SET skipped=skipped+1
+                             WHERE name=? AND stage=? AND retry>?""",
+                          (node["name"], stage, now)).rowcount:
+                return {"wait": "shared GitHub budget: core"}
+            return {"ok": True}
+        cost = counts(data["cost"])
+        remaining = counts(data["remaining"])
+        reserve = counts(data["reserve"])
+        reset = data.get("core_reset")
+        if type(reset) is not int or not now < reset <= now + 3660:
+            reset = None
+        db.execute("DELETE FROM quota_samples WHERE checked<?", (now-86400,))
+        db.execute("INSERT OR REPLACE INTO quota_samples VALUES(?,?,?,?,?)",
+                   (node["name"], now, stage, remaining["core"], reset))
+        # Alternating FIX and MERGE probes must not evict each other's
+        # unexpired denials. A fresh claim replaces only its own hint.
+        db.execute("DELETE FROM quota_retry WHERE retry<=? OR (name=? AND stage=?)",
+                   (now, node["name"], stage))
+        for k in RESOURCES:
+            total = sum(json.loads(r["cost"])[k] for r in busy)
+            if remaining[k] < total + cost[k] + reserve[k]:
+                db.execute("INSERT OR REPLACE INTO budget_wait VALUES(?,?,?,?,?,?)",
+                           (node["name"], stage, k, remaining[k], total + cost[k] + reserve[k], now))
+                # Never cache a denial caused solely by another run's temporary reservation.
+                if k == "core" and remaining[k] < cost[k] + reserve[k] and reset:
+                    db.execute("INSERT INTO quota_retry(name,stage,retry) VALUES(?,?,?)",
+                               (node["name"], stage, min(now + 600, reset)))
+                return {"wait": "shared GitHub budget: " + k}
+        attempt, model = data["attempt"], data["model"]
+        require(isinstance(attempt, str) and 0 < len(attempt) < 120 and isinstance(model, str) and len(model) <= 160)
+        token = secrets.token_urlsafe(32)
+        db.execute("""INSERT INTO runs(token,node,repo,stage,attempt,model,started,seen,phase,cost,exact)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                   (digest(token), node["name"], repo, stage, attempt, model, now, now,
+                    "selecting" if exact else "running", json.dumps(cost), exact))
+        db.execute("DELETE FROM budget_wait WHERE name=?", (node["name"],))
+        db.execute("UPDATE queue SET due=?+cooldown WHERE repo=? AND stage=?", (now, repo, stage))
+        db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
+        excluded = {row["number"] for row in peers}
+        excluded.update(row["number"] for row in recovery if row["node"] != node["name"])
+        return {"ticket": token, "excluded": sorted(excluded), "exact": exact}
+
+    def control(self, db, action, data, now):
+        if action == "status":
+            def rows(sql):
+                return [dict(row) for row in db.execute(sql)]
+            nodes = rows("""SELECT name,repo,stages,seen,models,state,available FROM nodes
+                            LEFT JOIN availability USING(name) ORDER BY name""")
+            for n in nodes:
+                wait = db.execute("""SELECT stage,resource,remaining,needed,checked,retry,skipped
+                                     FROM budget_wait LEFT JOIN quota_retry USING(name,stage)
+                                     WHERE name=? AND (checked>? OR retry>?)""",
+                                  (n["name"], now-180, now)).fetchone()
+                n["budget_wait"] = dict(wait) if wait else None
+                n["busy_seconds"] = db.execute("""
+                    SELECT coalesce(sum(max(0,min(?,CASE WHEN phase='resolved' OR finished IS NULL AND seen<?
+                        THEN seen ELSE coalesce(finished,?) END)-max(started,?))),0)
+                    FROM runs WHERE node=? AND (finished IS NULL OR finished>?)""",
+                    (now, now-STALE, now, now-86400, n["name"], now-86400)).fetchone()[0]
+            return {"now": now, "stale": STALE, "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
+                    "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
+                    "catalogs": rows("SELECT * FROM catalog WHERE captured>%d" % (now-900)),
+                    "observations": rows("""SELECT repo,producer,captured,queues,scans,skips,owner,expires
+                                            FROM observations ORDER BY repo"""),
+                    "nodes": nodes,
+                    "queue": rows("""SELECT q.*,r.queued,w.repo IS NOT NULL AS after_fix
+                                     FROM queue q LEFT JOIN requests r USING(repo,stage)
+                                     LEFT JOIN review_wake w ON w.repo=q.repo AND q.stage='review'
+                                     ORDER BY q.repo,q.rowid"""),
+                    "runs": rows("""SELECT id,node,repo,stage,attempt,model,started,seen,phase,finished,number,
+                                    revision,result,status,cost FROM runs ORDER BY finished IS NULL DESC,id DESC LIMIT 100""")}
+        if action == "refill":
+            require(type(data["enabled"]) is bool and db.execute(
+                "SELECT 1 FROM queue WHERE repo=? AND stage='fix'", (data["repo"],)).fetchone())
+            db.execute("INSERT OR IGNORE INTO refill VALUES(?)" if data["enabled"]
+                       else "DELETE FROM refill WHERE repo=?", (data["repo"],))
+            return {"ok": True}
+        if action == "review-after-fix":
+            require(type(data["enabled"]) is bool and db.execute(
+                "SELECT 1 FROM queue WHERE repo=? AND stage='review'", (data["repo"],)).fetchone())
+            if data["enabled"]:
+                db.execute("INSERT OR IGNORE INTO review_wake(repo) VALUES(?)", (data["repo"],))
+            else:
+                db.execute("DELETE FROM review_wake WHERE repo=?", (data["repo"],))
+            return {"ok": True}
+        if action in ("pin-fix", "unpin-fix"):
+            require(type(data["id"]) is int)
+            run = db.execute("SELECT * FROM runs WHERE id=?", (data["id"],)).fetchone()
+            require(run and run["exact"] and run["stage"] == "fix" and run["finished"]
+                    and run["number"] and len(run["revision"]) == 40)
+            # Do not change election exclusions under an already claimed task.
+            require(not db.execute("SELECT 1 FROM runs WHERE repo=? AND stage='fix' AND finished IS NULL",
+                                   (run["repo"],)).fetchone())
+            if action == "unpin-fix":
+                cursor = db.execute("DELETE FROM fix_recovery WHERE run_id=?", (run["id"],))
+            else:
+                require(run["status"] == "failed"
+                        or (run["status"] == "completed" and run["result"] == "НЕ СМОГ"))
+                require(not db.execute("SELECT 1 FROM runs WHERE repo=? AND number=? AND id>?",
+                                       (run["repo"], run["number"], run["id"])).fetchone())
+                require(db.execute("SELECT 1 FROM nodes WHERE name=? AND repo=? AND "
+                                   "instr(','||stages||',', ',fix,')>0",
+                                   (run["node"], run["repo"])).fetchone())
+                cursor = db.execute("INSERT OR IGNORE INTO fix_recovery VALUES(?,?,?,?)",
+                                    (run["repo"], run["number"], run["node"], run["id"]))
+        elif action == "enqueue":
+            cursor = db.execute("""INSERT OR IGNORE INTO requests(repo,stage,queued)
+                                   SELECT repo,stage,? FROM queue WHERE repo=? AND stage=? AND enabled""",
+                                (now, data["repo"], data["stage"]))
+        elif action == "withdraw":
+            cursor = db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (data["repo"], data["stage"]))
+        elif action == "assign":
+            cursor = db.execute("UPDATE nodes SET stages=? WHERE name=?", (stages(data["stages"]), data["node"]))
+        elif action == "schedule":
+            require(type(data["enabled"]) is bool and type(data["cooldown"]) is int and
+                    0 <= data["cooldown"] <= 86400)
+            cursor = db.execute("UPDATE queue SET enabled=?,cooldown=? WHERE repo=? AND stage=?",
+                                (data["enabled"], data["cooldown"], data["repo"], data["stage"]))
+        elif action == "resolve":
+            # A timeout never releases ownership on its own.
+            require(data["confirmation"] == "STOPPED " + str(data["id"]))
+            cursor = db.execute("""UPDATE runs SET finished=?,phase='resolved',status='stopped'
+                                WHERE id=? AND finished IS NULL AND seen<? AND NOT EXISTS
+                                (SELECT 1 FROM queue WHERE repo=runs.repo AND enabled=1)""",
+                                (now, data["id"], now - STALE))
+        else:
+            raise PermissionError
+        require(cursor.rowcount == 1)
+        return {"ok": True}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def respond(self, code, body, mime="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; "
+                         "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path != "/":
+            return self.respond(404, b"{}")
+        self.respond(200, Path(__file__).with_name("static").joinpath("pool.html").read_bytes(), "text/html")
+
+    def do_POST(self):
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or not self.path.startswith("/v1/"):
+            return self.respond(403, b"{}")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            require(0 < size <= 16384)
+            data = json.loads(self.rfile.read(size))
+            require(isinstance(data, dict))
+            result = self.server.pool.call(self.path[4:], auth[7:], data)
+        except PermissionError:
+            return self.respond(403, b"{}")
+        except (ValueError, KeyError, TypeError, sqlite3.Error, OverflowError):
+            return self.respond(409, b"{}")
+        self.respond(200, json.dumps(result).encode())
+
+    def log_message(self, *args):
+        pass
+
+
+def exchange():
+    """One node message on SSH stdin. No administrative actions or arbitrary destinations."""
+    request = json.loads(sys.stdin.buffer.readline(16385))
+    action = request["action"]
+    require(action in ("catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release"))
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{43}", request["token"]))
+    with closing(http.client.HTTPConnection("127.0.0.1", 8741, timeout=8)) as connection:
+        connection.request("POST", "/v1/" + action, json.dumps(request["data"]),
+                           {"Authorization": "Bearer " + request["token"]})
+        response = connection.getresponse()
+        require(response.status == 200)
+        sys.stdout.buffer.write(response.read(16384))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=Path.home() / ".promptpilot-pool")
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("serve").add_argument("--port", type=int, default=8741)
+    add = sub.add_parser("add")
+    add.add_argument("node")
+    add.add_argument("repository")
+    add.add_argument("--stages", choices=STAGES, nargs="+", default=["fix"])
+    sub.add_parser("status")
+    sub.add_parser("exchange")
+    args = parser.parse_args()
+    if args.action == "exchange":
+        return exchange()
+    if os.name == "posix":
+        os.umask(0o077)
+    pool = Coordinator(args.data)
+    if args.action == "add":
+        print(json.dumps(pool.add(args.node, args.repository, args.stages)))
+    elif args.action == "status":
+        print(json.dumps(pool.call("status", pool.key.read_text().strip(), {}), indent=2))
+    else:
+        with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+            server.pool = pool
+            server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

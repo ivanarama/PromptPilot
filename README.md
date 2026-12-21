@@ -18,6 +18,8 @@ PromptPilot ставит задачи в очередь, запускает их
 
 [Как развернуть конвейер OneBase на другом компьютере с Windows](docs/onebase-windows.md)
 
+[Как объединить два компьютера через координатор и сохранить локальный режим](docs/pool.md)
+
 <p align="center">
   <img src="docs/screenshots/task-queue.png" alt="Очередь задач PromptPilot" width="960">
 </p>

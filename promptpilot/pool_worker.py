@@ -1,0 +1,270 @@
+"""Outbound-only coordinator client. Remote responses never supply executable commands."""
+from contextvars import ContextVar
+from datetime import timezone
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+
+from .pool import RESOURCES, STAGES
+
+current = ContextVar("pool_attempt", default=None)
+
+
+def result_summary(task):
+    """Report the local reason category only. Never forward raw stderr or task data."""
+    if task.status.value not in {"pending", "rate_limited"}:
+        return (task.verdict or "")[:160]
+    error = task.error or ""
+    if task.status.value == "rate_limited":
+        reason = "Лимит провайдера"
+    elif error.startswith("Проверка окружения исполнителя"):
+        reason = "Проверка окружения исполнителя"
+    elif error.startswith(("GitHub API", "GitHub budget", "Журнал резервов GitHub")):
+        reason = "Бюджет GitHub API"
+    elif error.startswith(("GitHub scan уже выполняется", "Required pipeline snapshot unavailable: refresh_blocked=scan_in_progress")):
+        reason = "Идёт локальное сканирование GitHub"
+    elif error.startswith(("Required pipeline snapshot", "WIP: обновление снимка",
+                           "WIP: свежий полный снимок", "WIP: нет полного снимка")):
+        reason = "Нет свежего снимка очереди"
+    elif error.startswith("WIP:"):
+        reason = "Ограничение приёма задач"
+    elif error.startswith("Pool"):
+        reason = "Координатор не подтвердил запуск"
+    else:
+        reason = "Отложено, см. локальное расписание"
+    deadlines = [dt.astimezone(timezone.utc) for dt in (task.next_run_at, task.scheduled_at) if dt]
+    if deadlines:
+        reason += " · повтор " + max(deadlines).strftime("%d.%m %H:%M:%S UTC")
+    return reason
+
+
+class Client:
+    def __init__(self, config):
+        self.config = config
+        match = re.fullmatch(r"http://127\.0\.0\.1:(\d{1,5})", config["url"])
+        if not match or not config["token"] or not config["node"] or not config["repository"]:
+            raise ValueError("Invalid coordinator configuration")
+        self.port = int(match[1])
+        self.ssh = config.get("ssh")
+        if self.ssh is not None and not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", self.ssh):
+            raise ValueError("Invalid SSH destination")
+
+    @classmethod
+    def local(cls):
+        return cls(json.loads(Path(os.environ["PP_POOL_CONFIG"]).read_text(encoding="utf-8-sig")))
+
+    def call(self, action, **params):
+        config = self.config
+        body = json.dumps(dict(params, node=config["node"], repository=config["repository"]))
+        if self.ssh:
+            envelope = {"action": action, "token": config["token"], "data": json.loads(body)}
+            result = subprocess.run(
+                ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
+                 self.ssh, "python3 ~/.local/share/promptpilot-coordinator/pool.py exchange"],
+                input=json.dumps(envelope).encode() + b"\n", capture_output=True, timeout=16, check=True)
+            return json.loads(result.stdout)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
+        try:
+            conn.request("POST", "/v1/" + action, body,
+                         {"Authorization": "Bearer " + config["token"], "Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"pool {action} HTTP {response.status}")
+            return json.loads(response.read(16384))
+        finally:
+            conn.close()
+
+
+def announce(stop):
+    from . import db, pipeline_insights as pi
+    client = Client.local()
+
+    def loop():
+        while not stop.is_set():
+            try:
+                rows = db.list_series()
+                models = {s.get("model") for s in rows if s.get("model")}
+                ready = {}
+                for row in rows:
+                    if row["paused"] or row["ended"] or row["next_status"] != "pending":
+                        continue
+                    task = db.get_task(row["next_task_id"])
+                    match = pi._matching_queue(task) if task else None
+                    if (match and match[1]["repository"].lower() == client.config["repository"]
+                            and match[2]["id"] in STAGES):
+                        ready[match[2]["id"]] = row["id"]
+                reply = client.call("hello", models=", ".join(sorted(models))[:500],
+                                    available=list(ready), paused=db.is_paused())
+                for stage in reply["wake"]:
+                    if stage in ready and not db.is_paused():
+                        db.request_pipeline_series_wake(ready[stage])
+            except Exception as exc:
+                print(f"Pool heartbeat unavailable ({type(exc).__name__})", flush=True)
+            stop.wait(30)
+    threading.Thread(target=loop, daemon=True, name="pp-pool-node").start()
+
+    def catalog_loop():
+        from . import pool_catalog
+        while not stop.is_set():
+            try:
+                pool_catalog.sync(client)
+            except Exception as exc:
+                print(f"Pool catalog unavailable ({type(exc).__name__})", flush=True)
+            stop.wait(90)
+    threading.Thread(target=catalog_loop, daemon=True, name="pp-pool-catalog").start()
+
+
+def budget(profile):
+    from . import pipeline_insights as pi
+    policy = pi._github_budget_policy(profile)
+    if not policy or not policy.get("costs"):
+        raise ValueError("pool requires a costed GitHub budget")
+    limits = pi._github_rate_limits(verify_rest_core=policy.get("verify_rest_core", False))
+    return {"cost": {k: max(row[k] for row in policy["costs"].values()) for k in RESOURCES},
+            "core_reset": limits["core"]["reset"],
+            "remaining": {k: limits[k]["remaining"] for k in RESOURCES},
+            "reserve": policy["minimum_remaining"]}
+
+
+def wait_for_local_scan(task, profile):
+    """Do not occupy the pool or spend a stage cooldown waiting for a dashboard scan."""
+    from . import merge_checkpoint, merge_election_source, pipeline_insights as pi
+    policy = pi._github_budget_policy(profile)
+    if not policy or merge_election_source._scan_owner(policy["lease_scope"]) is None:
+        return None
+    deadline = time.monotonic() + min(60, policy["busy_retry_seconds"])
+    while True:
+        if not merge_checkpoint._live_claim(task):
+            return "local task paused or changed"
+        if merge_election_source._scan_owner(policy["lease_scope"]) is None:
+            if pi._matching_queue(task)[1] != profile:
+                return "local profile changed"
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "local GitHub scan still running"
+        time.sleep(min(3, remaining))
+
+
+def acquire(task):
+    from . import pipeline_insights as pi
+    from .config import DEFAULT_CLI, load_providers
+    client = Client.local()
+    match = pi._matching_queue(task)
+    if not match or match[1]["repository"].lower() != client.config["repository"]:
+        return None, "unassigned project"
+    _, profile, queue = match
+    stage = queue["id"]
+    provider = load_providers().get(task.provider or DEFAULT_CLI, {})
+    if (stage not in STAGES or task.machine or task.detached or task.worktree or task.herdr_target
+            or provider.get("executor") == "herdr"
+            or pi._queue_replica_count(queue) != 1):
+        return None, "requires a dedicated local headless pipeline series"
+    fix = client.config.get("fix_config") if stage == "fix" else None
+    if fix and (not Path(fix).is_absolute() or not Path(fix).is_file() or queue.get("execution")):
+        return None, "invalid exact FIX configuration"
+    params = {"stage": stage, "exact": bool(fix)}
+    check = client.call("check", **params)
+    if not check.get("ok"):
+        return None, check.get("wait", "not admitted")
+    wait = wait_for_local_scan(task, profile)
+    if wait:
+        return None, wait
+    reply = client.call("claim", **params, attempt=f"{task.id}@{task.started_at.isoformat()}",
+                        model=f"{task.model or task.provider} {task.effort or ''}".strip(), **budget(profile))
+    if "ticket" not in reply:
+        return None, reply.get("wait", "not admitted")
+    if reply["exact"] != bool(fix):
+        raise RuntimeError("Unexpected pool assignment")
+    return Attempt(client, reply, stage, fix), None
+
+
+class Attempt:
+    def __init__(self, client, reply, stage, fix):
+        self.client, self.stage, self.fix = client, stage, fix
+        self.ticket = reply["ticket"]
+        self.excluded = reply["excluded"]
+        self.allowed = None
+        self.stop = threading.Event()
+        self.context = current.set(self)
+        threading.Thread(target=self.beat, daemon=True, name="pp-pool-lease").start()
+
+    def beat(self):
+        while not self.stop.wait(30):
+            try:
+                if not self.client.call("beat", ticket=self.ticket)["ok"]:
+                    return
+            except Exception:
+                # Keep retrying. A missed heartbeat cannot transfer ownership.
+                pass
+
+    def confirm(self, task, route):
+        if route.get("queue_id") != self.stage:
+            return False
+        if not self.fix:
+            return self.client.call("beat", ticket=self.ticket)["ok"]
+        reservation = route.get("pipeline_target_reservation") or {}
+        if (reservation.get("repository") != self.client.config["repository"]
+                or reservation.get("stage") not in ("fix-pr", "fix-issue")
+                or reservation.get("task_id") != task.id or not route.get("gate_command")
+                or reservation.get("number") in self.excluded or not route.get("next_already_run")
+                or (self.allowed is not None and reservation.get("number") not in self.allowed)):
+            return False
+        return self.client.call("bind", ticket=self.ticket, number=reservation["number"],
+                                revision=reservation["head"])["ok"]
+
+    def close(self, task, stopped):
+        self.stop.set()
+        current.reset(self.context)
+        if not stopped:
+            return
+        from . import db
+        latest = db.get_task(task.id)
+        if latest is not None and latest.status.value != "running":
+            deliver_finish(self.client, self.ticket, latest.status.value, result_summary(latest))
+
+
+def deliver_finish(client, ticket, status, result):
+    """Retry only a terminal receipt. A lost reply must not restart the stage."""
+    for delay in (0, 3, 10, 30):
+        if delay:
+            time.sleep(delay)
+        try:
+            return client.call("finish", ticket=ticket, status=status, result=result)
+        except (OSError, subprocess.SubprocessError, http.client.HTTPException, json.JSONDecodeError):
+            if delay == 30:
+                raise
+
+
+def exact_election(task, queue):
+    attempt = current.get()
+    if not attempt or not attempt.fix:
+        return None
+    if queue["id"] != "fix" or queue.get("execution") or task.machine or task.detached:
+        raise RuntimeError("pool FIX changed during admission")
+    return {"mode": "auto", "stage": "fix", "command": [
+        sys.executable, "-m", "promptpilot.project_pipeline", "--config", attempt.fix, "next", "fix"
+    ], "timeout_seconds": 360}, attempt.excluded
+
+
+def main():
+    """Check transport and assignment without claiming work or calling a model."""
+    import argparse
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("config", type=Path)
+    args = parser.parse_args()
+    client = Client(json.loads(args.config.read_text(encoding="utf-8-sig")))
+    print(client.config["node"], client.config["repository"])
+    for stage in STAGES:
+        result = client.call("check", stage=stage, exact=bool(client.config.get("fix_config")))
+        print(stage.upper(), result.get("wait", "available"))
+
+
+if __name__ == "__main__":
+    main()

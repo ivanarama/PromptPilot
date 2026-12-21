@@ -1606,6 +1606,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         except Exception as exc:
             gate = None
             print(f"  !! pipeline dispatch gate unavailable for #{task.id}: {exc}", flush=True)
+            if os.environ.get("PP_POOL_CONFIG"):
+                gate = {"action": "defer", "defer_for": "5m", "reason": "Pool dispatch gate unavailable"}
         if gate:
             reason = gate["reason"]
             if gate["action"] == "restrict_prompt":
@@ -1647,6 +1649,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     target_heartbeat = None
     prepared_review = None
     integration_provider = None
+    escalation_provider = None
     if task.series_id:
         try:
             from . import pipeline_insights
@@ -1717,6 +1720,17 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             )
             print(f"  -> Pipeline preflight completed without agent: {reason}")
             return
+        if os.environ.get("PP_POOL_CONFIG"):
+            from .pool_worker import current
+            attempt = current.get()
+            try:
+                confirmed = attempt is not None and attempt.confirm(task, route)
+            except Exception:
+                confirmed = False
+            if not confirmed:
+                _defer_pipeline_task(task, {"reason": "Pool could not confirm the target"},
+                                     datetime.now(timezone.utc) + timedelta(minutes=2))
+                return
         if route.get('technical_fix') is not None:
             if workorder_check is not None:
                 raise RuntimeError('technical FIX cannot substitute a workorder execution factory')
@@ -1727,6 +1741,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             agent_prompt += "\n\n" + readiness["prompt_constraint"]
         prepared_review = route.get("prepared_review")
         integration_provider = route.get("integration_review_provider")
+        escalation_provider = route.get("review_escalation_provider")
         if prompt_constraint and prompt_constraint not in agent_prompt:
             agent_prompt += "\n\n" + prompt_constraint
         raw_replicas = route.get("pipeline_replicas")
@@ -1798,19 +1813,20 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         elif route.get("mode") == "tool":
             print(f"  -> Pipeline tool route: {route['queue_id']}")
 
-    provider = integration_provider or task.provider or DEFAULT_CLI
+    provider = integration_provider or escalation_provider or task.provider or DEFAULT_CLI
 
     provider_cfg = load_providers().get(provider, {})
-    if integration_provider:
+    if integration_provider or escalation_provider:
         from .config import provider_is_codex
         if (workorder_check is not None or pipeline_replicas or prepared_review or task.session_id
                 or getattr(task, "machine", None) or task.detached or getattr(task, "worktree", False)
                 or task.skip_permissions or getattr(task, "rights", None)
                 or provider_cfg.get("executor") == "herdr" or not provider_cfg.get("prompt_stdin")
                 or not provider_is_codex(provider_cfg) or not provider_cfg.get("cmd")):
-            _mark_failed(task, "Интеграционное REVIEW требует отдельный локальный Codex со stdin", exit_code=-1)
+            _mark_failed(task, "Полный REVIEW требует отдельный локальный Codex со stdin", exit_code=-1)
             return
-        print(f"  -> Интеграционное REVIEW через {provider}")
+        kind = "Третий круг REVIEW" if escalation_provider else "Интеграционное REVIEW"
+        print(f"  -> {kind} через {provider}")
     if workorder_check is not None:
         provider_cfg = workorder_check.provider_snapshot(task, provider_cfg)
     if pipeline_replicas is not None:
@@ -2391,11 +2407,22 @@ def execute_task(task, admission_complete=None):
     """
     from . import workflows
 
+    pool_attempt = None
     try:
         workflows.sync_task(task.id)
     except Exception as exc:
         print(f"  !! workflow start sync #{task.id}: {exc}", flush=True)
     try:
+        if os.environ.get("PP_POOL_CONFIG"):
+            from .pool_worker import acquire
+            try:
+                pool_attempt, reason = acquire(task)
+            except Exception as exc:
+                reason = f"coordinator or budget unavailable ({type(exc).__name__})"
+            if pool_attempt is None:
+                _defer_pipeline_task(task, {"reason": f"Pool: {reason}"},
+                                     datetime.now(timezone.utc) + timedelta(minutes=2))
+                return
         from .workorder_guard import WorkorderAuthorizationError, watch_task
 
         with watch_task(task.id, _close_registered_provider_tree) as workorder_check:
@@ -2426,6 +2453,11 @@ def execute_task(task, admission_complete=None):
         # task's reservation; a hard process crash is recovered by the lease
         # TTL in the database.
         provider_stopped = _close_registered_provider_tree(task.id)
+        if pool_attempt is not None:
+            try:
+                pool_attempt.close(task, provider_stopped)
+            except Exception as exc:
+                print(f"Pool completion needs reconciliation ({type(exc).__name__})", flush=True)
         if not provider_stopped:
             _renew_quarantined_target(task.id)
         try:
@@ -2918,6 +2950,14 @@ def run_worker():
     signal.signal(signal.SIGTERM, stop)
 
     heartbeat_stop = threading.Event()
+    if os.environ.get("PP_POOL_CONFIG"):
+        from .pool_worker import announce
+        if CONCURRENCY != 1:
+            raise RuntimeError("Pool nodes require PP_CONCURRENCY=1")
+        runtime = db.worker_runtime_status()
+        if runtime["state"] == "online" and runtime["pid"] != os.getpid():
+            raise RuntimeError("Stop the existing local worker before joining the pool")
+        announce(heartbeat_stop)
 
     def publish_heartbeat():
         while not heartbeat_stop.is_set():
@@ -2996,6 +3036,7 @@ def run_worker():
             if task_id not in active:
                 task_lanes.pop(task_id, None)
 
+    launcher_reload = False
     while running:
         reap()
 
@@ -3007,6 +3048,11 @@ def run_worker():
                 time.sleep(POLL_INTERVAL)
                 continue
             print("Код обновился — перезапускаю worker...", flush=True)
+            # Windows execv detaches from the scheduled task. Let the owning
+            # launcher start the successor only after the heartbeat is closed.
+            if os.environ.get("PP_POOL_CONFIG") and os.environ.get("PP_RELOAD_VIA_LAUNCHER") == "1":
+                launcher_reload = True
+                break
             os.execv(sys.executable, [sys.executable, "-m", "promptpilot", "worker"])
 
         if (db.is_paused()
@@ -3078,3 +3124,5 @@ def run_worker():
     heartbeat_thread.join(timeout=2)
     db.mark_worker_stopped(os.getpid())
     print("Worker stopped.")
+    if launcher_reload:
+        raise SystemExit(75)

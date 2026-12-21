@@ -3514,7 +3514,8 @@ def test_legacy_merge_preflight_forwarding_is_opt_in(isolated_db, monkeypatch, t
     assert pipeline_insights.execution_route(task, task.prompt, str(tmp_path))["action"] == "complete_empty"
 
 
-def test_integration_review_is_a_separate_opt_in(isolated_db, monkeypatch, tmp_path):
+@pytest.mark.parametrize("standard", [True, False])
+def test_integration_review_is_a_separate_opt_in(isolated_db, monkeypatch, tmp_path, standard):
     task = isolated_db.create_task(TaskCreate(prompt="Example - REVIEW\nrun stage", recurrence="2h"))
     execution = {"mode": "tool", "stage": "review", "prepare_review": ["check"],
                  "command": ["{python}", "pipelinectl.py", "next", "review"]}
@@ -3530,10 +3531,30 @@ def test_integration_review_is_a_separate_opt_in(isolated_db, monkeypatch, tmp_p
 
     assert run()["action"] == "block"
     execution["integration_review_provider"] = "local-codex"
+    if standard:
+        execution.pop("prepare_review")
+        assert run()["action"] == "block"
+        execution["standard_integration_review"] = True
+        assert run()["action"] == "block"
+        execution["command"] = ["{python}", "-m", "promptpilot.project_pipeline",
+                                "--config", "config.json", "next", "review"]
     route = run()
     assert route["mode"] == "skill" and "prepared_review" not in route
     assert route["integration_review_provider"] == "local-codex"
     assert "Не повторяй next" in route["prompt"]
+    if standard:
+        original = preflight["reason"]
+        preflight["reason"] = "third review round requires human-escalation rules"
+        assert run()["action"] == "block"
+        execution["review_escalation_provider"] = "local-codex"
+        retry = run()
+        assert retry["review_escalation_provider"] == "local-codex"
+        assert "Не повторяй next" in retry["prompt"]
+        assert "integration_review_provider" not in retry
+        preflight["handoff"] = {}
+        assert run()["action"] == "block"
+        preflight.pop("handoff")
+        preflight["reason"] = original
     preflight["handoff"] = {}
     assert run()["action"] == "block"
     preflight.pop("handoff")
