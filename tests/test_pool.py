@@ -58,6 +58,41 @@ def hub(tmp_path):
     return hub, clients, request
 
 
+def test_dispatch_idle(hub, monkeypatch):
+    _, _, req = hub
+    now = int(pool.time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    for name in ("first", "second"):
+        req(None, "assign", node=name, stages=["review", "merge"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=30, enabled=True)
+
+    def hello(n=0):
+        return req(n, "hello", available=["review", "merge"])["wake"]
+
+    req(0, "catalog", captured=now, entries={"review": [2, 3]})
+    assert not hello()
+    req(None, "idle-dispatch", repo=REPO, enabled=True)
+    assert not req(0, "hello", available=["review"], paused=True)["wake"]
+    assert hello() == ["review"]
+    assert not hello(1)
+    t = req(0, "claim", **offer("review", False))["ticket"]
+    now += 200
+    req(1, "catalog", captured=now, entries={"review": [3], "merge": [1]})
+    assert not hello(1)
+    req(0, "finish", ticket=t, status="completed")
+    now += 1
+    req(1, "catalog", captured=now, entries={"review": [3, 2]})
+    assert not hello()
+    now += 301
+    assert not hello()
+    req(1, "catalog", captured=now, entries={"review": [3], "merge": [1]})
+    assert hello(1) == ["merge"]
+    now += 301
+    assert not hello()
+    req(1, "catalog", captured=now, entries={"review": [3]})
+    assert hello() == ["review"]
+
+
 def merge_facts():
     return {"number": 2767, "intent": 123, "from": "a"*40, "base": "b"*40, "to": "c"*40, "tree": "d"*40}
 

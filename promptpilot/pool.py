@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS merge_observations (
  ready INTEGER DEFAULT 0, confirmed INTEGER DEFAULT 0, PRIMARY KEY(repo,number,head));
 CREATE TABLE IF NOT EXISTS merge_sends (
  repo TEXT, number INTEGER, head TEXT, run_id INTEGER, PRIMARY KEY(repo,number,head));
+CREATE TABLE IF NOT EXISTS idle_dispatch (repo TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS idle_notice (
+ repo TEXT,stage TEXT,signature TEXT,sent INTEGER,PRIMARY KEY(repo,stage));
 CREATE TABLE IF NOT EXISTS review_wake (repo TEXT PRIMARY KEY);
 """
 
@@ -167,6 +170,8 @@ class Coordinator:
                                        (now + STALE, node["repo"], stage))
                             wake.append(stage)
                             break
+                    if not wake and db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (node["repo"],)).fetchone():
+                        self.dispatch_idle(db, node, now, set(assigned) & set(enabled), wake)
                     # Only wake a pending local FIX. Admission, budgets and binding remain mandatory.
                     if (not wake and "fix" in assigned and "fix" in enabled
                             and db.execute("SELECT 1 FROM refill WHERE repo=?", (node["repo"],)).fetchone()):
@@ -284,6 +289,9 @@ class Coordinator:
                 WHERE excluded.captured>catalog.captured""",
                 (repo, node["name"], captured, json.dumps(entries))).rowcount
             if changed:
+                for stage in ("review", "merge"):
+                    if entries.get(stage) == []:
+                        db.execute("DELETE FROM idle_notice WHERE repo=? AND stage=?", (repo, stage))
                 # A foreground scan also satisfies the background discovery interval.
                 db.execute("INSERT OR IGNORE INTO observations(repo) VALUES(?)", (repo,))
                 db.execute("UPDATE observations SET due=max(due,?) WHERE repo=?", (captured+150, repo))
@@ -334,6 +342,38 @@ class Coordinator:
             db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
         db.execute("UPDATE observations SET owner=NULL,ticket=NULL,expires=0,due=? WHERE repo=?", (due, repo))
         return {"wait": max(1, due-now)}
+
+    def dispatch_idle(self, db, node, now, available, wake):
+        """Notify one idle worker. The usual live election and admission still run."""
+        repo = node["repo"]
+        if db.execute("SELECT 1 FROM runs WHERE repo=? AND finished IS NULL", (repo,)).fetchone():
+            return
+        row = db.execute("SELECT * FROM catalog WHERE repo=? AND captured BETWEEN ? AND ?",
+                         (repo, now - 299, now + 15)).fetchone()
+        if not row:
+            return
+        if db.execute("SELECT 1 FROM idle_notice WHERE repo=? AND sent>?", (repo, now-STALE)).fetchone():
+            return
+        catalog = json.loads(row["entries"])
+        for stage in ("merge", "review"):
+            items = catalog.get(stage)
+            if stage not in available or not items or not all(n > 0 for n in items):
+                continue
+            if db.execute("SELECT 1 FROM requests WHERE repo=? AND stage=?", (repo, stage)).fetchone():
+                continue
+            last = db.execute("SELECT finished FROM runs WHERE repo=? AND stage=? ORDER BY id DESC LIMIT 1",
+                              (repo, stage)).fetchone()
+            if last and row["captured"] <= last["finished"]:
+                continue
+            signature = digest(json.dumps(sorted(items)))
+            notice = db.execute("SELECT * FROM idle_notice WHERE repo=? AND stage=?", (repo, stage)).fetchone()
+            if notice and (notice["signature"] == signature or now - notice["sent"] < STALE):
+                continue
+            if not self.claim(db, node, {"stage": stage}, now, True).get("ok"):
+                continue
+            db.execute("INSERT OR REPLACE INTO idle_notice VALUES(?,?,?,?)", (repo, stage, signature, now))
+            wake.append(stage)
+            return
 
     def refill(self, db, node, now, wake):
         repo = node["repo"]
@@ -442,6 +482,13 @@ class Coordinator:
         db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
         excluded = {row["number"] for row in peers}
         excluded.update(row["number"] for row in recovery if row["node"] != node["name"])
+        if stage in ("review", "merge") and db.execute(
+                "SELECT 1 FROM idle_dispatch WHERE repo=?", (repo,)).fetchone():
+            cat = db.execute("SELECT entries FROM catalog WHERE repo=? AND captured>?", (repo, now-300)).fetchone()
+            items = json.loads(cat["entries"]).get(stage) if cat else None
+            if items:
+                db.execute("INSERT OR REPLACE INTO idle_notice VALUES(?,?,?,?)",
+                           (repo, stage, digest(json.dumps(sorted(items))), now))
         reply = {"ticket": token, "excluded": sorted(excluded), "exact": exact}
         if stage == "merge":
             row = db.execute("""SELECT facts FROM merge_observations WHERE repo=? AND created>?
@@ -474,6 +521,7 @@ class Coordinator:
                     FROM runs WHERE node=? AND (finished IS NULL OR finished>?)""",
                     (now, now-STALE, now, now-86400, n["name"], now-86400)).fetchone()[0]
             return {"now": now, "stale": STALE, "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
+                    "idle_dispatch": [r[0] for r in db.execute("SELECT repo FROM idle_dispatch")],
                     "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
                     "catalogs": rows("SELECT * FROM catalog WHERE captured>%d" % (now-900)),
                     "observations": rows("""SELECT repo,producer,captured,queues,scans,skips,owner,expires
@@ -485,6 +533,12 @@ class Coordinator:
                                      ORDER BY q.repo,q.rowid"""),
                     "runs": rows("""SELECT id,node,repo,stage,attempt,model,started,seen,phase,finished,number,
                                     revision,result,status,cost FROM runs ORDER BY finished IS NULL DESC,id DESC LIMIT 100""")}
+        if action == "idle-dispatch":
+            require(type(data["enabled"]) is bool and db.execute(
+                "SELECT 1 FROM queue WHERE repo=?", (data["repo"],)).fetchone())
+            db.execute("INSERT OR IGNORE INTO idle_dispatch VALUES(?)" if data["enabled"]
+                       else "DELETE FROM idle_dispatch WHERE repo=?", (data["repo"],))
+            return {"ok": True}
         if action == "refill":
             require(type(data["enabled"]) is bool and db.execute(
                 "SELECT 1 FROM queue WHERE repo=? AND stage='fix'", (data["repo"],)).fetchone())

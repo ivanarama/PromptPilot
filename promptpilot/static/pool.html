@@ -88,6 +88,8 @@ async function update(action,data){
  const reviews=s.queue.filter(q=>q.stage==='review')
  $('links').innerHTML=reviews.map((q,i)=>'<p><label><input id="after'+i+'" type="checkbox" '+(q.after_fix?'checked':'')+'> '+esc(q.repo)+' · Будить REVIEW после успешной доработки PR в FIX</label></p>').join('')
  $('links').innerHTML+=reviews.map((q,i)=>'<p><label><input id="fill'+i+'" type="checkbox" '+(s.refill.includes(q.repo)?'checked':'')+'> '+esc(q.repo)+' · Будить FIX после успешного этапа или при свободном месте для параллельного FIX</label></p>').join('')
+ $('links').innerHTML+=reviews.map((q,i)=>'<p><label><input id="idle'+i+'" type="checkbox" '+((s.idle_dispatch||[]).includes(q.repo)?'checked':'')+'> '+esc(q.repo)+' · Запускать MERGE и REVIEW на свободном ПК при изменении очереди</label></p>').join('')
+ reviews.forEach((q,i)=>$('idle'+i).onchange=e=>update('idle-dispatch',{repo:q.repo,enabled:e.target.checked}))
  reviews.forEach((q,i)=>$('fill'+i).onchange=e=>update('refill',{repo:q.repo,enabled:e.target.checked}))
  reviews.forEach((q,i)=>$('after'+i).onchange=e=>update('review-after-fix',{repo:q.repo,enabled:e.target.checked}))
  const busy=repo=>s.runs.some(r=>r.repo===repo&&r.stage==='fix'&&!r.finished)
