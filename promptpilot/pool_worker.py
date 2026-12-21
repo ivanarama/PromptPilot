@@ -81,6 +81,122 @@ class Client:
             conn.close()
 
 
+def account_windows(executable):
+    """Read usage without opening a conversation. The configured native CLI is local only."""
+    messages = [
+        dict(id=1, method="initialize", params=dict(clientInfo=dict(name="promptpilot", version="1"))),
+        dict(method="initialized"),
+        dict(id=2, method="account/rateLimits/read", params={}),
+    ]
+    with subprocess.Popen([executable, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        timer = threading.Timer(10, proc.kill)
+        timer.start()
+        try:
+            for message in messages:
+                proc.stdin.write(json.dumps(message).encode()+b"\n")
+            proc.stdin.flush()
+            for line in proc.stdout:
+                response = json.loads(line)
+                if response.get("id") != 2:
+                    continue
+                limits = response["result"]["rateLimits"]
+                if limits.get("limitId") not in ("codex", None):
+                    return {}
+                at = int(time.time())
+                windows = {}
+                for key in ("primary", "secondary"):
+                    item = limits.get(key) or {}
+                    slot = str(item.get("windowDurationMins"))
+                    if slot in ("300", "10080") and item["resetsAt"] > at:
+                        windows[slot] = [int(item["usedPercent"]), int(item["resetsAt"]), at]
+                return windows
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            timer.cancel()
+    return {}
+
+
+_limit_cache = {}
+
+
+def codex_windows(root, now):
+    """Read recent local usage events only. No extra model or API calls."""
+    from datetime import datetime
+
+    windows = {}
+    files = []
+    for day in (now, now-86400):
+        folder = root / datetime.fromtimestamp(day).strftime("%Y/%m/%d")
+        files.extend(folder.glob("rollout-*.jsonl"))
+    for path in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:6]:
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size-524288))
+            for line in reversed(stream.readlines()):
+                if b'"rate_limits"' not in line or b'"token_count"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                    payload = event["payload"]
+                    if event["type"] != "event_msg" or payload["type"] != "token_count":
+                        continue
+                    limits = payload["rate_limits"]
+                    if not limits or limits.get("limit_id") != "codex":
+                        continue
+                    at = int(datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp())
+                    for key in ("primary", "secondary"):
+                        item = limits.get(key) or {}
+                        slot = str(item.get("window_minutes"))
+                        if slot in ("300", "10080") and now-86400 < at <= now and item["resets_at"] > now:
+                            if slot not in windows or windows[slot][2] < at:
+                                windows[slot] = [int(item["used_percent"]), int(item["resets_at"]), at]
+                    break
+                except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+                    continue
+    return windows
+
+
+def fleet_snapshot(config):
+    info = {"scheduled": config.get("scheduled_only") is True}
+    if config.get("share_limits") is True:
+        root = config.get("usage_home") or os.environ.get("CODEX_HOME") or "~/.codex"
+        try:
+            info.update(codex_windows(Path(root).expanduser() / "sessions", int(time.time())))
+        except OSError:
+            pass
+        executable = config.get("quota_cli")
+        if executable and Path(executable).is_absolute():
+            now = int(time.time())
+            checked, windows = _limit_cache.get(executable, (0, {}))
+            if now-checked >= 600:
+                try:
+                    windows = account_windows(executable)
+                except Exception:
+                    windows = {}
+                _limit_cache[executable] = now, windows
+            for key, sample in windows.items():
+                if sample[1] > now and sample[2] >= info.get(key, [0, 0, 0])[2]:
+                    info[key] = sample
+        info["balance"] = config.get("quota_balance") is True
+    project = config.get("control_project")
+    if project:
+        from . import pipeline_execution_profiles as profiles
+        try:
+            if profiles._project(project)["repository"].lower() == config["repository"]:
+                state = profiles.read(project)
+                info["active"] = state["active"]
+                info["profiles"] = {name: " · ".join(
+                    k.upper()+" "+(r.get("model") or r["provider"])+" "+(r.get("effort") or "")
+                    for k, r in roles.items())[:300] for name, roles in list(state["profiles"].items())[:16]}
+        except Exception:
+            print("Local execution profiles unavailable", flush=True)
+    return info
+
+
 def announce(stop):
     from . import db, pipeline_insights as pi
     client = Client.local()
@@ -104,8 +220,18 @@ def announce(stop):
                         ready[match[2]["id"]] = row["id"]
                         if match[2]["id"] == "merge" and client.config.get("merge_watch") is True:
                             watch = match[2]
-                reply = client.call("hello", models=", ".join(sorted(models))[:500],
+                info = fleet_snapshot(client.config)
+                if info.get("balance") and any(info.get(k, [0])[0] >= 90 for k in ("300", "10080")):
+                    ready.clear()
+                    watch = None
+                reply = client.call("hello", fleet=info, models=", ".join(sorted(models))[:500],
                                     available=list(ready), paused=db.is_paused(), merge_watch=bool(watch))
+                target = reply.get("profile")
+                if target and target != info.get("active") and target in info.get("profiles", {}):
+                    from . import pipeline_execution_profiles as profiles
+                    if not any(row.get("next_status") == "running" for row in rows):
+                        profiles.save(client.config["control_project"], target, None, activate=True)
+                        continue
                 if watch and reply.get("probe") and not db.is_paused():
                     from . import pool_merge
                     pool_merge.probe(client, reply["probe"], watch)

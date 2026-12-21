@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS quota_retry (
  name TEXT, stage TEXT, retry INTEGER, skipped INTEGER DEFAULT 0, PRIMARY KEY(name,stage));
 CREATE TABLE IF NOT EXISTS budget_wait (
  name TEXT PRIMARY KEY, stage TEXT, resource TEXT, remaining INTEGER, needed INTEGER, checked INTEGER);
+CREATE TABLE IF NOT EXISTS fleet (
+ name TEXT PRIMARY KEY, info TEXT NOT NULL, target TEXT, expires INTEGER);
 CREATE TABLE IF NOT EXISTS availability (name TEXT PRIMARY KEY, available TEXT);
 CREATE TABLE IF NOT EXISTS merge_observations (
  repo TEXT, number INTEGER, head TEXT, facts TEXT, origin TEXT, created INTEGER,
@@ -94,6 +96,27 @@ def portable_merge(facts):
 def stages(values):
     require(isinstance(values, list) and all(s in STAGES for s in values))
     return ",".join(s for s in STAGES if s in values)
+
+
+def fleet_info(raw, now):
+    """Accept only bounded counters and locally configured profile names."""
+    def label(v):
+        return isinstance(v, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", v)
+
+    require(isinstance(raw, dict))
+    profiles = raw.get("profiles", {})
+    require(isinstance(profiles, dict) and len(profiles) <= 32)
+    require(all(label(k) and isinstance(v, str) and len(v) <= 500 for k, v in profiles.items()))
+    limits = {}
+    for key in ("300", "10080"):
+        sample = raw.get(key)
+        if isinstance(sample, list) and len(sample) == 3:
+            used, reset, at = sample
+            if (all(type(x) is int for x in sample) and 0 <= used <= 100
+                    and now-86400 <= at <= now+60 and now < reset <= now+int(key)*60+120):
+                limits[key] = sample
+    return dict(profiles=profiles, active=raw.get("active") if raw.get("active") in profiles else None,
+                scheduled=raw.get("scheduled") is True, limits=limits, balance=raw.get("balance") is True)
 
 
 class Coordinator:
@@ -174,6 +197,12 @@ class Coordinator:
                 require(isinstance(models, str) and len(models) <= 500)
                 db.execute("UPDATE nodes SET seen=?,models=?,state=? WHERE name=?",
                            (now, models, "paused" if data.get("paused") else "online", name))
+                info = fleet_info(data.get("fleet", {}), now)
+                db.execute("INSERT INTO fleet(name,info) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET info=excluded.info",
+                           (name, json.dumps(info)))
+                db.execute("UPDATE fleet SET target=NULL WHERE name=? AND (expires<=? OR target=?)",
+                           (name, now, info["active"]))
+                target = db.execute("SELECT target FROM fleet WHERE name=?", (name,)).fetchone()[0]
                 enabled = stages(data.get("available", [])).split(",")
                 assigned = node["stages"].split(",") if node["stages"] else []
                 db.execute("INSERT OR REPLACE INTO availability VALUES(?,?)", (name, ",".join(enabled)))
@@ -198,6 +227,9 @@ class Coordinator:
                             and db.execute("SELECT 1 FROM refill WHERE repo=?", (node["repo"],)).fetchone()):
                         self.refill(db, node, now, wake)
                 reply = {"stages": assigned, "wake": wake}
+                if target in info["profiles"] and not db.execute(
+                        "SELECT 1 FROM runs WHERE node=? AND finished IS NULL", (name,)).fetchone():
+                    reply["profile"] = target
                 if (data.get("merge_watch") is True and not data.get("paused") and not wake
                         and "merge" in assigned and "merge" in enabled):
                     row = db.execute("""SELECT m.* FROM merge_observations m JOIN queue q USING(repo)
@@ -567,12 +599,29 @@ class Coordinator:
                 require(re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?", url))
                 return {"url": url + self.team.call(name, data)["path"]}
             return self.team.call(name, data)
+        if action == "profile":
+            row = db.execute("SELECT info,seen FROM fleet JOIN nodes USING(name) WHERE name=?",
+                             (data["node"],)).fetchone()
+            require(row and row["seen"] >= now-STALE and data["name"] in json.loads(row["info"])["profiles"])
+            db.execute("UPDATE fleet SET target=?,expires=? WHERE name=?", (data["name"], now+600, data["node"]))
+            return {"ok": True}
         if action == "status":
             def rows(sql):
                 return [dict(row) for row in db.execute(sql)]
             nodes = rows("""SELECT name,repo,stages,seen,models,state,available FROM nodes
                             LEFT JOIN availability USING(name) ORDER BY name""")
             for n in nodes:
+                f = db.execute("SELECT * FROM fleet WHERE name=?", (n["name"],)).fetchone()
+                n["fleet"] = json.loads(f["info"]) if f else {}
+                if f and f["target"] and f["expires"] > now:
+                    n["fleet"]["pending"] = f["target"]
+                n["history"] = [dict(r) for r in db.execute("""
+                    SELECT CAST((?-finished)/86400 AS INTEGER) AS age, count(*) AS total,
+                    sum(status='completed' AND result='ГОТОВО') AS done,
+                    sum(status='failed' OR result='НЕ СМОГ') AS errors,
+                    sum(status='rate_limited') AS limited
+                    FROM runs WHERE node=? AND finished>? AND finished<=? GROUP BY age""",
+                    (now, n["name"], now-604800, now))]
                 wait = db.execute("""SELECT stage,resource,remaining,needed,checked,retry,skipped
                                      FROM budget_wait LEFT JOIN quota_retry USING(name,stage)
                                      WHERE name=? AND (checked>? OR retry>?)""",
@@ -693,7 +742,18 @@ class Handler(BaseHTTPRequestHandler):
             require(0 < size <= 16384)
             data = json.loads(self.rfile.read(size))
             require(isinstance(data, dict))
-            result = self.server.pool.call(self.path[4:], auth[7:], data)
+            action, token = self.path[4:], auth[7:]
+            if getattr(self.server, "control", False):
+                if action not in {"status", "team-status", "profile", "assign", "schedule", "enqueue", "withdraw"}:
+                    raise PermissionError
+                key = self.server.pool.key.with_name("control.key").read_text(encoding="ascii").strip()
+                if len(key) < 40 or not secrets.compare_digest(digest(token), digest(key)):
+                    raise PermissionError
+                token = self.server.pool.key.read_text(encoding="ascii").strip()
+            result = self.server.pool.call(action, token, data)
+            if getattr(self.server, "control", False) and action == "team-status":
+                for member in result["members"]:
+                    member.pop("fingerprint", None)
         except PermissionError:
             return self.respond(403, b"{}")
         except (ValueError, KeyError, TypeError, sqlite3.Error, OverflowError):
@@ -743,6 +803,19 @@ def main():
     else:
         with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
             server.pool = pool
+            address = os.getenv("PP_CONTROL_BIND")
+            if address:
+                import ipaddress
+                import threading
+                require(ipaddress.IPv4Address(address).is_private and address != "0.0.0.0")
+                key = pool.key.with_name("control.key")
+                if not key.exists():
+                    with key.open("x", encoding="ascii") as stream:
+                        stream.write(secrets.token_urlsafe(32))
+                    key.chmod(0o600)
+                web = ThreadingHTTPServer((address, 8744), Handler)
+                web.pool, web.control = pool, True
+                threading.Thread(target=web.serve_forever, daemon=True).start()
             server.serve_forever()
 
 

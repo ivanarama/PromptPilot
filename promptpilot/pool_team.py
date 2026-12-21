@@ -147,6 +147,7 @@ class Team:
                 (SELECT substr(device,1,12) FROM pairing WHERE member=m.id) AS fingerprint,
                 (SELECT count(*) FROM jobs WHERE member=m.id) AS used,
                 (SELECT count(*) FROM jobs WHERE member=m.id AND state='accepted') AS accepted,
+                (SELECT count(*) FROM jobs WHERE member=m.id AND state='rejected') AS rejected,
                 (SELECT coalesce(sum(finished-started),0) FROM jobs WHERE member=m.id
                     AND state='accepted') AS seconds FROM members m ORDER BY id DESC""")],
                 feeds=[dict(r) for r in db.execute("SELECT * FROM feeds")],

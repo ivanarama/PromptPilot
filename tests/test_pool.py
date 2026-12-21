@@ -853,3 +853,52 @@ def test_signed_review_worker_verifies_lease_and_exclusive_fallback(hub, tmp_pat
             req(1, "finish", ticket=reply["ticket"], status="completed")
         finally:
             attempt.close(None, False)
+
+def test_control_profile_round_trip(hub):
+    _, _, req = hub
+    info = dict(profiles={"fast": "FIX low", "full": "FIX high"}, active="fast", secret="no")
+    req(0, "hello", fleet=info)
+    assert "secret" not in req(None, "status")["nodes"][0]["fleet"]
+    with pytest.raises(ValueError):
+        req(None, "profile", node="first", name="other")
+    with pytest.raises(PermissionError):
+        req(0, "profile", name="full")
+    req(None, "profile", node="first", name="full")
+    assert req(0, "hello", fleet=info)["profile"] == "full"
+    assert "profile" not in req(1, "hello", fleet=info)
+    assert "profile" not in req(0, "hello", fleet=dict(info, active="full"))
+
+
+def test_control_endpoint_scoped(hub):
+    import http.client
+    import secrets
+    server, _, _ = hub
+    key = secrets.token_urlsafe(32)
+    server.key.with_name("control.key").write_text(key)
+    with pool.ThreadingHTTPServer(("127.0.0.1", 0), pool.Handler) as httpd:
+        httpd.pool, httpd.control = server, True
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            for action, token, expected in [("status", key, 200), ("status", server.key.read_text(), 403),
+                                            ("resolve", key, 403), ("team-link", key, 403), ("hello", key, 403)]:
+                conn = http.client.HTTPConnection(*httpd.server_address)
+                conn.request("POST", "/v1/"+action, "{}", {"Authorization": "Bearer "+token})
+                assert conn.getresponse().status == expected
+                conn.close()
+        finally:
+            httpd.shutdown()
+
+
+def test_usage_window_is_selected_by_duration(tmp_path):
+    from datetime import datetime
+    import time
+    now = int(time.time())
+    root = tmp_path / datetime.fromtimestamp(now).strftime("%Y/%m/%d")
+    root.mkdir(parents=True)
+    event = {"type": "event_msg", "timestamp": datetime.fromtimestamp(now).isoformat(),
+             "payload": {"type": "token_count", "rate_limits": {"limit_id": "codex", "primary":
+                         {"used_percent": 17, "window_minutes": 10080, "resets_at": now+1200}}}}
+    (root / "rollout-sample.jsonl").write_text(json.dumps(event))
+    result = pool_worker.codex_windows(tmp_path, now)
+    assert result == {"10080": [17, now+1200, now]}
+    assert pool.fleet_info(result, now+1200)["limits"] == {}

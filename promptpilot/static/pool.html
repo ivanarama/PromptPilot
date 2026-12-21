@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PromptPilot · Исполнители</title>
+<title>PromptPilot Control Center</title>
 <style>
 *{box-sizing:border-box}body{margin:auto;padding:24px;max-width:1140px;background:#f1f5f9;color:#172842;font:15px/1.5 system-ui,sans-serif}
 header,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}header{color:#145a68;font-weight:650}
@@ -13,14 +13,37 @@ small,th{color:#526782;font-weight:500}strong{font-size:18px}table{width:100%;bo
 th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
 .good,.wait{color:#075f51;background:#d5f6ea;padding:3px 9px;border-radius:6px}.wait{background:#f0f3f7;color:#465673}
 .bad,#error{color:#a53824}p{margin:8px 0}.subtle{background:white;color:#155869}
+
+body{max-width:1320px;background:#f2f5f9;color:#18293f;font-size:14px}
+header{padding:16px 0;color:#33465e}header b{background:#0e776b;color:white;padding:7px 10px;border-radius:10px;margin-right:9px}
+nav{display:flex;gap:6px;overflow:auto;margin-bottom:20px;padding-bottom:4px}
+nav button{white-space:nowrap;background:transparent;color:#405872;border:0;font-weight:600;padding:10px 14px}
+nav button.active{background:#193149;color:white}button:hover{filter:brightness(.94)}
+section,article,form{box-shadow:0 3px 8px #23355705;border-color:#dce4ed}
+#cards{grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));margin-bottom:20px}
+#metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:22px}
+#metrics strong{display:block;font-size:30px;line-height:1.3;letter-spacing:-1px;font-variant-numeric:tabular-nums}
+#metrics article:first-child{background:#193149;color:white}#metrics article:first-child small{color:#c6dbe8}
+.bars{display:flex;gap:6px;height:56px;align-items:end;margin:12px 0 5px}
+.bars i{background:#d8e4f0;flex:1;border-radius:4px;min-height:3px;display:flex;align-items:end}
+.bars em{width:100%;background:#148477;border-radius:4px}
+progress{accent-color:#138578;width:100%;height:10px}progress.low{accent-color:#b34a19}
+article p{overflow-wrap:anywhere}article details{padding-top:12px;border-top:1px solid #e6ebef;margin-top:14px}
+select{padding:8px;border:1px solid #ced9e4;border-radius:7px;background:white;color:inherit;max-width:100%}
+summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;margin:8vh auto;padding:28px}
+#key{width:100%;margin:14px 0}#login button{width:100%}.remote #team :is(details,button,#tfeeds),.remote #links,.remote #recoveryPanel{display:none}
+.remote #team .private,.remote #team #toffer{display:none}
+@media(max-width:700px){body{padding:12px}#metrics{grid-template-columns:1fr 1fr;gap:8px}article,section{padding:14px}h1{font-size:23px}header{font-size:12px}td{white-space:normal;min-width:94px}td:last-child{min-width:135px}#stamp{font-size:11px}}
 </style>
-<header><span>PromptPilot &nbsp; / &nbsp; Координатор</span><span id="stamp"></span></header>
-<h1>Исполнители и очереди</h1>
-<form id="login"><p>Введите ключ администратора из файла <code>admin.key</code> на сервере. Он действует в этой вкладке до перезагрузки страницы.</p>
+<header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
+
+<form id="login"><h1>Control Center</h1><p id="hint">Введите ключ администратора из файла <code>admin.key</code> на сервере. Он действует в этой вкладке до перезагрузки страницы.</p>
 <input type="password" id="key" autocomplete="off" aria-label="Ключ администратора" required> <button>Подключиться</button></form>
 <p id="error" role="alert"></p>
 <main hidden id="panel">
-<div class="line"><h2>Компьютеры</h2><button class="subtle" id="refresh">Обновить</button></div>
+<div class="line"><h1 id="title">Обзор конвейера</h1><div class="line"><select id="scope" aria-label="Проект"></select> <select aria-label="Период" id="period"><option value="1">24 часа</option><option value="7">7 дней</option></select> <button class="subtle" id="refresh">Обновить</button> <button class="subtle" id="logout">Выйти</button></div></div>
+<nav id="nav"></nav><div id="metrics"></div>
+<div class="line"><h2 id="devices">Устройства</h2></div>
 <div id="cards"></div><div id="observations"></div>
 <section id="api" hidden>
  <div class="line"><h2>GitHub API</h2><b id="apiMode"></b></div>
@@ -55,7 +78,7 @@ th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
 <section><h2>Этапы</h2><p>Укажите минимальный интервал между запусками в секундах. Локальное расписание тоже действует. Пауза останавливает выдачу новых задач.</p>
 <table><thead><tr><th>Проект</th><th>Этап</th><th>Состояние</th><th>Интервал</th><th>Действие</th><th>Запрос запуска</th></tr></thead><tbody id="queues"></tbody></table>
 <div id="links"></div></section>
-<section><h2>Восстановление FIX</h2>
+<section id="recoveryPanel"><h2>Восстановление FIX</h2>
 <p>Если отчёт и журналы остались на одном ПК, закрепите за ним PR. Другие ПК пропустят этот номер. Расписание и проверки допуска сохраняются.</p>
 <div id="recovery"></div></section>
 <section><h2>Последние запуски</h2><table><thead><tr><th>Время</th><th>ПК</th><th>Этап</th><th>Цель</th><th>Модель</th><th>Состояние</th><th>Итог</th></tr></thead><tbody id="runs"></tbody></table></section>
@@ -63,8 +86,63 @@ th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
 <script>
 const $=id=>document.getElementById(id), esc=v=>String(v??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';')
 let auth='',editing=false
+const remote=location.pathname.startsWith('/control/')
+if(remote){
+ document.body.classList.add('remote')
+ $('hint').textContent='Введите ключ пульта control.key. Доступ действует до перезагрузки вкладки.'
+}
+$('logout').onclick=()=>location.reload()
+const tabs=[
+ ['Обзор конвейера',['metrics','devices','cards','observations']],
+ ['Задачи',['catalogs','observations']],['Этапы',['queues','recoveryPanel']],
+ ['Команда',['team']],['GitHub API',['api']],['Запуски',['runs']]
+]
+$('nav').innerHTML=tabs.map(([name],i)=>'<button type="button" data-tab="'+i+'">'+name+'</button>').join('')
+function tab(i){
+ $('title').textContent=tabs[i][0]
+ for(const el of $('nav').children)el.classList.toggle('active',+el.dataset.tab===i)
+ for(const id of new Set(tabs.flatMap(t=>t[1]))){
+  const el=$(id)
+  const target=['queues','runs'].includes(id)?el.closest('section'):el
+  target.style.display=tabs[i][1].includes(id)?'':'none'
+ }
+}
+$('nav').onclick=e=>{if(e.target.dataset.tab)tab(+e.target.dataset.tab)}
+tab(0)
+function overview(s){
+ const days=+$('period').value
+ const sum=(n,k)=>n.history?.filter(h=>h.age<days).reduce((a,h)=>a+h[k],0)||0
+ const total=k=>s.nodes.reduce((a,n)=>a+sum(n,k),0)
+ const live=s.nodes.filter(n=>s.now-n.seen<=s.stale)
+ const active=s.runs.filter(r=>!r.finished&&s.now-r.seen<=s.stale)
+ $('metrics').innerHTML=[['На связи',live.length+' / '+s.nodes.length,'Устройства'],['В работе',active.length,'Сейчас'],['Готово',total('done'),'Из '+total('total')+' попыток'],['Ошибки',total('errors'),'Лимит достигнут · '+total('limited')]].map(([title,x,hint])=>'<article><small>'+title+'</small><strong>'+x+'</strong><small>'+hint+'</small></article>').join('')
+ for(const [i,n] of s.nodes.entries()){
+  const box=$('extra'+i), f=n.fleet||{}, r=active.find(a=>a.node===n.name)
+  const bars=Array.from({length:7},(_,j)=>n.history?.find(h=>h.age===6-j)||{total:0,done:0})
+  const peak=Math.max(1,...bars.map(h=>h.total))
+  const windows=[['300','5 часов'],['10080','Неделя']].map(([k,label])=>{
+   const [used,reset,at]=f.limits?.[k]||[]
+   if(!(reset>s.now))return '<p><small>'+label+' · нет замера</small></p>'
+   const date=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
+   return '<div class="line"><b>'+label+' · '+(100-used)+'% осталось</b><small>Сброс '+date(reset)+'</small></div><progress class="'+(used>=90?'low':'')+'" max="100" value="'+(100-used)+'"></progress><small>Замер '+date(at)+(s.now-at>3600?' · устарел':'')+'</small>'
+  }).join('')
+  const profiles=Object.keys(f.profiles||{})
+  box.innerHTML=(r?'<p>В работе '+Math.floor((s.now-r.started)/60)+' мин · '+esc(r.model)+'</p>':'')+
+   '<p><small>'+esc(n.repo)+' · '+(n.seen?Math.max(0,Math.floor((s.now-n.seen)/60))+' мин назад':'нет связи')+'</small></p>'+
+   '<p><b>Codex</b> · '+(f.scheduled?'По расписанию':f.balance?'Автобаланс':'Обычный режим')+'</p>'+windows+
+   '<p><b>Готово '+sum(n,'done')+'</b> · попыток '+sum(n,'total')+' · ошибок '+sum(n,'errors')+'</p><div class="bars">'+bars.map(h=>'<i title="Готово '+h.done+' из '+h.total+'" style="height:'+100*h.total/peak+'%"><em style="height:'+100*h.done/(h.total||1)+'%"></em></i>').join('')+'</div><small>7 суток · зелёным отмечены готовые</small>'+
+   (profiles.length?'<p>Профиль · <b>'+esc(f.active||'не задан')+'</b>'+(f.pending?' → '+esc(f.pending)+' · ожидает':'')+'</p><select aria-label="Профиль '+esc(n.name)+'" id="prof'+i+'">'+profiles.map(k=>'<option '+(k===f.active?'selected':'')+'>'+esc(k)+'</option>').join('')+'</select> <button class="subtle" id="apply'+i+'" '+(live.includes(n)?'':'disabled')+'>Применить</button><p><small id="roles'+i+'"></small></p>':'')
+  if(profiles.length){
+   const pick=$('prof'+i)
+   pick.onchange=()=>{$('roles'+i).textContent=f.profiles[pick.value]}
+   pick.onchange()
+   $('apply'+i).onclick=()=>{if(confirm('Применить '+pick.value+' на '+n.name+' для следующих запусков?'))update('profile',{node:n.name,name:pick.value})}
+  }
+ }
+}
+$('scope').onchange=$('period').onchange=()=>{editing=false;update()}
 async function ask(action,data={}){
- const r=await fetch('/v1/'+action,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(data)})
+ const r=await fetch((remote?'/control/v1/':'/v1/')+action,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(data)})
  if(!r.ok)throw Error(r.status===403?'Нет доступа. Проверьте ключ.':'Операция отклонена. Обновите данные и проверьте паузу и параметры.')
  return await r.json()
 }
@@ -91,7 +169,7 @@ async function teamView(s,time){
  $('tcode').value=r.url;$('tsecret').hidden=false;await update()}
  catch(e){$('error').textContent=e.message}}
  const members=t.members.filter(m=>m.repo===repo), jobs=t.jobs.filter(j=>j.repo===repo)
- $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · '+m.used+'/'+m.capacity+' · принято '+m.accepted+' · '+Math.round(m.seconds/60)+' мин работы '+(!m.joined&&m.fingerprint&&!m.revoked&&m.until>s.now?'<button id="approve'+m.id+'">Подключить · '+esc(m.fingerprint)+'</button> ':'')+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
+ $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · '+m.used+'/'+m.capacity+' · принято '+m.accepted+' · отклонено '+(m.rejected||0)+' · '+Math.round(m.seconds/60)+' мин работы '+(!m.joined&&m.fingerprint&&!m.revoked&&m.until>s.now?'<button id="approve'+m.id+'">Подключить · '+esc(m.fingerprint)+'</button> ':'')+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
  for(const m of members)if($('approve'+m.id))$('approve'+m.id).onclick=()=>{if(confirm('Сверьте код '+m.fingerprint+' с участником. Разрешить этому устройству выполнять '+m.stages+'?'))act('approve',{id:m.id,fingerprint:m.fingerprint})}
  for(const m of members)if(!m.revoked)$('rev'+m.id).onclick=()=>{if(confirm('Отозвать доступ @'+m.login+'?'))act('revoke',{id:m.id})}
  $('tfeeds').innerHTML=stages.slice(0,3).map(k=>'<label><input type="checkbox" value="'+k+'" '+(t.feeds.some(f=>f.repo===repo&&f.stage===k)?'checked':'')+'>'+k.toUpperCase()+'</label>').join('')
@@ -114,6 +192,8 @@ function activity(s,n,live){
  const on=s.queue.filter(q=>q.repo===n.repo&&q.enabled&&assigned.includes(q.stage))
  if(!on.length)return 'Этапы на паузе у координатора'
  const ready=on.filter(q=>(n.available||'').split(',').includes(q.stage))
+ if(n.fleet?.scheduled)return 'По локальному расписанию'
+ if(n.fleet?.balance&&Object.values(n.fleet.limits).some(([used,reset])=>used>=90&&reset>s.now))return 'Экономия лимита · без досрочных запусков'
  if(!ready.length)return 'Нет ожидающих задач на ПК'
  if(runs.length&&(runs.length>1||runs.some(r=>r.stage!=='fix'||!r.number||s.now-r.seen>s.stale)||!ready.some(q=>q.stage==='fix')))return 'Репозиторий занят'
  const b=n.budget_wait
@@ -127,10 +207,18 @@ async function update(action,data){
  if(action)await ask(action,data)
  const s=await ask('status'), time=t=>new Date(t*1000).toLocaleString('ru-RU')
  $('error').textContent='';$('login').hidden=true;$('panel').hidden=false;$('stamp').textContent=time(s.now)
+ const projects=[...new Set(s.nodes.map(n=>n.repo))]
+ const selected=$('scope').value||projects.find(p=>!p.startsWith('example/'))||'*'
+ $('scope').innerHTML='<option value="*">Все проекты</option>'+projects.map(p=>'<option>'+esc(p)+'</option>').join('')
+ $('scope').value=projects.includes(selected)?selected:'*'
+ const visible=row=>$('scope').value==='*'||row.repo===$('scope').value
+ s.nodes=s.nodes.filter(visible).sort((a,b)=>Number(s.now-b.seen<=s.stale)-Number(s.now-a.seen<=s.stale))
+ for(const k of ['queue','recovery','catalogs','observations','runs','usage'])if(s[k])s[k]=s[k].filter(visible)
+ if(s.github&&!visible(s.github))s.github=null
  const gh=s.github, usage=(s.usage||[]).filter(u=>s.now-u.started<86400)
  $('api').hidden=!gh&&!usage.length&&!s.quota?.length
  $('apiMode').textContent=gh?(gh.mode==='app'?'GitHub App · чтение':'Публичное чтение'):'Кеш недоступен'
- $('apiStatus').textContent=gh?'Обновлено '+time(gh.captured)+' · PR '+gh.pulls.length+' · задач '+gh.issues+' · событий '+gh.events+' · ответов 304 '+gh.hits+(gh.generation!==gh.scanned?' · ожидает обновления':''):''
+ $('apiStatus').textContent=gh?'Обновлено '+time(gh.captured)+' · осталось '+(gh.remaining??'—')+' · PR '+gh.pulls.length+' · задач '+gh.issues+' · событий '+gh.events+' · ответов 304 '+gh.hits+(gh.generation!==gh.scanned?' · ожидает обновления':''):''
  $('prCache').hidden=!gh
  $('prRows').innerHTML=(gh?.pulls||[]).map(p=>'<tr><td><a href="https://github.com/'+esc(gh.repo)+'/pull/'+p.number+'">#'+p.number+'</a></td><td>'+esc((p.head||'—').slice(0,8))+'</td><td>'+esc(p.ci||'—')+'</td><td>'+esc(p.review||'—')+'</td><td>'+p.comments+'</td></tr>').join('')
  const groupsByStage=new Map(), probe=s.quota?.[0]
@@ -162,8 +250,9 @@ async function update(action,data){
  $('cards').innerHTML=s.nodes.map((n,i)=>{
  const minutes=Math.floor(n.busy_seconds/60)
  const live=s.now-n.seen<=s.stale, state=live?(n.state==='paused'?'Пауза':'На связи'):'Нет связи'
- return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live?'good':'wait')+'">'+state+'</span></div><p><b>'+esc(activity(s,n,live))+'</b></p><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p><small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></article>'
+ return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live?'good':'wait')+'">'+state+'</span></div><p><b>'+esc(activity(s,n,live))+'</b></p><div id="extra'+i+'"></div><details><summary>Этапы и загрузка</summary><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p><small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></details></article>'
  }).join('')||'Добавьте первый компьютер командой pool add.'
+ overview(s)
  s.nodes.forEach((n,i)=>$('save'+i).onclick=()=>update('assign',{node:n.name,stages:[...$('node'+i).querySelectorAll(':checked')].map(c=>c.value)}))
  $('queues').innerHTML=s.queue.map((q,i)=>'<tr><td>'+esc(q.repo)+'</td><td>'+esc(q.stage.toUpperCase())+'</td><td>'+(q.enabled?'<span class="good">Включён</span>':'<span class="wait">Пауза</span>')+'</td><td><input aria-label="Секунды" type="number" min="0" max="86400" id="sec'+i+'" value="'+q.cooldown+'"> <button class="subtle" id="set'+i+'">Сохранить</button></td><td><button id="toggle'+i+'">'+(q.enabled?'Пауза':'Включить')+'</button></td><td>'+(q.queued||q.enabled?'<button class="subtle" id="wake'+i+'">'+(q.queued?'В очереди · снять':'В очередь')+'</button>':'—')+'</td></tr>').join('')
  s.queue.forEach((q,i)=>{const save=enabled=>update('schedule',{repo:q.repo,stage:q.stage,enabled,cooldown:Number($('sec'+i).value)})
@@ -188,7 +277,7 @@ async function update(action,data){
  for(const p of entries)$('fix'+p.run_id).onclick=()=>update(p.pinned?'unpin-fix':'pin-fix',{id:p.run_id})
  $('runs').innerHTML=s.runs.map(r=>{
  const stale=!r.finished&&s.now-r.seen>s.stale
- return '<tr><td>'+time(r.started)+'</td><td>'+esc(r.node)+'</td><td>'+esc(r.stage.toUpperCase())+'</td><td>'+esc(r.repo)+(r.number?' #'+r.number:'')+'</td><td>'+esc(r.model)+'</td><td>'+(stale?'<button id="r'+r.id+'" class="subtle bad">Карантин</button>':esc(r.status|| (r.phase==='selecting'?'Выбор цели':'В работе')))+'</td><td>'+esc(r.result)+'</td></tr>'
+ return '<tr><td>'+time(r.started)+'</td><td>'+esc(r.node)+'</td><td>'+esc(r.stage.toUpperCase())+'</td><td>'+esc(r.repo)+(r.number?' #'+r.number:'')+'</td><td>'+esc(r.model)+'</td><td>'+(stale&&!remote?'<button id="r'+r.id+'" class="subtle bad">Карантин</button>':esc(r.status|| (r.phase==='selecting'?'Выбор цели':'В работе')))+'</td><td>'+esc(r.result)+'</td></tr>'
  }).join('')||'<tr><td colspan="7">Запусков пока нет.</td></tr>'
  for(const r of s.runs)if($('r'+r.id))$('r'+r.id).onclick=()=>{
  const confirmation=prompt('Сначала поставьте все этапы проекта на паузу. Проверьте остановку процесса на ПК и изменения в GitHub. Для снятия блокировки введите STOPPED '+r.id)
@@ -200,5 +289,5 @@ async function update(action,data){
 $('login').onsubmit=e=>{e.preventDefault();auth=$('key').value.trim();$('key').value='';update()}
 $('refresh').onclick=()=>update()
 $('panel').oninput=()=>{editing=true}
-setInterval(()=>{if(!$('panel').hidden&&!editing&&!document.hidden&&document.activeElement.tagName!=='INPUT')update()},15000)
+setInterval(()=>{if(!$('panel').hidden&&!editing&&!document.hidden&&!['SELECT','INPUT'].includes(document.activeElement.tagName))update()},15000)
 </script></html>
