@@ -211,6 +211,12 @@ A changed HEAD retires the old rule. Only configure a local prerequisite when
 the approved work requires it. The checks cannot establish readiness of a
 remote runner, dependency versions or permission for a one-shot attempt.
 
+Set `"external_handoff": true` on a numbered, HEAD-pinned rule to skip a PR
+whose execution is reserved for another installation. This is a local
+exclusion. It does not update GitHub, assign the remote worker or authorize
+a takeover. Remove the field after reconciling ownership. A different HEAD
+requires a new rule.
+
 The optional `go_version` field requires an exact Go release. The probe runs
 `go env GOVERSION` with the requested toolchain selected and downloads
 disabled. A locally cached release qualifies even if the project selects a
