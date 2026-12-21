@@ -1,0 +1,203 @@
+import json
+from pathlib import Path
+import subprocess
+import threading
+from urllib.error import HTTPError
+
+import pytest
+
+from promptpilot import pool, pool_team as team, team_worker as worker
+
+
+REPO = "example/project"
+
+
+@pytest.fixture
+def broker(tmp_path):
+    return team.Team(tmp_path / "team.sqlite")
+
+
+def invite(b, stages=None, capacity=2):
+    return b.call("invite", dict(repo=REPO, login="helper", stages=stages or ["review"],
+                                 capacity=capacity))["invitation"]
+
+
+def join(b, **params):
+    return b.call("join", {"login": "helper"}, bearer=invite(b, **params))["token"]
+
+
+def offer(b, n=2, stage="review"):
+    b.call("offer", dict(repo=REPO, stage=stage, number=n))
+
+
+def test_team_separation_and_invites(broker, tmp_path):
+    b = broker
+    code = invite(b)
+    with pytest.raises(PermissionError):
+        b.call("join", {"login": "other"}, bearer=code)
+    token = b.call("join", {"login": "helper"}, bearer=code)["token"]
+    with pytest.raises(PermissionError):
+        b.call("join", {"login": "helper"}, bearer=code)
+    with pytest.raises(ValueError):
+        invite(b, ["merge"])
+    with pytest.raises(ValueError):
+        b.call("claim", {"stages": ["fix"]}, bearer=token)
+    with pytest.raises(PermissionError):
+        b.call("status", {}, bearer=token)
+    with pytest.raises(PermissionError):
+        pool.Coordinator(tmp_path/"pool").call("status", token, {})
+    for secret in (token, code):
+        assert secret not in json.dumps(b.call("status", {}))
+        assert secret.encode() not in b.path.read_bytes()
+
+
+def test_expiry_revoke_and_limits(broker, monkeypatch):
+    b = broker
+    now = int(team.time.time())
+    monkeypatch.setattr(team.time, "time", lambda: now)
+    old = invite(b)
+    now += 1801
+    with pytest.raises(PermissionError):
+        b.call("join", {"login": "helper"}, bearer=old)
+    offer(b)
+    key = join(b, capacity=1)
+    job = b.call("claim", dict(stages=["review"]), bearer=key)
+    assert b.call("claim", dict(stages=["review"]), bearer=key)["wait"] == "unresolved"
+    now += 190
+    with pytest.raises(PermissionError):
+        b.call("beat", job, bearer=key)
+    assert b.call("status", {})["jobs"][0]["state"] == "quarantine"
+    b.call("decision", dict(id=job["id"], state="cancelled"))
+    assert b.call("claim", dict(stages=["review"]), bearer=key)["wait"] == "limit"
+    b.call("revoke", dict(id=2))
+    with pytest.raises(PermissionError):
+        b.call("claim", dict(stages=["review"]), bearer=key)
+
+
+def test_team_fencing(broker):
+    b = broker
+    offer(b)
+    keys = [join(b), join(b)]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(2) as executor:
+        rows = list(executor.map(lambda k: b.call("claim", {"stages": ["review"]}, bearer=k), keys))
+    assert sum("lease" in r for r in rows) == 1
+    index = next(i for i, r in enumerate(rows) if "lease" in r)
+    job = rows[index]
+    data = dict(lease=job["lease"], report="ok", revision="a"*40)
+    with pytest.raises(PermissionError):
+        b.call("submit", data, bearer=keys[1-index])
+    for _ in range(2):
+        assert b.call("submit", data, bearer=keys[index])["ok"]
+    with pytest.raises(PermissionError):
+        b.call("submit", dict(data, report="different"), bearer=keys[index])
+    b.call("decision", dict(id=job["id"],state="accepted"))
+    assert sum(r["accepted"] for r in b.call("status", {})["members"]) == 1
+
+
+def test_catalog_only_opt_in(tmp_path, monkeypatch):
+    monkeypatch.setenv("PP_TEAM_DB", str(tmp_path/"team.sqlite"))
+    p = pool.Coordinator(tmp_path/"private")
+    node = p.add("trusted", REPO, ["review"])
+    admin = p.key.read_text()
+    now = int(team.time.time())
+    def sync(offset):
+        p.call("catalog", node["token"], dict(node, captured=now+offset,
+                                              entries={"review": [1,-2], "fix": [-3]}))
+    sync(0)
+    assert not p.call("team-status", admin, {})["jobs"]
+    with pytest.raises(PermissionError):
+        p.call("team-invite", node["token"], node)
+    with pytest.raises(ValueError):
+        p.call("team-feed", admin, dict(repo=REPO,stage="fix",enabled=True))
+    p.call("team-feed", admin, dict(repo=REPO,stage="review",enabled=True))
+    sync(1)
+    assert [r["number"] for r in p.call("team-status", admin, {})["jobs"]] == [1]
+    key = join(p.team)
+    p.team.call("claim", {"stages":["review"]}, bearer=key)
+    sync(2)
+    assert len(p.call("team-status", admin, {})["jobs"]) == 1
+
+
+def test_http_external_worker(broker, monkeypatch, tmp_path):
+    from http.server import ThreadingHTTPServer
+    with ThreadingHTTPServer(("127.0.0.1", 0), team.Gateway) as server:
+        server.team = broker
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            monkeypatch.setattr(worker, "login", lambda: "helper")
+            monkeypatch.setattr(worker.getpass, "getpass", lambda _: invite(broker))
+            path = tmp_path / "worker.json"
+            worker.join(path, f"http://127.0.0.1:{server.server_port}", REPO)
+            cfg = json.loads(path.read_text())
+            with pytest.raises(HTTPError):
+                worker.call(cfg, "status")
+            with pytest.raises(ValueError):
+                worker.call(dict(cfg,url="http://example.com"),"claim")
+            offer(broker)
+            monkeypatch.setattr(worker, "public_main", lambda _: "a"*40)
+            monkeypatch.setattr(worker, "target", lambda *_: dict(updated_at=1, head=dict(sha="b"*40)))
+            monkeypatch.setattr(worker, "read_context", lambda *_: "diff")
+            monkeypatch.setattr(worker, "generate", lambda *_: "test report")
+            assert worker.once(cfg, ["review"], None, False) == "submitted"
+            row = broker.call("status", {})["jobs"][0]
+            assert row["revision"] == "b"*40 and row["state"] == "submitted"
+            assert broker.call("report", dict(id=row["id"]))["text"] == "test report"
+            assert worker.once(cfg, ["review"], None, False) == "empty"
+        finally:
+            server.shutdown()
+
+
+def test_fix_refuses_unassigned_and_sensitive_paths(monkeypatch, tmp_path):
+    monkeypatch.setattr(worker, "api", lambda *_: dict(state="open",number=4,labels=[]))
+    with pytest.raises(ValueError):
+        worker.target(REPO, 4, "fix")
+    job = dict(id=2,repo=REPO,stage="fix",number=4)
+    cfg = dict(repo=REPO,login="helper",stages="fix")
+    with pytest.raises(ValueError):
+        worker.execute(cfg, job, None, False, lambda: None)
+    subprocess.run(["git","init","-q"],cwd=tmp_path,check=True)
+    bad = "diff --git a/.github/x.yml b/.github/x.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/x.yml\n@@ -0,0 +1 @@\n+bad"
+    with pytest.raises(ValueError):
+        worker.publish(Path(tmp_path), cfg, job, bad, "a"*40, {}, lambda: None)
+
+
+def test_fork_only_draft(monkeypatch,tmp_path):
+    original = worker.run
+    folder = tmp_path/"check"
+    folder.mkdir()
+    for cmd in (["init","-q"],["config","user.name","helper"],["config","user.email","helper@example.com"],
+                ["config","commit.gpgsign","false"],["commit","-q","--allow-empty","-m","base"]):
+        original(["git",*cmd],folder)
+    base = original(["git","rev-parse","HEAD"],folder).strip()
+    monkeypatch.setattr(worker,"login",lambda: "helper")
+    monkeypatch.setattr(worker,"public_main",lambda _:base)
+    monkeypatch.setattr(worker,"target",lambda *_:{"updated_at":123})
+    sends = []
+
+    def capture(cmd,*args,**kw):
+        if cmd[:2] == ["git","push"]:
+            assert cmd[2] == "https://github.com/helper/project.git"
+            assert cmd[3] == "HEAD:refs/heads/pp-team/2-5"
+            sends.append("push")
+            return ""
+        return original(cmd,*args,**kw)
+
+    def fake(path,*args):
+        if path == "repos/helper/project":
+            return dict(full_name="helper/project", fork=True, parent=dict(full_name=REPO), owner=dict(login="helper"))
+        head = dict(sha=original(["git","rev-parse","HEAD"],folder).strip(),repo=dict(full_name="helper/project"))
+        if path.endswith("/pulls"):
+            assert "draft=true" in args and "head=helper:pp-team/2-5" in args
+            sends.append("draft")
+            return dict(number=7,head=head,draft=True,user=dict(login="helper"))
+        assert path.endswith("/pulls/7")
+        return dict(state="open",head=head,draft=True,base=dict(repo=dict(full_name=REPO),ref="main"))
+
+    monkeypatch.setattr(worker,"run",capture)
+    monkeypatch.setattr(worker,"api",fake)
+    patch = "diff --git a/docs/test.md b/docs/test.md\nnew file mode 100644\n--- /dev/null\n+++ b/docs/test.md\n@@ -0,0 +1 @@\n+Hello"
+    result = worker.publish(folder,dict(repo=REPO,login="helper"),dict(number=2,id=5),patch,
+                            base,dict(updated_at=123),lambda:sends.append("fence"))
+    assert result["pr"] == 7
+    assert sends == ["fence","push","fence","draft"]

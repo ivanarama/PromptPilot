@@ -22,6 +22,24 @@ th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
 <main hidden id="panel">
 <div class="line"><h2>Компьютеры</h2><button class="subtle" id="refresh">Обновить</button></div>
 <div id="cards"></div><div id="observations"></div><div id="catalogs"></div>
+<section id="team" hidden>
+<div class="line"><h2>Команда · внешние исполнители</h2><select id="trepo" aria-label="Репозиторий"></select></div>
+<p>Только публичные проекты. Результаты проверяет сопровождающий. Внешние узлы не получают права на MERGE.</p>
+<details><summary>Пригласить исполнителя</summary>
+<p><input id="tlogin" placeholder="GitHub-логин" maxlength="39" aria-label="GitHub-логин">
+<label>Лимит задач <input id="tcap" type="number" min="1" max="100" value="3"></label></p>
+<div id="rights"></div>
+<button id="tinvite">Создать приглашение</button>
+<p hidden id="tsecret">Скопируйте код один раз и передайте лично. Он действует 30 минут.<br>
+<input id="tcode" type="password" readonly autocomplete="off" aria-label="Код приглашения">
+<button id="tcopy">Копировать</button> <button class="subtle" id="tclear">Скрыть</button></p></details>
+<div id="tmembers"></div>
+<details><summary>Выдача заданий</summary><p>Автоматически отправлять номера из свежей общей очереди для независимого анализа. Управляется отдельно от внутренних очередей.</p><div id="tfeeds"></div>
+<select id="tstage" aria-label="Тип задания"></select> <input id="tnum" type="number" min="1" placeholder="Номер" aria-label="Номер PR или issue">
+<button id="toffer">Добавить задание</button>
+<p><small>Для REVIEW укажите PR. Для FIX сначала проверьте владельца и поставьте issue на hold. Исполнитель откроет Draft PR из своего форка. Автоматически FIX не выдаётся без явной передачи задачи.</small></p></details>
+<h3>Задания и результаты</h3><div id="tjobs"></div>
+<pre id="treport" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></section>
 <section><h2>Этапы</h2><p>Укажите минимальный интервал между запусками в секундах. Локальное расписание тоже действует. Пауза останавливает выдачу новых задач.</p>
 <table><thead><tr><th>Проект</th><th>Этап</th><th>Состояние</th><th>Интервал</th><th>Действие</th><th>Запрос запуска</th></tr></thead><tbody id="queues"></tbody></table>
 <div id="links"></div></section>
@@ -37,6 +55,41 @@ async function ask(action,data={}){
  const r=await fetch('/v1/'+action,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(data)})
  if(!r.ok)throw Error(r.status===403?'Нет доступа. Проверьте ключ.':'Операция отклонена. Обновите данные и проверьте паузу и параметры.')
  return await r.json()
+}
+const stages=['triage','plan','review','fix']
+$('rights').innerHTML=stages.map(k=>'<label><input type="checkbox" value="'+k+'" '+(k==='review'?'checked':'')+'>'+k.toUpperCase()+'</label>').join('')
+$('tstage').innerHTML=stages.map(k=>'<option>'+k+'</option>').join('')
+const states={queued:'Ожидает',running:'В работе',quarantine:'Проверить сбой',submitted:'Ждёт приёмки',accepted:'Принято',rejected:'Отклонено',cancelled:'Отменено'}
+async function teamView(s,time){
+ $('team').hidden=!s.team_enabled
+ if(!s.team_enabled)return
+ const t=await ask('team-status'), repos=[...new Set(s.queue.map(q=>q.repo))]
+ const prev=$('trepo').value
+ $('trepo').innerHTML=repos.map(r=>'<option>'+esc(r)+'</option>').join('')
+ if(repos.includes(prev))$('trepo').value=prev
+ else $('trepo').value=repos.find(r=>!r.startsWith('example/'))||repos[0]||''
+ const repo=$('trepo').value
+ const act=async(a,d)=>{try{await ask('team-'+a,d);await update()}catch(e){$('error').textContent=e.message}}
+ $('trepo').onchange=()=>{$('tclear').click();$('treport').textContent='';update()}
+ $('tclear').onclick=()=>{$('tcode').value='';$('tsecret').hidden=true}
+ $('tcopy').onclick=async()=>{try{await navigator.clipboard.writeText($('tcode').value);$('tclear').click()}catch{$('tcode').type='text';$('tcode').select()}}
+ $('tinvite').onclick=async()=>{
+ const rights=[...$('rights').querySelectorAll(':checked')].map(e=>e.value)
+ try{const r=await ask('team-invite',{repo,stages:rights,login:$('tlogin').value.trim(),capacity:+$('tcap').value})
+ $('tcode').type='password';$('tcode').value=r.invitation;$('tsecret').hidden=false;await update()}
+ catch(e){$('error').textContent=e.message}}
+ const members=t.members.filter(m=>m.repo===repo), jobs=t.jobs.filter(j=>j.repo===repo)
+ $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · '+m.used+'/'+m.capacity+' · принято '+m.accepted+' · '+Math.round(m.seconds/60)+' мин работы '+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
+ for(const m of members)if(!m.revoked)$('rev'+m.id).onclick=()=>{if(confirm('Отозвать доступ @'+m.login+'?'))act('revoke',{id:m.id})}
+ $('tfeeds').innerHTML=stages.slice(0,3).map(k=>'<label><input type="checkbox" value="'+k+'" '+(t.feeds.some(f=>f.repo===repo&&f.stage===k)?'checked':'')+'>'+k.toUpperCase()+'</label>').join('')
+ $('tfeeds').onchange=e=>act('feed',{repo,stage:e.target.value,enabled:e.target.checked})
+ $('toffer').onclick=()=>{const stage=$('tstage').value;if(stage!=='fix'||confirm('Нет активного FIX, владелец согласован и на issue установлен hold?'))act('offer',{repo,stage,number:+$('tnum').value})}
+ $('tjobs').innerHTML=jobs.map(j=>'<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(repo)+'/issues/'+j.number+'">'+esc(j.stage.toUpperCase())+' #'+j.number+'</a> · '+esc(members.find(m=>m.id===j.member)?.login||'—')+' · '+esc(states[j.state])+(j.pr?' · PR #'+j.pr:'')+(j.finished?' <button class="subtle" id="rep'+j.id+'">Отчёт</button>':'')+(j.state==='submitted'?' <button id="accept'+j.id+'">Принять</button> <button class="subtle" id="reject'+j.id+'">Отклонить</button>':['queued','quarantine'].includes(j.state)?' <button class="subtle" id="cancel'+j.id+'">Отменить</button>':'')+'</p>').join('')||'Очередь пуста'
+ for(const j of jobs){
+ if($('rep'+j.id))$('rep'+j.id).onclick=async()=>{$('treport').textContent='#'+j.number+' · '+(j.revision||'')+'\n'+(await ask('team-report',{id:j.id})).text}
+ for(const [a,state] of Object.entries({accept:'accepted',reject:'rejected',cancel:'cancelled'}))
+ if($(a+j.id))$(a+j.id).onclick=()=>{if(confirm('Подтвердить решение по #'+j.number+'?'))act('decision',{id:j.id,state})}
+ }
 }
 function activity(s,n,live){
  const runs=s.runs.filter(r=>!r.finished&&r.repo===n.repo), own=runs.find(r=>r.node===n.name)
@@ -109,6 +162,7 @@ async function update(action,data){
  for(const r of s.runs)if($('r'+r.id))$('r'+r.id).onclick=()=>{
  const confirmation=prompt('Сначала поставьте все этапы проекта на паузу. Проверьте остановку процесса на ПК и изменения в GitHub. Для снятия блокировки введите STOPPED '+r.id)
  if(confirmation)update('resolve',{id:r.id,confirmation})}
+ await teamView(s,time)
  editing=false
  }catch(e){$('error').textContent=e.message}
 }

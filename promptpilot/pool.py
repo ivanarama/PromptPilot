@@ -96,6 +96,13 @@ class Coordinator:
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = directory / "pool.sqlite"
+        self.team = None
+        if os.environ.get("PP_TEAM_DB"):
+            if __package__:
+                from .pool_team import Team
+            else:
+                from pool_team import Team
+            self.team = Team(os.environ["PP_TEAM_DB"])
         self.key = directory / "admin.key"
         if not self.key.exists():
             with self.key.open("x", encoding="ascii") as stream:
@@ -271,8 +278,7 @@ class Coordinator:
                 and now >= last["finished"] + 30
                 and (len(recent) == 1 or recent[1]["started"] <= last["started"] - interval))
 
-    @staticmethod
-    def catalog(db, node, data, now):
+    def catalog(self, db, node, data, now):
         # Discovery only. Never expose GitHub bodies, credentials or execution authority.
         repo = node["repo"]
         if "entries" in data:
@@ -292,6 +298,14 @@ class Coordinator:
                 for stage in ("review", "merge"):
                     if entries.get(stage) == []:
                         db.execute("DELETE FROM idle_notice WHERE repo=? AND stage=?", (repo, stage))
+                if self.team:
+                    try:
+                        for stage in ("triage", "plan", "review"):
+                            if stage in entries:
+                                self.team.call("sync", dict(repo=repo, stage=stage, captured=captured,
+                                    items=[abs(i) for i in entries[stage] if (i>0) == (stage=="review")]))
+                    except (sqlite3.Error, ValueError):
+                        print("Team catalog sync deferred", file=sys.stderr)
                 # A foreground scan also satisfies the background discovery interval.
                 db.execute("INSERT OR IGNORE INTO observations(repo) VALUES(?)", (repo,))
                 db.execute("UPDATE observations SET due=max(due,?) WHERE repo=?", (captured+150, repo))
@@ -504,6 +518,13 @@ class Coordinator:
                    (now, repo, stage))
 
     def control(self, db, action, data, now):
+        if action.startswith("team-"):
+            require(self.team is not None)
+            name = action[5:]
+            require(name in ("status", "invite", "offer", "decision", "revoke", "report", "feed"))
+            if name in ("invite", "offer", "feed"):
+                require(db.execute("SELECT 1 FROM queue WHERE repo=?", (data["repo"],)).fetchone())
+            return self.team.call(name, data)
         if action == "status":
             def rows(sql):
                 return [dict(row) for row in db.execute(sql)]
@@ -521,6 +542,7 @@ class Coordinator:
                     FROM runs WHERE node=? AND (finished IS NULL OR finished>?)""",
                     (now, now-STALE, now, now-86400, n["name"], now-86400)).fetchone()[0]
             return {"now": now, "stale": STALE, "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
+                    "team_enabled": self.team is not None,
                     "idle_dispatch": [r[0] for r in db.execute("SELECT repo FROM idle_dispatch")],
                     "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
                     "catalogs": rows("SELECT * FROM catalog WHERE captured>%d" % (now-900)),

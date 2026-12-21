@@ -35,6 +35,7 @@ dev = [
 
 [project.scripts]
 pp = "promptpilot.entrypoint:main"
+pp-team = "promptpilot.team_worker:main"
 promptpilot = "promptpilot.entrypoint:main"
 
 [build-system]

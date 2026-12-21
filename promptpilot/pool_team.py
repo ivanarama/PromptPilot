@@ -1,0 +1,246 @@
+"""Invitation-only external queue. The public listener has no pool or GitHub API."""
+import argparse
+from contextlib import closing
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import time
+
+STAGES = ("triage", "plan", "review", "fix")
+LOGIN = r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS members(
+ id INTEGER PRIMARY KEY,repo TEXT NOT NULL,login TEXT NOT NULL,stages TEXT NOT NULL,
+ invitation TEXT UNIQUE,until INTEGER,credential TEXT UNIQUE,expires INTEGER,
+ seen INTEGER DEFAULT 0,revoked INTEGER DEFAULT 0,capacity INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs(
+ id INTEGER PRIMARY KEY,repo TEXT NOT NULL,stage TEXT NOT NULL,number INTEGER NOT NULL,
+ state TEXT NOT NULL,created INTEGER,member INTEGER,started INTEGER,until INTEGER,
+ lease TEXT UNIQUE,finished INTEGER,report TEXT,revision TEXT,pr INTEGER,automatic INTEGER DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS once_per_item ON jobs(repo,stage,number) WHERE state!='cancelled';
+CREATE UNIQUE INDEX IF NOT EXISTS one_active ON jobs(member) WHERE state='running';
+CREATE TABLE IF NOT EXISTS feeds(repo TEXT,stage TEXT,PRIMARY KEY(repo,stage));
+"""
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("invalid team operation")
+
+
+def digest(value):
+    if not isinstance(value, str) or not re.fullmatch("[A-Za-z0-9_-]{43}", value):
+        raise PermissionError
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class Team:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.executescript(SCHEMA)
+        self.path.chmod(0o600)
+
+    def call(self, action, data, *, bearer=None):
+        # Only the local administrator can omit bearer. HTTP always supplies it.
+        with closing(sqlite3.connect(self.path, timeout=4)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            db.execute("""UPDATE jobs SET state='quarantine',finished=? WHERE state='running'
+                AND (until<=? OR member IN (SELECT id FROM members WHERE expires<=? OR revoked))""",
+                       (now, now, now))
+            if bearer is None:
+                return self.control(db, action, data, now)
+            key = digest(bearer)
+            if action == "join":
+                token = secrets.token_urlsafe(32)
+                require(isinstance(data.get("login"), str))
+                member = db.execute("""SELECT * FROM members WHERE invitation=? AND until>?
+                    AND revoked=0 AND login=?""", (key, now, data["login"].lower())).fetchone()
+                if not member:
+                    raise PermissionError
+                db.execute("UPDATE members SET credential=?,invitation=NULL,seen=? WHERE id=?",
+                           (digest(token), now, member["id"]))
+                return dict(token=token, repo=member["repo"], stages=member["stages"])
+            m = db.execute("SELECT * FROM members WHERE credential=? AND revoked=0 AND expires>?",
+                           (key, now)).fetchone()
+            if not m:
+                raise PermissionError
+            who = m["id"]
+            db.execute("UPDATE members SET seen=? WHERE id=?", (now, who))
+            if action == "claim":
+                allowed = m["stages"].split(",")
+                requested = data.get("stages")
+                require(isinstance(requested, list) and requested and all(s in allowed for s in requested))
+                if db.execute("SELECT 1 FROM jobs WHERE member=? AND state IN ('running','quarantine')",
+                              (who,)).fetchone():
+                    return {"wait": "unresolved"}
+                if db.execute("SELECT count(*) FROM jobs WHERE member=?", (who,)).fetchone()[0] >= m["capacity"]:
+                    return {"wait": "limit"}
+                placeholders = ",".join("?" for _ in requested)
+                job = db.execute(f"""SELECT * FROM jobs WHERE repo=? AND state='queued'
+                    AND stage IN ({placeholders}) AND (automatic=0 OR created>?)
+                    ORDER BY automatic,id LIMIT 1""", (m["repo"], *requested, now-300)).fetchone()
+                if not job:
+                    return {"wait": "empty"}
+                lease = secrets.token_urlsafe(32)
+                db.execute("UPDATE jobs SET member=?,started=?,until=?,lease=?,state='running' WHERE id=?",
+                           (who, now, min(now+180, m["expires"]), digest(lease), job["id"]))
+                return dict(lease=lease, repo=m["repo"], id=job["id"], stage=job["stage"], number=job["number"])
+            if action not in ("beat", "submit", "fail"):
+                raise PermissionError
+            job = db.execute("SELECT * FROM jobs WHERE member=? AND lease=?",
+                             (who, digest(data.get("lease")))).fetchone()
+            if not job:
+                raise PermissionError
+            if job["state"] != "running":
+                if (action == "submit" and job["state"] == "submitted" and
+                        (job["report"], job["revision"], job["pr"]) ==
+                        (data.get("report"), data.get("revision"), data.get("pr"))):
+                    return {"ok": True}
+                raise PermissionError
+            if action == "beat":
+                db.execute("UPDATE jobs SET until=? WHERE id=?",
+                           (min(m["expires"], now+180, job["started"]+7200), job["id"]))
+                return {"ok": True}
+            report = data.get("report")
+            require(isinstance(report, str) and 0 < len(report.strip()) <= 6000)
+            rev, pr = data.get("revision"), data.get("pr")
+            if action == "submit":
+                require(isinstance(rev, str) and re.fullmatch("[a-f0-9]{40}", rev))
+                require((type(pr) is int and 0 < pr < 10**9) if job["stage"] == "fix" else pr is None)
+            else:
+                rev = pr = None
+            db.execute("UPDATE jobs SET state=?,finished=?,report=?,revision=?,pr=? WHERE id=?",
+                       ("submitted" if action == "submit" else "quarantine", now, report, rev, pr, job["id"]))
+            return {"ok": True}
+
+    def control(self, db, action, data, now):
+        if action == "status":
+            return dict(members=[dict(r) for r in db.execute("""SELECT m.id,repo,login,stages,expires,seen,
+                revoked,capacity,credential IS NOT NULL AS joined,until,
+                (SELECT count(*) FROM jobs WHERE member=m.id) AS used,
+                (SELECT count(*) FROM jobs WHERE member=m.id AND state='accepted') AS accepted,
+                (SELECT coalesce(sum(finished-started),0) FROM jobs WHERE member=m.id
+                    AND state='accepted') AS seconds FROM members m ORDER BY id DESC""")],
+                feeds=[dict(r) for r in db.execute("SELECT * FROM feeds")],
+                jobs=[dict(r) for r in db.execute("""SELECT id,repo,stage,number,state,member,started,finished,
+                    revision,pr,automatic FROM jobs ORDER BY id DESC LIMIT 100""")])
+        if action == "report":
+            row = db.execute("SELECT report FROM jobs WHERE id=?", (data["id"],)).fetchone()
+            require(row)
+            return {"text": row[0] or ""}
+        if action == "revoke":
+            require(db.execute("UPDATE members SET revoked=1,invitation=NULL,credential=NULL WHERE id=?",
+                               (data["id"],)).rowcount)
+            db.execute("UPDATE jobs SET state='quarantine',finished=? WHERE member=? AND state='running'",
+                       (now, data["id"]))
+            return {"ok": True}
+        if action == "decision":
+            state = data["state"]
+            require(state in ("accepted", "rejected", "cancelled"))
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (data["id"],)).fetchone()
+            require(row and (row["state"] == "submitted" if state != "cancelled"
+                             else row["state"] in ("quarantine", "queued")))
+            db.execute("UPDATE jobs SET state=? WHERE id=?", (state, row["id"]))
+            return {"ok": True}
+        repo = data["repo"]
+        require(isinstance(repo, str) and re.fullmatch(LOGIN + "/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", repo))
+        if action == "invite":
+            stages = data["stages"]
+            require(isinstance(stages, list) and stages and all(s in STAGES for s in stages))
+            login, cap = data["login"], data["capacity"]
+            require(isinstance(login, str) and re.fullmatch(LOGIN, login) and type(cap) is int and 1<=cap<=100)
+            token = secrets.token_urlsafe(32)
+            db.execute("""INSERT INTO members(repo,login,stages,invitation,until,expires,capacity)
+                VALUES(?,?,?,?,?,?,?)""", (repo, login.lower(), ",".join(sorted(set(stages))),
+                                           digest(token), now+1800, now+30*86400, cap))
+            return {"invitation": token}
+        stage = data["stage"]
+        require(stage in STAGES)
+        if action == "feed":
+            require(stage != "fix" and type(data["enabled"]) is bool)
+            if data["enabled"]:
+                db.execute("INSERT OR IGNORE INTO feeds VALUES(?,?)", (repo, stage))
+            else:
+                db.execute("DELETE FROM feeds WHERE repo=? AND stage=?", (repo, stage))
+                db.execute("DELETE FROM jobs WHERE repo=? AND stage=? AND automatic AND state='queued'",
+                           (repo, stage))
+            return {"ok": True}
+        if action == "sync":
+            require(stage != "fix")
+            if not db.execute("SELECT 1 FROM feeds WHERE repo=? AND stage=?", (repo,stage)).fetchone():
+                return {}
+            ids = data["items"]
+            require(isinstance(ids, list) and len(ids)<=150 and all(type(i) is int and 0<i<10**9 for i in ids))
+            db.execute("DELETE FROM jobs WHERE automatic AND repo=? AND stage=? AND state='queued'", (repo,stage))
+            db.executemany("""INSERT OR IGNORE INTO jobs(repo,stage,number,state,created,automatic)
+                VALUES(?,?,?,'queued',?,1)""", [(repo,stage,i,data["captured"]) for i in ids])
+            return {}
+        require(action == "offer" and type(data["number"]) is int and 0 < data["number"] < 10**9)
+        require(db.execute("""INSERT OR IGNORE INTO jobs(repo,stage,number,state,created)
+            VALUES(?,?,?,'queued',?)""", (repo,stage,data["number"],now)).rowcount)
+        return {"ok": True}
+
+class Gateway(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        auth = self.headers.get("Authorization", "")
+        if (self.path not in ("/team/v1/join", "/team/v1/claim", "/team/v1/beat",
+                              "/team/v1/submit", "/team/v1/fail")
+                or not auth.startswith("Bearer ") or self.headers.get("Transfer-Encoding")):
+            self.send_error(403)
+            return
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            require(0 < n <= 32768)
+            data = json.loads(self.rfile.read(n))
+            require(isinstance(data, dict))
+            result = self.server.team.call(self.path.split("/")[-1], data, bearer=auth[7:])
+            body = json.dumps(result).encode()
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError, sqlite3.Error):
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="External team API behind an HTTPS reverse proxy")
+    parser.add_argument("--data", type=Path, default=Path.home()/".promptpilot-team"/"team.sqlite")
+    parser.add_argument("--port", type=int, default=8742)
+    parser.add_argument("--wireguard", action="store_true", help="Only accept 10.0.0.1 on 10.0.0.2")
+    args = parser.parse_args()
+    if os.name == "posix":
+        os.umask(0o077)
+    class Listener(ThreadingHTTPServer):
+        def verify_request(self, request, client_address):
+            return client_address[0] == ("10.0.0.1" if args.wireguard else "127.0.0.1")
+
+    with Listener(("10.0.0.2" if args.wireguard else "127.0.0.1", args.port), Gateway) as server:
+        server.team = Team(args.data)
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
