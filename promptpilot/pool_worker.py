@@ -92,7 +92,9 @@ def announce(stop):
                 models = {s.get("model") for s in rows if s.get("model")}
                 ready = {}
                 watch = None
-                for row in rows:
+                # Remain online for ordinary scheduled claims, without volunteering
+                # for early dispatch, refill or CI probes on a limited account.
+                for row in ([] if client.config.get("scheduled_only") is True else rows):
                     if row["paused"] or row["ended"] or row["next_status"] != "pending":
                         continue
                     task = db.get_task(row["next_task_id"])

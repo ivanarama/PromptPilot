@@ -58,6 +58,33 @@ def hub(tmp_path):
     return hub, clients, request
 
 
+@pytest.mark.parametrize("scheduled,expected", [(True, []), (False, ["fix"])])
+def test_schedule_only_heartbeat(monkeypatch, scheduled, expected):
+    from types import SimpleNamespace
+    from promptpilot import db
+
+    calls, wakes = [], []
+    stop = threading.Event()
+    def hello(action, **data):
+        assert action == "hello"
+        calls.append(data["available"])
+        stop.set()
+        return {"wake": ["fix"]}
+
+    client = SimpleNamespace(config={"repository": REPO, "scheduled_only": scheduled}, call=hello)
+    monkeypatch.setattr(pool_worker.Client, "local", lambda: client)
+    monkeypatch.setattr(db, "list_series", lambda: [dict(id=3, paused=False, ended=False,
+                                                        next_status="pending", next_task_id=8)])
+    monkeypatch.setattr(db, "get_task", lambda _: object())
+    monkeypatch.setattr(db, "is_paused", lambda: False)
+    monkeypatch.setattr(db, "request_pipeline_series_wake", wakes.append)
+    monkeypatch.setattr(pi, "_matching_queue", lambda _: ("test", {"repository": REPO}, {"id": "fix"}))
+    monkeypatch.setattr(threading, "Thread", lambda target, **kw: SimpleNamespace(start=target))
+    pool_worker.announce(stop)
+    assert calls == [expected]
+    assert wakes == ([] if scheduled else [3])
+
+
 def test_dispatch_idle(hub, monkeypatch):
     _, _, req = hub
     now = int(pool.time.time())
