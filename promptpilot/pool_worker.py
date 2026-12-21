@@ -40,7 +40,7 @@ def result_summary(task):
         reason = "Отложено, см. локальное расписание"
     deadlines = [dt.astimezone(timezone.utc) for dt in (task.next_run_at, task.scheduled_at) if dt]
     if deadlines:
-        reason += max(deadlines).strftime(" · повтор %d.%m %H:%M:%S UTC")
+        reason += " · повтор " + max(deadlines).strftime("%d.%m %H:%M:%S UTC")
     return reason
 
 
