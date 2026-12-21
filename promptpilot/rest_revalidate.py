@@ -1,5 +1,4 @@
 """Optional local HTTP validators. A cached value is never an offline answer."""
-import hashlib
 import hmac
 import json
 import os
