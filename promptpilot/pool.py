@@ -26,6 +26,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
  name TEXT PRIMARY KEY, secret TEXT UNIQUE NOT NULL, repo TEXT NOT NULL, stages TEXT NOT NULL,
  seen INTEGER DEFAULT 0, models TEXT DEFAULT '', state TEXT DEFAULT 'offline');
+CREATE TABLE IF NOT EXISTS node_pauses (name TEXT PRIMARY KEY REFERENCES nodes(name));
 CREATE TABLE IF NOT EXISTS queue (
  repo TEXT, stage TEXT, enabled INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
  cooldown INTEGER DEFAULT 900, PRIMARY KEY(repo,stage));
@@ -220,6 +221,8 @@ class Coordinator:
                     k: row.get(k) for k in ("number", "head", "comments", "ci", "review", "updated")}}
             if action == "catalog":
                 return self.catalog(db, node, data, now)
+            if action == "observe" and self.node_paused(db, name):
+                return {"wait": 60}
             if action in ("observe", "publish", "release"):
                 return self.observe(db, action, node, data, now)
             if action == "merge-ci":
@@ -250,7 +253,7 @@ class Coordinator:
                            (name, now, info["active"]))
                 target = db.execute("SELECT target FROM fleet WHERE name=?", (name,)).fetchone()[0]
                 enabled = stages(data.get("available", [])).split(",")
-                if not in_hours(self.hours.get(name), now):
+                if self.node_paused(db, name) or not in_hours(self.hours.get(name), now):
                     enabled = []
                 assigned = node["stages"].split(",") if node["stages"] else []
                 db.execute("INSERT OR REPLACE INTO availability VALUES(?,?)", (name, ",".join(enabled)))
@@ -522,7 +525,13 @@ class Coordinator:
         if db.execute("INSERT OR IGNORE INTO refill_notice VALUES(?)", (last["id"],)).rowcount:
             wake.append("fix")
 
+    @staticmethod
+    def node_paused(db, name):
+        return bool(db.execute("SELECT 1 FROM node_pauses WHERE name=?", (name,)).fetchone())
+
     def claim(self, db, node, data, now, check):
+        if self.node_paused(db, node["name"]):
+            return {"wait": "node paused"}
         if not in_hours(self.hours.get(node["name"]), now):
             return {"wait": "outside working hours"}
         repo, stage = node["repo"], data["stage"]
@@ -666,6 +675,7 @@ class Coordinator:
                 if f and f["target"] and f["expires"] > now:
                     n["fleet"]["pending"] = f["target"]
                 n["hours"] = self.hours.get(n["name"])
+                n["central_paused"] = self.node_paused(db, n["name"])
                 n["outside"] = not in_hours(n["hours"], now)
                 n["history"] = [dict(r) for r in db.execute("""
                     SELECT CAST((?-finished)/86400 AS INTEGER) AS age, count(*) AS total,
@@ -750,6 +760,16 @@ class Coordinator:
                                 (now, data["repo"], data["stage"]))
         elif action == "withdraw":
             cursor = db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (data["repo"], data["stage"]))
+        elif action == "node-pause":
+            name = data["node"]
+            require(type(data["paused"]) is bool and isinstance(name, str))
+            require(db.execute("SELECT 1 FROM nodes WHERE name=?", (name,)).fetchone())
+            if data["paused"]:
+                db.execute("INSERT OR IGNORE INTO node_pauses VALUES(?)", (name,))
+                db.execute("UPDATE availability SET available='' WHERE name=?", (name,))
+            else:
+                db.execute("DELETE FROM node_pauses WHERE name=?", (name,))
+            return {"ok": True}
         elif action == "assign":
             cursor = db.execute("UPDATE nodes SET stages=? WHERE name=?", (stages(data["stages"]), data["node"]))
         elif action == "schedule":
@@ -797,7 +817,7 @@ class Handler(BaseHTTPRequestHandler):
             require(isinstance(data, dict))
             action, token = self.path[4:], auth[7:]
             if getattr(self.server, "control", False):
-                if action not in {"status", "team-status", "profile", "assign", "schedule", "enqueue", "withdraw"}:
+                if action not in {"status", "team-status", "profile", "assign", "node-pause", "schedule", "enqueue", "withdraw"}:
                     raise PermissionError
                 key = self.server.pool.key.with_name("control.key").read_text(encoding="ascii").strip()
                 if len(key) < 40 or not secrets.compare_digest(digest(token), digest(key)):

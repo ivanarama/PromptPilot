@@ -37,6 +37,10 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 #resources{display:flex;flex-wrap:wrap;gap:5px 18px;font-size:13px;align-items:center;margin:0 0 12px}
 #alerts:not(:empty){padding:12px 16px;border:1px solid #edb69b;background:#fff2e7;color:#84360f;border-radius:10px;margin:8px 0 16px;overflow-wrap:anywhere}
 #alerts div+div{margin-top:6px}
+#cards article{display:flex;flex-direction:column;min-width:0}
+#cards .node-actions{margin-top:auto;padding-top:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+#cards .node-actions small{font-weight:600}
+#cards details{overflow-wrap:anywhere}
 </style>
 <header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
 
@@ -142,7 +146,7 @@ function overview(s){
    (profiles.length?'<p>Профиль · <b>'+esc(f.active||'не задан')+'</b>'+(f.pending?' → '+esc(f.pending)+' · ожидает':'')+'</p><select aria-label="Профиль '+esc(n.name)+'" id="prof'+i+'">'+profiles.map(k=>'<option '+(k===f.active?'selected':'')+'>'+esc(k)+'</option>').join('')+'</select> <button class="subtle" id="apply'+i+'" '+(live.includes(n)?'':'disabled')+'>Применить</button><p><small id="roles'+i+'"></small></p>':'')
   if(profiles.length){
    const pick=$('prof'+i)
-   pick.onchange=()=>{$('roles'+i).textContent=f.profiles[pick.value]}
+   pick.onchange=()=>{$('roles'+i).textContent=f.profiles[pick.value].split(' · ').filter(role=>n.stages.split(',').includes(role.split(' ')[0].toLowerCase())).join(' · ')}
    pick.onchange()
    $('apply'+i).onclick=()=>{if(confirm('Применить '+pick.value+' на '+n.name+' для следующих запусков?'))update('profile',{node:n.name,name:pick.value})}
   }
@@ -192,6 +196,7 @@ async function teamView(s,time){
 }
 function activity(s,n,live){
  const runs=s.runs.filter(r=>!r.finished&&r.repo===n.repo), own=runs.find(r=>r.node===n.name)
+ if(n.central_paused)return own?'Завершает '+own.stage.toUpperCase()+' · затем пауза':'Новые задачи приостановлены'
  if(!live)return 'Нет связи с исполнителем'
  if(own)return s.now-own.seen>s.stale?'Нет подтверждения выполнения':own.stage.toUpperCase()+(own.number?' #'+own.number:own.phase==='selecting'?' · выбор задачи':' · выполняется')
  if(n.fleet?.disk_mib<n.fleet?.disk_floor)return 'Недостаточно места или диск недоступен'
@@ -279,12 +284,16 @@ async function update(action,data){
  }).join('')
  return '<section><h2>Задачи · '+esc(c.repo)+'</h2><p>'+esc(c.producer)+' · '+time(c.captured)+(s.now-c.captured>=300?' · устарело':'')+'</p>'+groups+'<small>До 150 ссылок на этап. В счётчик очереди могут входить задачи без ссылок. Допуск проверяется отдельно.</small></section>'
  }).join('')
+ const expanded=new Set(Array.from($('cards').querySelectorAll('details[open]'),e=>e.dataset.node))
  $('cards').innerHTML=s.nodes.map((n,i)=>{
  const minutes=Math.floor(n.busy_seconds/60)
- const live=s.now-n.seen<=s.stale, state=live?(n.state==='paused'?'Пауза':'На связи'):'Нет связи'
- return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live?'good':'wait')+'">'+state+'</span></div><p><b>'+esc(activity(s,n,live))+'</b></p><div id="extra'+i+'"></div><details><summary>Этапы и загрузка</summary><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p><small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></details></article>'
+ const live=s.now-n.seen<=s.stale, state=n.central_paused?'Пауза узла':live?(n.state==='paused'?'Пауза':'На связи'):'Нет связи'
+ return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live&&!n.central_paused?'good':'wait')+'">'+state+'</span></div><p><b>'+esc(activity(s,n,live))+'</b></p><div id="extra'+i+'"></div><div class="node-actions"><small>'+esc(n.stages.toUpperCase().split(',').join(' · ')||'Нет этапов')+'</small><button class="subtle" id="pause'+i+'">'+(n.central_paused?'Возобновить':'Пауза узла')+'</button></div><details data-node="'+esc(n.name)+'" '+(expanded.has(n.name)?'open':'')+'><summary>Этапы и загрузка</summary><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p><small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></details></article>'
  }).join('')||'Добавьте первый компьютер командой pool add.'
  overview(s)
+ s.nodes.forEach((n,i)=>$('pause'+i).onclick=()=>{
+  if(n.central_paused||confirm('Приостановить '+n.name+' до ручного возобновления? Текущая задача завершится.'))update('node-pause',{node:n.name,paused:!n.central_paused})
+ })
  s.nodes.forEach((n,i)=>$('save'+i).onclick=()=>update('assign',{node:n.name,stages:[...$('node'+i).querySelectorAll(':checked')].map(c=>c.value)}))
  $('queues').innerHTML=s.queue.map((q,i)=>'<tr><td>'+esc(q.repo)+'</td><td>'+esc(q.stage.toUpperCase())+'</td><td>'+(q.enabled?'<span class="good">Включён</span>':'<span class="wait">Пауза</span>')+'</td><td><input aria-label="Секунды" type="number" min="0" max="86400" id="sec'+i+'" value="'+q.cooldown+'"> <button class="subtle" id="set'+i+'">Сохранить</button></td><td><button id="toggle'+i+'">'+(q.enabled?'Пауза':'Включить')+'</button></td><td>'+(q.queued||q.enabled?'<button class="subtle" id="wake'+i+'">'+(q.queued?'В очереди · снять':'В очередь')+'</button>':'—')+'</td></tr>').join('')
  s.queue.forEach((q,i)=>{const save=enabled=>update('schedule',{repo:q.repo,stage:q.stage,enabled,cooldown:Number($('sec'+i).value)})

@@ -118,3 +118,12 @@ def test_worker_permissions(tmp_path, monkeypatch, series, stage, enabled, prepa
         monkeypatch.setenv("PP_TASK_STARTED_AT", "stale")
         with pytest.raises(RuntimeError, match="identity mismatch"):
             launch_codex.main()
+
+
+def test_waiting_for_ship_is_not_active_work():
+    path = Path(install.__file__).with_name("profile.json")
+    queues = {q["id"]: q for q in json.loads(path.read_text(encoding="utf8"))["queues"]}
+    for stage in ("fix", "plan"):
+        gate = queues[stage]["dispatch_gate"]["backpressure"]
+        assert gate["max_active"] == 10
+        assert gate["active_fields"] == ["review_backlog", "merge_candidates"]

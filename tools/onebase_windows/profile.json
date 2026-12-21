@@ -25,7 +25,6 @@
           "max_active": 10,
           "active_fields": [
             "review_backlog",
-            "reviewed_waiting_ship",
             "merge_candidates"
           ],
           "candidate_field": "plan_candidates",
@@ -49,7 +48,6 @@
           "max_active": 10,
           "active_fields": [
             "review_backlog",
-            "reviewed_waiting_ship",
             "merge_candidates"
           ],
           "candidate_field": "fix_candidates",

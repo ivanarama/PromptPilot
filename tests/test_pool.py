@@ -994,3 +994,20 @@ def test_coordinator_resources_separate_logs_and_available_memory(hub, monkeypat
     sample = pool.coordinator_resources(dbdir, dbdir, memory)
     assert "logs" not in sample and sample["ram"] is None
     assert "resources" in hub[2](None, "status")
+
+
+def test_pause_one_node_preserves_running_task_and_assignments(hub):
+    _, _, req = hub
+    ticket = req(0, "claim", **offer())["ticket"]
+    req(None, "node-pause", node="first", paused=True)
+    req(0, "finish", ticket=ticket, status="completed")
+    req(None, "enqueue", repo=REPO, stage="fix")
+    assert not req(0, "hello", available=["fix"])["wake"]
+    assert req(0, "observe") == {"wait": 60}
+    first = next(n for n in req(None, "status")["nodes"] if n["name"] == "first")
+    assert first["central_paused"] and not first["available"]
+    for action in ("check", "claim"):
+        assert req(0, action, **offer()) == {"wait": "node paused"}
+    assert req(1, "hello", available=["fix"])["wake"] == ["fix"]
+    req(None, "node-pause", node="first", paused=False)
+    assert req(0, "check", **offer())["ok"]
