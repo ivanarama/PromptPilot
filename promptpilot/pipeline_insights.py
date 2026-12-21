@@ -1589,6 +1589,9 @@ def _reserve_execution_admission(
             return admission
         policy = _with_shared_budget_floor(policy)
         policy = _budget_policy_for_route(policy, budget_route)
+        if os.environ.get("PP_POOL_CONFIG"):
+            from .pool_worker import adaptive_policy
+            policy = adaptive_policy(policy, queue, budget_route)
         policy = _budget_policy_for_admission_priority(
             policy, effective_priority)
         policy = _with_execution_snapshot_floor(policy)

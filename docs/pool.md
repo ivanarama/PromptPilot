@@ -1,5 +1,7 @@
 # Два компьютера и один координатор
 
+[Общий кеш GitHub, вебхуки и адаптивный бюджет](pool-github.md)
+
 [Автозапуск по очереди и подключение внешних контрибуторов](team.md)
 
 Экспериментальный режим для доверенных компьютеров. Обычные `pp worker` и `run.ps1 -Mode worker` продолжают работать локально. Распределённый исполнитель включается только у процесса, которому передали путь к файлу узла через `PP_POOL_CONFIG`. В Windows для этого есть параметр `-PoolConfig`.
@@ -21,6 +23,7 @@ flowchart TB
 
 ```text
 ~/.local/share/promptpilot-coordinator/pool.py          ← promptpilot/pool.py
+~/.local/share/promptpilot-coordinator/pool_meter.py   ← promptpilot/pool_meter.py
 ~/.local/share/promptpilot-coordinator/static/pool.html ← promptpilot/static/pool.html
 ~/.config/systemd/user/promptpilot-coordinator.service  ← tools/promptpilot-coordinator.service
 ```

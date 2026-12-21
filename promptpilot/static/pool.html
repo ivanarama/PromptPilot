@@ -21,7 +21,19 @@ th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
 <p id="error" role="alert"></p>
 <main hidden id="panel">
 <div class="line"><h2>Компьютеры</h2><button class="subtle" id="refresh">Обновить</button></div>
-<div id="cards"></div><div id="observations"></div><div id="catalogs"></div>
+<div id="cards"></div><div id="observations"></div>
+<section id="api" hidden>
+ <div class="line"><h2>GitHub API</h2><b id="apiMode"></b></div>
+ <p id="apiStatus"></p>
+ <details id="prCache"><summary>Открытые PR · общий кеш</summary>
+ <table><thead><tr><th>PR</th><th>HEAD</th><th>CI</th><th>Ревью</th><th>Комментариев</th></tr></thead><tbody id="prRows"></tbody></table></details>
+ <h3>Расход REST за последние 24 часа</h3>
+ <p id="lastBalance"></p>
+ <table><thead><tr><th>Компьютер</th><th>Этап</th><th>Замеры</th><th>Расход за интервалы</th><th>Прогноз</th><th>Резерв P1</th></tr></thead><tbody id="apiRows"></tbody></table>
+ <details><summary>Отдельные запуски</summary><table><thead><tr><th>Старт</th><th>Узел</th><th>Этап</th><th>Остаток до</th><th>После</th><th>Расход</th></tr></thead><tbody id="apiHistory"></tbody></table></details>
+ <small>Расход по изменению общего остатка за время запуска. В него могут входить сторонние запросы. Пересечения и сбросы квоты исключены. Показаны последние 100 запусков.</small>
+</section>
+<div id="catalogs"></div>
 <section id="team" hidden>
 <div class="line"><h2>Команда · внешние исполнители</h2><select id="trepo" aria-label="Репозиторий"></select></div>
 <p>Только публичные проекты. Результаты проверяет сопровождающий. Внешние узлы не получают права на MERGE.</p>
@@ -115,6 +127,24 @@ async function update(action,data){
  if(action)await ask(action,data)
  const s=await ask('status'), time=t=>new Date(t*1000).toLocaleString('ru-RU')
  $('error').textContent='';$('login').hidden=true;$('panel').hidden=false;$('stamp').textContent=time(s.now)
+ const gh=s.github, usage=(s.usage||[]).filter(u=>s.now-u.started<86400)
+ $('api').hidden=!gh&&!usage.length&&!s.quota?.length
+ $('apiMode').textContent=gh?(gh.mode==='app'?'GitHub App · чтение':'Публичное чтение'):'Кеш недоступен'
+ $('apiStatus').textContent=gh?'Обновлено '+time(gh.captured)+' · PR '+gh.pulls.length+' · задач '+gh.issues+' · событий '+gh.events+' · ответов 304 '+gh.hits+(gh.generation!==gh.scanned?' · ожидает обновления':''):''
+ $('prCache').hidden=!gh
+ $('prRows').innerHTML=(gh?.pulls||[]).map(p=>'<tr><td><a href="https://github.com/'+esc(gh.repo)+'/pull/'+p.number+'">#'+p.number+'</a></td><td>'+esc((p.head||'—').slice(0,8))+'</td><td>'+esc(p.ci||'—')+'</td><td>'+esc(p.review||'—')+'</td><td>'+p.comments+'</td></tr>').join('')
+ const groupsByStage=new Map(), probe=s.quota?.[0]
+ let last=usage.find(u=>u.reset>s.now)
+ if(probe&&(!last||probe.checked>(last.finished||last.started)))last={started:probe.checked,initial:probe.remaining,reset:probe.reset}
+ $('lastBalance').textContent=last?'При замере '+time(last.final==null?last.started:last.finished)+' осталось '+(last.final??last.initial)+' · сброс '+time(last.reset):'Нет замера в текущем окне'
+ for(const u of usage){
+  const key=u.node+'/'+u.stage
+  if(!groupsByStage.has(key))groupsByStage.set(key,{u,count:0,total:0})
+  const g=groupsByStage.get(key)
+  if(u.spent!=null&&!u.overlapping){g.count++;g.total+=u.spent}
+ }
+ $('apiHistory').innerHTML=usage.map(u=>'<tr><td>#'+u.run+' · '+time(u.started)+'</td><td>'+esc(u.node)+'</td><td>'+esc(u.stage.toUpperCase())+'</td><td>'+u.initial+'</td><td>'+(u.final??'—')+'</td><td>'+(u.overlapping?'Пересечение':u.spent??(u.finished?'Нет замера':'В работе'))+'</td></tr>').join('')
+ $('apiRows').innerHTML=Array.from(groupsByStage.values(),g=>'<tr><td>'+esc(g.u.node)+'</td><td>'+esc(g.u.stage.toUpperCase())+'</td><td>'+g.count+'</td><td>'+(g.count?g.total:'—')+'</td><td>'+(g.u.estimate??'—')+'</td><td>'+g.u.retention+'%</td></tr>').join('')
  $('observations').innerHTML=(s.observations||[]).map(o=>{
  const age=s.now-o.captured, counts=Object.entries(JSON.parse(o.queues)).map(([k,v])=>esc(k.toUpperCase())+' '+esc(v)).join(' · ')
  const stamp=o.captured?esc(o.producer)+' · '+time(o.captured)+(age>=300?' · устарело':''):'Ожидание первого снимка'

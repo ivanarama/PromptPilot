@@ -13,6 +13,11 @@ import sqlite3
 import sys
 import time
 
+if __package__:
+    from . import pool_meter
+else:
+    import pool_meter
+
 STAGES = ("triage", "plan", "fix", "review", "merge", "tail")
 RESOURCES = ("core", "graphql", "search")
 STALE = 120
@@ -110,7 +115,7 @@ class Coordinator:
             self.key.chmod(0o600)
         self.admin = digest(self.key.read_text(encoding="ascii").strip())
         with closing(sqlite3.connect(self.db)) as db:
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + pool_meter.SCHEMA)
         self.db.chmod(0o600)
 
     def add(self, name, repo, allowed):
@@ -135,6 +140,15 @@ class Coordinator:
             if not node or node["name"] != data.get("node") or node["repo"] != data.get("repository"):
                 raise PermissionError
             name = node["name"]
+            if action == "cached-pr":
+                number = data["number"]
+                require(type(number) is int and number > 0)
+                cached = pool_meter.cache(now, node["repo"])
+                row = cached and cached["rows"].get(str(number))
+                if not row or not row["pr"] or cached["generation"] != cached["scanned"]:
+                    return {"item": None}
+                return {"captured": cached["captured"], "item": {
+                    k: row.get(k) for k in ("number", "head", "comments", "ci", "review", "updated")}}
             if action == "catalog":
                 return self.catalog(db, node, data, now)
             if action in ("observe", "publish", "release"):
@@ -199,7 +213,7 @@ class Coordinator:
                 return reply
             if action in ("claim", "check"):
                 return self.claim(db, node, data, now, action == "check")
-            if action not in ("finish", "bind", "beat", "merge-share", "merge-send", "merge-confirmed"):
+            if action not in ("forecast", "finish", "bind", "beat", "merge-share", "merge-send", "merge-confirmed"):
                 raise PermissionError
             run = db.execute("SELECT * FROM runs WHERE token=? AND node=?",
                              (digest(data["ticket"]), name)).fetchone()
@@ -211,7 +225,10 @@ class Coordinator:
                     return {"ok": True}
                 raise PermissionError
             rid = run["id"]
+            if action == "forecast":
+                return pool_meter.recommendation(db, run, now)
             if action == "finish":
+                pool_meter.finish(db, run, now, data.get("core_end"))
                 status, result = data["status"], data.get("result", "")
                 require(status in ("completed", "failed", "cancelled", "pending", "rate_limited")
                         and isinstance(result, str) and len(result) <= 160)
@@ -337,13 +354,18 @@ class Coordinator:
                                      WHERE repo=? AND retry>? LIMIT 1""", (repo, now)).fetchone()):
                 db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
                 return {"wait": 60}
-            if row["expires"] > now or row["due"] > now:
+            event_delay = pool_meter.observer_delay(db, row, now)
+            if event_delay is not None:
+                if event_delay > 0:
+                    db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
+                    return {"wait": min(60, event_delay)}
+            elif row["expires"] > now or row["due"] > now:
                 db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
                 return {"wait": min(120, max(row["expires"], row["due"]) - now)}
             ticket = secrets.token_urlsafe(32)
             db.execute("UPDATE observations SET owner=?,ticket=?,expires=? WHERE repo=?",
                        (name, digest(ticket), now+300, repo))
-            return {"ticket": ticket, "delivery": row["delivery"], "age": now-row["captured"]}
+            return {"ticket": ticket, "events": event_delay is not None, "delivery": row["delivery"], "age": now-row["captured"]}
         require(row["owner"] == name and row["expires"] > now
                 and secrets.compare_digest(row["ticket"], digest(data["ticket"])))
         due = now + 20
@@ -500,6 +522,8 @@ class Coordinator:
                    (digest(token), node["name"], repo, stage, attempt, model, now, now,
                     "selecting" if exact else "running", json.dumps(cost), exact))
         db.execute("DELETE FROM budget_wait WHERE name=?", (node["name"],))
+        rid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        pool_meter.record(db, rid, remaining["core"], reset)
         db.execute("UPDATE queue SET due=?+cooldown WHERE repo=? AND stage=?", (now, repo, stage))
         db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
         excluded = {row["number"] for row in peers}
@@ -555,6 +579,11 @@ class Coordinator:
                     (now, now-STALE, now, now-86400, n["name"], now-86400)).fetchone()[0]
             return {"now": now, "stale": STALE, "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
                     "team_enabled": self.team is not None,
+                    "github": pool_meter.overview(now),
+                    "quota": rows("""SELECT name,stage,remaining,checked,reset FROM quota_samples
+                                     WHERE reset>%d ORDER BY checked DESC LIMIT 1""" % now),
+                    "usage": rows("""SELECT m.*,r.repo,r.node,r.stage,r.started,r.finished FROM rest_meter m
+                                      JOIN runs r ON m.run=r.id ORDER BY r.id DESC LIMIT 100"""),
                     "idle_dispatch": [r[0] for r in db.execute("SELECT repo FROM idle_dispatch")],
                     "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
                     "catalogs": rows("SELECT * FROM catalog WHERE captured>%d" % (now-900)),
@@ -673,7 +702,7 @@ def exchange():
     """One node message on SSH stdin. No administrative actions or arbitrary destinations."""
     request = json.loads(sys.stdin.buffer.readline(16385))
     action = request["action"]
-    require(action in ("catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
+    require(action in ("cached-pr", "forecast", "catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
                        "merge-ci", "merge-share", "merge-send", "merge-confirmed"))
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}", request["token"]))
     with closing(http.client.HTTPConnection("127.0.0.1", 8741, timeout=8)) as connection:

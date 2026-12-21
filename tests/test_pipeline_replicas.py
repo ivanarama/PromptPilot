@@ -3,6 +3,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -359,10 +360,14 @@ def test_target_heartbeat_runs_independently_of_provider_poll(
         ownership_kind="headless")
     real_renew = isolated_db.renew_pipeline_target_reservation
     renewals = []
+    renewed_twice = Event()
 
     def observed_renew(*args, **kwargs):
+        result = real_renew(*args, **kwargs)
         renewals.append(time.monotonic())
-        return real_renew(*args, **kwargs)
+        if len(renewals) >= 2:
+            renewed_twice.set()
+        return result
 
     monkeypatch.setattr(
         isolated_db, "renew_pipeline_target_reservation", observed_renew)
@@ -371,9 +376,11 @@ def test_target_heartbeat_runs_independently_of_provider_poll(
         task_started_at=running.started_at.astimezone(timezone.utc).isoformat(),
         ownership_kind="headless", ttl_seconds=300, interval_seconds=0.01)
     heartbeat.start()
-    time.sleep(0.045)
-    heartbeat.stop()
-    isolated_db.mark_failed(running.id, "done")
+    try:
+        renewed_twice.wait(timeout=2)
+    finally:
+        heartbeat.stop()
+        isolated_db.mark_failed(running.id, "done")
 
     assert len(renewals) >= 2
 

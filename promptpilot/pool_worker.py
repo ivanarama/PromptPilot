@@ -191,7 +191,10 @@ def acquire(task):
         return None, reply.get("wait", "not admitted")
     if reply["exact"] and not (fix or review) or (fix and not reply["exact"]):
         raise RuntimeError("Unexpected pool assignment")
-    return Attempt(client, reply, stage, fix), None
+    attempt = Attempt(client, reply, stage, fix)
+    if client.config.get("adaptive_budget") is True:
+        attempt.login = (profile.get("priority_control") or {}).get("trusted_account")
+    return attempt, None
 
 
 class Attempt:
@@ -203,6 +206,7 @@ class Attempt:
         self.review = stage == "review" and reply.get("exact") is True
         self.excluded = reply["excluded"]
         self.allowed = None
+        self.login = None
         self.stop = threading.Event()
         self.context = current.set(self)
         threading.Thread(target=self.beat, daemon=True, name="pp-pool-lease").start()
@@ -261,19 +265,42 @@ class Attempt:
         from . import db
         latest = db.get_task(task.id)
         if latest is not None and latest.status.value != "running":
-            deliver_finish(self.client, self.ticket, latest.status.value, result_summary(latest))
+            sample = None
+            if getattr(self, "login", None):
+                try:
+                    from .pipeline_insights import _live_rest_core
+                    live = _live_rest_core(self.login)
+                    sample = {key: live[key] for key in ("remaining", "reset")}
+                except Exception:
+                    pass
+            deliver_finish(self.client, self.ticket, latest.status.value, result_summary(latest), sample)
 
 
-def deliver_finish(client, ticket, status, result):
+def deliver_finish(client, ticket, status, result, sample=None):
     """Retry only a terminal receipt. A lost reply must not restart the stage."""
     for delay in (0, 3, 10, 30):
         if delay:
             time.sleep(delay)
         try:
-            return client.call("finish", ticket=ticket, status=status, result=result)
+            return client.call("finish", ticket=ticket, status=status, result=result,
+                               **({"core_end": sample} if sample else {}))
         except (OSError, subprocess.SubprocessError, http.client.HTTPException, json.JSONDecodeError):
             if delay == 30:
                 raise
+
+
+def adaptive_policy(policy, queue, route):
+    attempt = current.get()
+    if (not getattr(attempt, "login", None) or queue.get("id") != attempt.stage
+            or not ((attempt.fix and route == "fallback_targeted")
+                    or (attempt.review and route == "tool"))):
+        return policy
+    try:
+        from .pool_meter import adapt
+        reply = attempt.client.call("forecast", ticket=attempt.ticket)
+        return adapt(policy, reply, time.time())
+    except Exception:
+        return policy
 
 
 def review_tool(queue):
@@ -306,8 +333,12 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("config", type=Path)
+    parser.add_argument("--pr", type=int, help="Read shared PR metadata without contacting GitHub")
     args = parser.parse_args()
     client = Client(json.loads(args.config.read_text(encoding="utf-8-sig")))
+    if args.pr is not None:
+        print(json.dumps(client.call("cached-pr", number=args.pr)))
+        return
     print(client.config["node"], client.config["repository"])
     for stage in STAGES:
         result = client.call("check", stage=stage, exact=bool(client.config.get("fix_config")))
