@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS members(
  id INTEGER PRIMARY KEY,repo TEXT NOT NULL,login TEXT NOT NULL,stages TEXT NOT NULL,
  invitation TEXT UNIQUE,until INTEGER,credential TEXT UNIQUE,expires INTEGER,
  seen INTEGER DEFAULT 0,revoked INTEGER DEFAULT 0,capacity INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pairing(
+ member INTEGER PRIMARY KEY, link TEXT UNIQUE, device TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS jobs(
  id INTEGER PRIMARY KEY,repo TEXT NOT NULL,stage TEXT NOT NULL,number INTEGER NOT NULL,
  state TEXT NOT NULL,created INTEGER,member INTEGER,started INTEGER,until INTEGER,
@@ -59,6 +61,22 @@ class Team:
             if bearer is None:
                 return self.control(db, action, data, now)
             key = digest(bearer)
+            if action == "pair":
+                code, login = data.get("code"), data.get("login")
+                require(isinstance(login, str) and re.fullmatch(LOGIN, login))
+                row = db.execute("""SELECT m.*,p.device FROM members m JOIN pairing p ON m.id=p.member
+                    WHERE p.link=? AND m.revoked=0 AND m.repo=?""",
+                    (digest(code), data["repo"])).fetchone()
+                if not row or row["expires"] <= now or row["device"] not in (None, key):
+                    raise PermissionError
+                if row["device"] and row["login"] != login.lower():
+                    raise PermissionError
+                if not row["credential"] and row["until"] <= now:
+                    raise PermissionError
+                if not row["device"]:
+                    db.execute("UPDATE pairing SET device=? WHERE member=?", (key, row["id"]))
+                    db.execute("UPDATE members SET login=?,seen=? WHERE id=?", (login.lower(),now,row["id"]))
+                return dict(approved=row["credential"] == key, stages=row["stages"])
             if action == "join":
                 token = secrets.token_urlsafe(32)
                 require(isinstance(data.get("login"), str))
@@ -126,6 +144,7 @@ class Team:
         if action == "status":
             return dict(members=[dict(r) for r in db.execute("""SELECT m.id,repo,login,stages,expires,seen,
                 revoked,capacity,credential IS NOT NULL AS joined,until,
+                (SELECT substr(device,1,12) FROM pairing WHERE member=m.id) AS fingerprint,
                 (SELECT count(*) FROM jobs WHERE member=m.id) AS used,
                 (SELECT count(*) FROM jobs WHERE member=m.id AND state='accepted') AS accepted,
                 (SELECT coalesce(sum(finished-started),0) FROM jobs WHERE member=m.id
@@ -137,6 +156,13 @@ class Team:
             row = db.execute("SELECT report FROM jobs WHERE id=?", (data["id"],)).fetchone()
             require(row)
             return {"text": row[0] or ""}
+        if action == "approve":
+            require(isinstance(data.get("fingerprint"), str) and len(data["fingerprint"]) == 12)
+            require(db.execute("""UPDATE members SET credential=(SELECT device FROM pairing WHERE member=members.id)
+                WHERE id=? AND revoked=0 AND until>? AND credential IS NULL AND EXISTS
+                (SELECT 1 FROM pairing WHERE member=members.id AND substr(device,1,12)=?)""",
+                (data["id"], now, data["fingerprint"])).rowcount)
+            return {"ok": True}
         if action == "revoke":
             require(db.execute("UPDATE members SET revoked=1,invitation=NULL,credential=NULL WHERE id=?",
                                (data["id"],)).rowcount)
@@ -153,15 +179,18 @@ class Team:
             return {"ok": True}
         repo = data["repo"]
         require(isinstance(repo, str) and re.fullmatch(LOGIN + "/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", repo))
-        if action == "invite":
+        if action in ("invite", "link"):
             stages = data["stages"]
             require(isinstance(stages, list) and stages and all(s in STAGES for s in stages))
-            login, cap = data["login"], data["capacity"]
+            login, cap = ("unpaired" if action == "link" else data["login"]), data["capacity"]
             require(isinstance(login, str) and re.fullmatch(LOGIN, login) and type(cap) is int and 1<=cap<=100)
             token = secrets.token_urlsafe(32)
-            db.execute("""INSERT INTO members(repo,login,stages,invitation,until,expires,capacity)
+            member = db.execute("""INSERT INTO members(repo,login,stages,invitation,until,expires,capacity)
                 VALUES(?,?,?,?,?,?,?)""", (repo, login.lower(), ",".join(sorted(set(stages))),
-                                           digest(token), now+1800, now+30*86400, cap))
+                                           None if action == "link" else digest(token), now+(86400 if action == "link" else 1800), now+30*86400, cap))
+            if action == "link":
+                db.execute("INSERT INTO pairing(member,link) VALUES(?,?)", (member.lastrowid, digest(token)))
+                return {"path": f"/join/{repo}/{token}"}
             return {"invitation": token}
         stage = data["stage"]
         require(stage in STAGES)
@@ -189,6 +218,57 @@ class Team:
             VALUES(?,?,?,'queued',?)""", (repo,stage,data["number"],now)).rowcount)
         return {"ok": True}
 
+def client_bundle():
+    import io
+    import zipfile
+
+    stream = io.BytesIO()
+    folder = Path(__file__).parent
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        def add(name, data):
+            z.writestr(zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0)), data,
+                       compress_type=zipfile.ZIP_DEFLATED)
+        add("__main__.py", "from promptpilot.team_worker import main\nmain()\n")
+        add("promptpilot/__init__.py", "")
+        for module in ("team_worker.py", "pool_team.py"):
+            add("promptpilot/" + module, (folder/module).read_bytes().replace(b"\r\n", b"\n"))
+    return stream.getvalue()
+
+
+def landing(url, path, bundle):
+    import html
+    require(re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?", url))
+    link = html.escape(url + path)
+    checksum = hashlib.sha256(bundle).hexdigest()
+    return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PromptPilot · Подключение к команде</title>
+<style>body{{max-width:740px;margin:7vh auto;padding:0 22px;color:#183148;font:17px/1.55 system-ui}}
+b,a{{color:#08665c}}pre,code{{overflow-wrap:anywhere;white-space:pre-wrap}}
+pre{{padding:18px;background:#edf6f4;border-radius:12px}}</style>
+<b>PromptPilot / Команда</b>
+<h1>Подключение исполнителя</h1>
+<p>Передайте ссылку на эту страницу своему агенту с просьбой подключить компьютер.
+Она не даёт доступа до подтверждения владельцем. Открытие страницы не расходует приглашение.</p>
+<h2>Инструкция для агента</h2>
+<p>Убедитесь, что пользователь разрешил подключение и расход его лимитов. Используйте отдельную
+рабочую среду с Python 3.10+, Git, GitHub CLI и Codex CLI. Проверьте gh auth status и codex login status.
+Не передавайте пароли, токены и ключи координатору. Не меняйте настройки доступа.</p>
+<p>Скачайте <a href="/download/pp-team.pyz">pp-team.pyz</a> из доверенного источника в новую папку.
+Проверьте SHA-256 файла по контрольной сумме и запустите команду в этой папке.
+В Linux или macOS вместо python можно использовать python3.</p>
+<pre>curl -fsS {url}/download/pp-team.pyz -o pp-team.pyz
+python -c "import hashlib,pathlib,sys;sys.exit(hashlib.sha256(pathlib.Path('pp-team.pyz').read_bytes()).hexdigest() != '{checksum}')"
+python pp-team.pyz --connect {link}</pre>
+<p>При ошибке проверки остановитесь. Передайте владельцу только код устройства из терминала.
+Оставьте процесс запущенным. После подтверждения он сам получит задание.
+Повторный запуск с той же ссылкой использует локальный профиль.</p>
+<p>По умолчанию отправляются только предварительные отчёты. Для FIX необходимо отдельное согласие
+пользователя на публикацию Draft PR из его форка и флаг <code>--publish-drafts</code>.
+Не добавляйте флаг автоматически. Остановить исполнителя можно через Ctrl+C.</p>
+</html>""".encode()
+
+
 class Gateway(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
@@ -197,9 +277,31 @@ class Gateway(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        url = getattr(self.server, "public_url", None)
+        if not url:
+            self.send_error(404)
+            return
+        if self.path == "/download/pp-team.pyz":
+            mime, body = "application/octet-stream", self.server.bundle
+        elif re.fullmatch("/join/" + LOGIN + r"/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_-]{43}", self.path):
+            mime, body = "text/html; charset=utf-8", landing(url, self.path, self.server.bundle)
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         auth = self.headers.get("Authorization", "")
-        if (self.path not in ("/team/v1/join", "/team/v1/claim", "/team/v1/beat",
+        if (self.path not in ("/team/v1/pair", "/team/v1/join", "/team/v1/claim", "/team/v1/beat",
                               "/team/v1/submit", "/team/v1/fail")
                 or not auth.startswith("Bearer ") or self.headers.get("Transfer-Encoding")):
             self.send_error(403)
@@ -229,6 +331,7 @@ def main():
     parser = argparse.ArgumentParser(description="External team API behind an HTTPS reverse proxy")
     parser.add_argument("--data", type=Path, default=Path.home()/".promptpilot-team"/"team.sqlite")
     parser.add_argument("--port", type=int, default=8742)
+    parser.add_argument("--public-url", default=os.environ.get("PP_TEAM_PUBLIC_URL"))
     parser.add_argument("--wireguard", action="store_true", help="Only accept 10.0.0.1 on 10.0.0.2")
     args = parser.parse_args()
     if os.name == "posix":
@@ -238,6 +341,10 @@ def main():
             return client_address[0] == ("10.0.0.1" if args.wireguard else "127.0.0.1")
 
     with Listener(("10.0.0.2" if args.wireguard else "127.0.0.1", args.port), Gateway) as server:
+        if args.public_url:
+            server.public_url = args.public_url.rstrip("/")
+            require(re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?", server.public_url))
+            server.bundle = client_bundle()
         server.team = Team(args.data)
         server.serve_forever()
 

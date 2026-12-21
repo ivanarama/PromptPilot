@@ -201,3 +201,42 @@ def test_fork_only_draft(monkeypatch,tmp_path):
                             base,dict(updated_at=123),lambda:sends.append("fence"))
     assert result["pr"] == 7
     assert sends == ["fence","push","fence","draft"]
+
+def test_invitation_link_and_bundle(broker, tmp_path, monkeypatch):
+    import sys
+    from urllib.request import urlopen
+    from http.server import ThreadingHTTPServer
+    monkeypatch.setattr(worker,"login",lambda:"helper")
+    code = broker.call("link",dict(repo=REPO,stages=["review"],capacity=2))["path"]
+    with ThreadingHTTPServer(("127.0.0.1",0),team.Gateway) as server:
+        server.team = broker
+        server.public_url = "https://worker.example.com"
+        server.bundle = team.client_bundle()
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}"
+            with urlopen(base+code) as r:
+                assert (server.public_url+code).encode() in r.read()
+            bundle = tmp_path/"pp-team.pyz"
+            with urlopen(base+"/download/pp-team.pyz") as r:
+                bundle.write_bytes(r.read())
+            subprocess.run([sys.executable,str(bundle),"--help"],capture_output=True,check=True)
+            def approve(_):
+                m = broker.call("status",{})["members"][0]
+                assert m["login"]=="helper" and not m["joined"]
+                with pytest.raises(ValueError):
+                    broker.call("approve",dict(id=m["id"],fingerprint="?"*12))
+                broker.call("approve",dict(id=m["id"],fingerprint=m["fingerprint"]))
+            monkeypatch.setattr(worker.time,"sleep",approve)
+            path = tmp_path/"worker.json"
+            worker.connect(path,base+code)
+            cfg = json.loads(path.read_text())
+            assert cfg["stages"]=="review"
+            assert cfg["token"] not in code and cfg["token"] not in json.dumps(broker.call("status",{}))
+            assert worker.connect(path,base+code) == path
+            with pytest.raises(HTTPError):
+                worker.connect(tmp_path/"second.json",base+code)
+            offer(broker)
+            assert worker.call(cfg,"claim",stages=["review"])["number"] == 2
+        finally:
+            server.shutdown()

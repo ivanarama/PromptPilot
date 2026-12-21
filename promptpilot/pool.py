@@ -521,9 +521,13 @@ class Coordinator:
         if action.startswith("team-"):
             require(self.team is not None)
             name = action[5:]
-            require(name in ("status", "invite", "offer", "decision", "revoke", "report", "feed"))
-            if name in ("invite", "offer", "feed"):
+            require(name in ("status", "link", "approve", "invite", "offer", "decision", "revoke", "report", "feed"))
+            if name in ("invite", "link", "offer", "feed"):
                 require(db.execute("SELECT 1 FROM queue WHERE repo=?", (data["repo"],)).fetchone())
+            if name == "link":
+                url = os.environ.get("PP_TEAM_PUBLIC_URL", "").rstrip("/")
+                require(re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?", url))
+                return {"url": url + self.team.call(name, data)["path"]}
             return self.team.call(name, data)
         if action == "status":
             def rows(sql):

@@ -26,12 +26,12 @@ th,td{padding:9px 12px 9px 0;border-bottom:1px solid #e3eaf1;white-space:nowrap}
 <div class="line"><h2>Команда · внешние исполнители</h2><select id="trepo" aria-label="Репозиторий"></select></div>
 <p>Только публичные проекты. Результаты проверяет сопровождающий. Внешние узлы не получают права на MERGE.</p>
 <details><summary>Пригласить исполнителя</summary>
-<p><input id="tlogin" placeholder="GitHub-логин" maxlength="39" aria-label="GitHub-логин">
+<p>Выберите этапы и лимит. Логин определится при подключении.
 <label>Лимит задач <input id="tcap" type="number" min="1" max="100" value="3"></label></p>
 <div id="rights"></div>
-<button id="tinvite">Создать приглашение</button>
-<p hidden id="tsecret">Скопируйте код один раз и передайте лично. Он действует 30 минут.<br>
-<input id="tcode" type="password" readonly autocomplete="off" aria-label="Код приглашения">
+<button id="tinvite">Создать ссылку для агента</button>
+<p hidden id="tsecret">Передайте ссылку участнику. Она действует 24 часа до подтверждения. Для доступа нужно подтвердить код устройства.<br>
+<input id="tcode" type="text" style="width:65%" readonly autocomplete="off" aria-label="Ссылка приглашения">
 <button id="tcopy">Копировать</button> <button class="subtle" id="tclear">Скрыть</button></p></details>
 <div id="tmembers"></div>
 <details><summary>Выдача заданий</summary><p>Автоматически отправлять номера из свежей общей очереди для независимого анализа. Управляется отдельно от внутренних очередей.</p><div id="tfeeds"></div>
@@ -75,11 +75,12 @@ async function teamView(s,time){
  $('tcopy').onclick=async()=>{try{await navigator.clipboard.writeText($('tcode').value);$('tclear').click()}catch{$('tcode').type='text';$('tcode').select()}}
  $('tinvite').onclick=async()=>{
  const rights=[...$('rights').querySelectorAll(':checked')].map(e=>e.value)
- try{const r=await ask('team-invite',{repo,stages:rights,login:$('tlogin').value.trim(),capacity:+$('tcap').value})
- $('tcode').type='password';$('tcode').value=r.invitation;$('tsecret').hidden=false;await update()}
+ try{const r=await ask('team-link',{repo,stages:rights,capacity:+$('tcap').value})
+ $('tcode').value=r.url;$('tsecret').hidden=false;await update()}
  catch(e){$('error').textContent=e.message}}
  const members=t.members.filter(m=>m.repo===repo), jobs=t.jobs.filter(j=>j.repo===repo)
- $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · '+m.used+'/'+m.capacity+' · принято '+m.accepted+' · '+Math.round(m.seconds/60)+' мин работы '+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
+ $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · '+m.used+'/'+m.capacity+' · принято '+m.accepted+' · '+Math.round(m.seconds/60)+' мин работы '+(!m.joined&&m.fingerprint&&!m.revoked&&m.until>s.now?'<button id="approve'+m.id+'">Подключить · '+esc(m.fingerprint)+'</button> ':'')+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
+ for(const m of members)if($('approve'+m.id))$('approve'+m.id).onclick=()=>{if(confirm('Сверьте код '+m.fingerprint+' с участником. Разрешить этому устройству выполнять '+m.stages+'?'))act('approve',{id:m.id,fingerprint:m.fingerprint})}
  for(const m of members)if(!m.revoked)$('rev'+m.id).onclick=()=>{if(confirm('Отозвать доступ @'+m.login+'?'))act('revoke',{id:m.id})}
  $('tfeeds').innerHTML=stages.slice(0,3).map(k=>'<label><input type="checkbox" value="'+k+'" '+(t.feeds.some(f=>f.repo===repo&&f.stage===k)?'checked':'')+'>'+k.toUpperCase()+'</label>').join('')
  $('tfeeds').onchange=e=>act('feed',{repo,stage:e.target.value,enabled:e.target.checked})

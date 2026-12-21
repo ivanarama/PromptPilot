@@ -240,9 +240,44 @@ def once(config, stages, model, drafts):
         thread.join(timeout=22)
 
 
+def connect(path, url):
+    import secrets
+    match = re.fullmatch(r"(https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?|http://127\.0\.0\.1:[0-9]{1,5})"
+                         r"/join/(" + LOGIN + r"/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99})/([A-Za-z0-9_-]{43})", url)
+    if not match:
+        raise SystemExit("Invalid invitation URL")
+    endpoint, repo, code = match.groups()
+    path = path or Path.home()/".promptpilot-team"/(digest(code)[:20] + ".json")
+    if path.exists():
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        require(cfg["url"] == endpoint and cfg["repo"] == repo and cfg["login"] == login())
+    else:
+        cfg = dict(url=endpoint, repo=repo, token=secrets.token_urlsafe(32), login=login())
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as f:
+            json.dump(cfg, f)
+    print(f"{repo} · @{cfg['login']} · device {digest(cfg['token'])[:12]}", flush=True)
+    if cfg.get("stages"):
+        return path
+    print("Waiting for owner approval. Share only the device code.", flush=True)
+    for _ in range(181):
+        decision = call(cfg, "pair", code=code, repo=repo, login=cfg["login"])
+        if decision["approved"]:
+            cfg["stages"] = decision["stages"]
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            with tmp.open("x", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            os.replace(tmp, path)
+            print("Connected. Config:", path, flush=True)
+            return path
+        time.sleep(10)
+    raise SystemExit("Invitation expired")
+
+
 def main():
     parser = argparse.ArgumentParser(description="PromptPilot external team worker")
-    parser.add_argument("--config", type=Path, default=Path.home()/".promptpilot-team"/"worker.json")
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--connect", metavar="INVITATION_URL")
     parser.add_argument("--join", metavar="HTTPS_URL")
     parser.add_argument("--repo")
     parser.add_argument("--model")
@@ -252,14 +287,19 @@ def main():
     args = parser.parse_args()
     if os.name == "posix":
         os.umask(0o077)
+    if not shutil.which("codex") or not shutil.which("git") or not shutil.which("gh"):
+        parser.error("git, gh and codex are required")
+    if args.connect:
+        if args.join or args.repo:
+            parser.error("--connect only needs the invitation URL")
+        args.config = connect(args.config, args.connect)
+    args.config = args.config or Path.home()/".promptpilot-team"/"worker.json"
     if args.join:
         if not args.repo:
             parser.error("--join requires --repo owner/name")
         join(args.config, args.join, args.repo.lower())
     config = json.loads(args.config.read_text(encoding="utf-8"))
     require(login() == config["login"])
-    if not shutil.which("codex") or not shutil.which("git"):
-        parser.error("git and codex are required")
     stages = [s for s in config["stages"].split(",") if s in STAGES
               and (s != "fix" or args.publish_drafts) and (not args.stages or s in args.stages)]
     if not stages:
