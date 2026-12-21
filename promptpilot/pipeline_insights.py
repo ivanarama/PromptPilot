@@ -4558,8 +4558,17 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             configured = execution.get("integration_review_provider")
             if isinstance(configured, str) and configured.strip():
                 integration_provider = configured.strip()
+        escalation_provider = None
+        if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
+                and command[1:3] == ["-m", "promptpilot.project_pipeline"]
+                and command[-2:] == ["next", "review"]
+                and preflight == {"action": "fallback",
+                                  "reason": "third review round requires human-escalation rules"}):
+            configured = execution.get("review_escalation_provider")
+            if isinstance(configured, str) and configured.strip():
+                escalation_provider = configured.strip()
         provider_route = None
-        if preflight_action == "fallback" and (mode == "auto" or integration_provider):
+        if preflight_action == "fallback" and (mode == "auto" or integration_provider or escalation_provider):
             provider_route = ("fallback_targeted" if "handoff" in preflight
                               else "skill")
         elif preflight_action in {"audit", "merge", "cleanup", "recover"}:
@@ -4778,6 +4787,21 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             "preflight": preflight,
         }
     if preflight_action == "fallback":
+        if escalation_provider:
+            return {
+                "action": "prompt", "mode": "skill", "profile_id": profile_id,
+                "queue_id": queue.get("id"), "review_escalation_provider": escalation_provider,
+                "prompt": fallback_prompt + (
+                    "\n\nPromptPilot уже выполнил единственный pipelinectl next review. "
+                    "Не повторяй next. Получен action=fallback для третьего круга без назначения цели и lease. "
+                    "Полностью прочитай канонический протокол REVIEW для fallback. По свежему полному "
+                    "health и проверенной истории независимо подтверди первый допустимый обычный PR "
+                    "с двумя предыдущими кругами. Если первая цель не такая или её допуск не доказан, "
+                    "остановись без записи. Выполни только одно полное ревью этой цели. "
+                    "Применяй правила третьего круга только по результатам проверки. Не добавляй ship, "
+                    "не принимай продуктовых решений и не выполняй MERGE."
+                ),
+            }
         if integration_provider:
             return {
                 "action": "prompt", "mode": "skill", "profile_id": profile_id,

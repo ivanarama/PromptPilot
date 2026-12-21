@@ -3542,6 +3542,19 @@ def test_integration_review_is_a_separate_opt_in(isolated_db, monkeypatch, tmp_p
     assert route["mode"] == "skill" and "prepared_review" not in route
     assert route["integration_review_provider"] == "local-codex"
     assert "Не повторяй next" in route["prompt"]
+    if standard:
+        original = preflight["reason"]
+        preflight["reason"] = "third review round requires human-escalation rules"
+        assert run()["action"] == "block"
+        execution["review_escalation_provider"] = "local-codex"
+        retry = run()
+        assert retry["review_escalation_provider"] == "local-codex"
+        assert "Не повторяй next" in retry["prompt"]
+        assert "integration_review_provider" not in retry
+        preflight["handoff"] = {}
+        assert run()["action"] == "block"
+        preflight.pop("handoff")
+        preflight["reason"] = original
     preflight["handoff"] = {}
     assert run()["action"] == "block"
     preflight.pop("handoff")
