@@ -49,6 +49,19 @@ def _load(conn, profile, lease, number, head):
     return saved
 
 
+def confirmation_matches(conn, profile_id, lease, target, checkpoint):
+    local = _load(conn, profile_id, lease, target["number"], target["head"])
+    if local is not None:
+        return local == checkpoint
+    from .pool_worker import current
+    attempt = current.get()
+    return (getattr(attempt, "sharing", False)
+            and getattr(attempt, "elected_checkpoint", None) == checkpoint
+            and checkpoint["profile"] == profile_id and checkpoint["repository"] == lease["repository"]
+            and checkpoint["config_sha256"] == lease["config_sha256"]
+            and checkpoint["number"] == target["number"] and checkpoint["to"] == target["head"])
+
+
 def recovery_hint(profile, lease):
     """Called only after verifying the newly elected project fallback lease."""
     from . import db
@@ -219,7 +232,14 @@ def prepare_source(task, profile_id, profile):
     fingerprint = pi._profile_fingerprint(profile)
     marker = _take_source_wait(task, profile_id, fingerprint)
     if marker is None:
-        return None
+        from .pool_merge import active_hint
+        hint = active_hint()
+        if not hint:
+            return None
+        # An advisory hint can ask for a fresh snapshot, never select a target.
+        from .pool import portable_merge
+        portable_merge(hint)
+        marker = {"checkpoint": dict(hint, repository=profile["repository"])}
     checkpoint = marker["checkpoint"]
     busy_until = marker.get("busy_until")
     if checkpoint["repository"] != profile.get("repository"):
@@ -564,6 +584,11 @@ def _apply(args, env, *, claim_prepared_scan=False, expected_guard=None):
                 conn.execute("INSERT INTO settings (key,value) VALUES (?,?)", (key, json.dumps(facts)))
             saved, state = facts, "recorded"
             transferred = _handoff(conn, task, lease, row["merge_checkpoint_gate"], facts)
+            if transferred:
+                from .pool_merge import OUTBOX
+                conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                             (OUTBOX + str(task.series_id), json.dumps({
+                                 "task": task.id, "started": task.started_at.isoformat(), "checkpoint": facts})))
     result = {"state": state, "checkpoint": saved, "product_mutation_authorized": False}
     if not reading and transferred:
         result.update(next_step="native-confirmation", result_line="ИТОГ: ПУСТО — ожидание подтверждения обновления ветки")

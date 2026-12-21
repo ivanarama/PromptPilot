@@ -82,8 +82,7 @@ def execute(
             or guard["session_id"] != task.session_id
             or guard["herdr_pane"] != task.herdr_pane
             or row["merge_checkpoint_gate"] != expected_marker
-            or merge_checkpoint._load(conn, profile_id, lease, target["number"], target["head"])
-            != checkpoint
+            or not merge_checkpoint.confirmation_matches(conn, profile_id, lease, target, checkpoint)
         ):
             raise pp.PipelineError(
                 "MERGE confirmation lost its running attempt, admission or checkpoint"
@@ -334,6 +333,9 @@ def execute(
                 (key, json.dumps(dict(pending_id, body_sha256=body_sha256))),
             ).rowcount
         sent_already = True
+        if created:
+            from . import pool_merge
+            pool_merge.publish("merge-send", checkpoint)
         if not created:
             raise pp.PipelineError("previous MERGE confirmation send requires receipt readback")
 
@@ -402,6 +404,8 @@ def execute(
                 ):
                     raise pp.PipelineError("MERGE confirmation pending send changed")
                 conn.execute("DELETE FROM settings WHERE key=? AND value=?", (key, row["value"]))
+        from . import pool_merge
+        pool_merge.notify("merge-confirmed", checkpoint)
         return {
             "action": "complete_empty",
             "mode": "tool",
