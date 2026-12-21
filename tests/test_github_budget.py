@@ -897,6 +897,26 @@ def test_verified_core_denies_optimistic_rate_limit(isolated_db, monkeypatch, co
                 pi._live_rest_core("owner")
 
 
+def test_meter_keeps_live_reset_separate_from_conservative_admission(monkeypatch):
+    pi = pipeline_insights
+    limits = _limits()
+    limits["core"]["remaining"] = 200
+    live = dict(limits["core"], remaining=300, reset=limits["core"]["reset"]-50)
+
+    def fake_api(args, value=None):
+        if args == ["rate_limit"]:
+            return {"resources": limits}
+        return {"data": {"viewer": {"login": "owner"},
+                         "rateLimit": {**limits["graphql"], "resetAt": limits["graphql"]["reset_at"]}}}
+
+    monkeypatch.setattr(pi, "_gh_api_json", fake_api)
+    monkeypatch.setattr(pi, "_live_rest_core", lambda login: live)
+    measured = {}
+    limits_read = pi._github_rate_limits(verify_rest_core=True, measured_core=measured)
+    assert limits_read["core"]["remaining"] == 200
+    assert measured == live
+
+
 def test_unavailable_rate_limit_fails_closed_without_scan(
         isolated_db, monkeypatch):
     profile = _profile()

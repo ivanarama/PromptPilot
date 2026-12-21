@@ -523,7 +523,13 @@ class Coordinator:
                     "selecting" if exact else "running", json.dumps(cost), exact))
         db.execute("DELETE FROM budget_wait WHERE name=?", (node["name"],))
         rid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
-        pool_meter.record(db, rid, remaining["core"], reset)
+        measured = data.get("core_start")
+        if (isinstance(measured, dict) and type(measured.get("remaining")) is int
+                and type(measured.get("reset")) is int and now < measured["reset"] <= now+3660
+                and 0 <= measured["remaining"] <= 10**7):
+            pool_meter.record(db, rid, measured["remaining"], measured["reset"])
+        else:
+            pool_meter.record(db, rid, remaining["core"], reset)
         db.execute("UPDATE queue SET due=?+cooldown WHERE repo=? AND stage=?", (now, repo, stage))
         db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
         excluded = {row["number"] for row in peers}

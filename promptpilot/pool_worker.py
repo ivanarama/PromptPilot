@@ -126,13 +126,15 @@ def announce(stop):
     threading.Thread(target=catalog_loop, daemon=True, name="pp-pool-catalog").start()
 
 
-def budget(profile):
+def budget(profile, *, measure=False):
     from . import pipeline_insights as pi
     policy = pi._github_budget_policy(profile)
     if not policy or not policy.get("costs"):
         raise ValueError("pool requires a costed GitHub budget")
-    limits = pi._github_rate_limits(verify_rest_core=policy.get("verify_rest_core", False))
-    return {"cost": {k: max(row[k] for row in policy["costs"].values()) for k in RESOURCES},
+    live = {}
+    limits = pi._github_rate_limits(verify_rest_core=policy.get("verify_rest_core", False),
+                                    **({"measured_core": live} if measure else {}))
+    return {**({"core_start": live} if live else {}), "cost": {k: max(row[k] for row in policy["costs"].values()) for k in RESOURCES},
             "core_reset": limits["core"]["reset"],
             "remaining": {k: limits[k]["remaining"] for k in RESOURCES},
             "reserve": policy["minimum_remaining"]}
@@ -185,8 +187,12 @@ def acquire(task):
     wait = wait_for_local_scan(task, profile)
     if wait:
         return None, wait
+    if client.config.get("adaptive_budget") is True:
+        params.update(budget(profile, measure=True))
+    else:
+        params.update(budget(profile))
     reply = client.call("claim", **params, attempt=f"{task.id}@{task.started_at.isoformat()}",
-                        model=f"{task.model or task.provider} {task.effort or ''}".strip(), **budget(profile))
+                        model=f"{task.model or task.provider} {task.effort or ''}".strip())
     if "ticket" not in reply:
         return None, reply.get("wait", "not admitted")
     if reply["exact"] and not (fix or review) or (fix and not reply["exact"]):

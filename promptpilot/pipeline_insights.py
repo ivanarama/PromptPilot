@@ -2290,7 +2290,7 @@ def _live_rest_core(login: str) -> dict:
         raise _GitHubRateLimitUnavailable("GitHub REST core verification failed") from None
 
 
-def _github_rate_limits(*, verify_rest_core: bool = False) -> dict:
+def _github_rate_limits(*, verify_rest_core: bool = False, measured_core=None) -> dict:
     """Read REST core/search and the authenticated GraphQL budget/identity.
 
     ``GET /rate_limit`` does not spend primary REST quota. The small GraphQL
@@ -2332,6 +2332,10 @@ def _github_rate_limits(*, verify_rest_core: bool = False) -> dict:
             probe = (login, time.monotonic() + 30, live)
             if scanning:
                 lease.core_probe = probe
+        if measured_core is not None:
+            # Compare like-for-like /user headers at both ends of a pool run.
+            # /rate_limit can describe another reset window. Keep admission conservative.
+            measured_core.update(probe[2])
         if probe[2]["remaining"] <= core["remaining"]:
             result["core"] = dict(probe[2])
     if scanning:
