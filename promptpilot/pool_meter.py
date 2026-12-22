@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 
 
+QUIET_REFRESH = 1200
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS rest_meter(
  run INTEGER PRIMARY KEY, initial INTEGER NOT NULL, reset INTEGER,
@@ -62,7 +64,7 @@ def observer_delay(db, row, now):
     if (db is not None and data.get("mode") == "app" and data["generation"] == data["scanned"]
             and data["last_event"] < row["captured"]-5 and now-data["captured"] < 900):
         # Use the App's fresh event mirror for quiet periods. Still refresh periodically.
-        return max(0, row["captured"]+1200-now)
+        return max(0, row["captured"]+QUIET_REFRESH-now)
     if data["last_event"] >= row["captured"]-5:
         # A new event wakes one observer, not the entire fleet.
         return max(0, row["captured"]+60-now, data["last_event"]+5-now
@@ -75,7 +77,7 @@ def idle_stage(db, repo, stage, now):
     if stage not in ("review", "merge"):
         return False
     obs = db.execute("SELECT captured,queues FROM observations WHERE repo=?", (repo,)).fetchone()
-    if not obs or not 0 <= now - obs["captured"] < 600 or json.loads(obs["queues"]).get(stage) != 0:
+    if not obs or not 0 <= now - obs["captured"] < QUIET_REFRESH or json.loads(obs["queues"]).get(stage) != 0:
         return False
     if db.execute("SELECT 1 FROM requests WHERE repo=? AND stage=?", (repo, stage)).fetchone():
         return False

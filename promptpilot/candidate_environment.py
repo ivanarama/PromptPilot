@@ -71,12 +71,15 @@ def unavailable(config, candidates, *, queue=None):
         raise ValueError("invalid environment rules or candidate list")
     repo = config.get("repository_dir")
     current = {}
+    issues = {}
     for item in candidates:
         if not isinstance(item, dict) or type(item.get("number")) is not int or item["number"] <= 0:
             raise ValueError("invalid candidate")
         if item["number"] in current:
             raise ValueError("ambiguous candidate")
         current[item["number"]] = item.get("head")
+        if item.get("stage") == "fix-issue" and not item.get("head"):
+            issues[item["number"]] = item.get("eligibility_digest")
 
     system = platform.system().lower()
     arch = platform.machine().lower()
@@ -91,6 +94,15 @@ def unavailable(config, candidates, *, queue=None):
         return results[args]
 
     for rule in config["rules"]:
+        if isinstance(rule, dict) and "eligibility_digest" in rule:
+            number = rule.get("number")
+            if (set(rule) != {"number", "eligibility_digest", "external_handoff"}
+                    or type(number) is not int or number <= 0 or rule["external_handoff"] is not True):
+                raise ValueError("invalid issue handoff")
+            digest = _sha(rule["eligibility_digest"])
+            if number in issues and _sha(issues[number]) == digest:
+                blocked.setdefault(number, []).append("issue requires a separate FIX environment")
+            continue
         if (not isinstance(rule, dict) or type(rule.get("number")) is not int or rule["number"] <= 0
                 or set(rule) - {"number", "head", "host", "git_tree", "linux_docker", "go_version", "external_handoff"}
                 or not ({"host", "git_tree", "linux_docker", "go_version", "external_handoff"} & rule.keys())):

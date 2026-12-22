@@ -1040,6 +1040,15 @@ def test_empty_hint_never_overrides_new_event_ship_or_explicit_request(hub, monk
     obs = req(0, "observe")
     req(0, "publish", ticket=obs["ticket"], queues={"merge": 0}, captured=now)
     assert req(1, "check", stage="merge")["wait"] == "recent empty queue"
+    # The observer sleeps for twenty quiet minutes. Keep the negative hint
+    # valid in its second ten minutes, but never past the refresh deadline.
+    with monkeypatch.context() as clock:
+        clock.setattr(pool.time, "time", lambda: now+750)
+        assert req(1, "check", stage="merge")["wait"] == "recent empty queue"
+        clock.setattr(pool.time, "time", lambda: now+1200)
+        mirror["captured"] = now+1200
+        assert req(1, "check", stage="merge")["ok"]
+    mirror["captured"] = now
     mirror["generation"] += 1
     assert req(1, "check", stage="merge")["ok"]
     mirror["scanned"] += 1

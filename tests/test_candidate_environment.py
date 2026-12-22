@@ -182,3 +182,24 @@ def test_external_handoff_reserves_only_pinned_revision():
     rule["external_handoff"] = "yes"
     with pytest.raises(ValueError):
         env.unavailable(config, rows)
+
+
+def test_issue_handoff_is_scoped_to_one_eligibility_revision():
+    rule = {"number": 7, "eligibility_digest": "a"*40, "external_handoff": True}
+    cfg = {"rules": [rule]}
+    row = {"number": 7, "stage": "fix-issue", "head": "", "eligibility_digest": "a"*40}
+    assert set(env.unavailable(cfg, [row])) == {7}
+    assert not env.unavailable(cfg, [dict(row, eligibility_digest="b"*40)])
+    assert not env.unavailable(cfg, [{"stage": "review", "head": "a"*40, "number": 7}])
+    with pytest.raises(ValueError):
+        env.unavailable(cfg, [dict(row, eligibility_digest=None)])
+
+
+def test_extra_priorities_only_below_limit():
+    cfg = {"backpressure": {"max_active": 1, "active_fields": ["busy"], "candidate_field": "fix",
+                            "allow_when_match": [{"key": "priority", "values": [0]}],
+                            "allow_below_limit": [{"key": "priority", "values": [1, 2]}]}}
+    d = {"busy": [], "fix": [{"number": i+1, "priority": i} for i in range(4)]}
+    assert pi._backpressure_gate(cfg, {"diagnostics": d})["allowed_numbers"] == [1, 2, 3]
+    d["busy"].append({"number": 5, "head": "a"*40})
+    assert pi._backpressure_gate(cfg, {"diagnostics": d})["allowed_numbers"] == [1]

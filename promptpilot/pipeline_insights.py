@@ -2736,7 +2736,13 @@ def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=(), queue_i
               if isinstance(item, dict) and type(item.get("number")) is int
               and item.get("head")}
     over_limit = len(active) >= limit
-    restrict = over_limit or policy.get("restrict_to_matches") is True
+    rules = policy.get("allow_when_match", [])
+    below = policy.get("allow_below_limit")
+    restrict = over_limit or policy.get("restrict_to_matches") is True or below is not None
+    if not over_limit and below is not None:
+        if not isinstance(below, list):
+            raise ValueError("backpressure.allow_below_limit must be a list")
+        rules = [*rules, *below]
     parked = {}
     if "candidate_environment" in policy:
         from .candidate_environment import unavailable
@@ -2757,7 +2763,7 @@ def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=(), queue_i
             continue
         if not restrict or any(isinstance(rule, dict) and rule.get("key") in item
                and item[rule["key"]] in rule.get("values", [])
-               for rule in policy.get("allow_when_match", [])):
+               for rule in rules):
             allowed.append(item)
     reason = f"WIP: активных PR {len(active)}, порог новых задач {limit}"
     if parked:
