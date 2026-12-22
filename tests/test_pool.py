@@ -1095,3 +1095,45 @@ def test_intake_report_is_advisory_per_node_and_expires(hub, monkeypatch):
             req(0, "intake", report=bad)
     monkeypatch.setattr(pool.time, "time", lambda: now+86401)
     assert "intake" not in req(None, "status")["nodes"][0]
+
+
+@pytest.mark.parametrize("reset,limit", [(80, 80), (3100, 1200)])
+def test_fix_resize_denial_skips_scans_only_until_reset_or_ttl(hub, monkeypatch, reset, limit):
+    _, _, req = hub
+    now = int(pool.time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    ticket = req(0, "claim", **offer(), core_reset=now + reset)["ticket"]
+    assert req(0, "resize", ticket=ticket, cost=vector(27), reserve=vector(5),
+               remaining=vector(30))["wait"] == "shared GitHub budget: core"
+    req(0, "finish", ticket=ticket, status="pending")
+    now += limit - 1
+    assert "wait" in req(0, "check", **offer())
+    assert req(1, "check", **offer())["ok"]
+    assert req(0, "check", **offer("merge", False))["ok"]
+    node = next(n for n in req(None, "status")["nodes"] if n["name"] == "first")
+    assert node["budget_wait"]["skipped"] == 1
+    assert node["budget_wait"]["retry"] == now + 1
+    now += 1
+    assert req(0, "check", **offer())["ok"]
+
+
+def test_fix_resize_denial_releases_immediately_with_peer(hub):
+    _, _, req = hub
+    first = req(0, "claim", **offer())["ticket"]
+    req(0, "bind", ticket=first, number=17, revision="a"*40)
+    second = req(1, "claim", **offer(), core_reset=int(pool.time.time()) + 600)["ticket"]
+    assert "wait" in req(1, "resize", ticket=second, cost=vector(17),
+                         reserve=vector(5), remaining=vector(30))
+    req(1, "finish", ticket=second, status="pending")
+    assert "wait" in req(1, "check", **offer())
+    req(0, "finish", ticket=first, status="completed")
+    assert req(1, "check", **offer())["ok"]
+
+
+def test_fix_resize_without_valid_reset_does_not_suppress_scan(hub):
+    _, _, req = hub
+    ticket = req(0, "claim", **offer())["ticket"]
+    assert "wait" in req(0, "resize", ticket=ticket, cost=vector(27),
+                         reserve=vector(5), remaining=vector(30))
+    req(0, "finish", ticket=ticket, status="pending")
+    assert req(0, "check", **offer())["ok"]

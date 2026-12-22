@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS quota_samples (
  name TEXT, checked INTEGER, stage TEXT, remaining INTEGER, reset INTEGER, PRIMARY KEY(name,checked,stage));
 CREATE TABLE IF NOT EXISTS quota_retry (
  name TEXT, stage TEXT, retry INTEGER, skipped INTEGER DEFAULT 0, PRIMARY KEY(name,stage));
+CREATE TABLE IF NOT EXISTS fix_scan_wait (
+ name TEXT PRIMARY KEY, repo TEXT, remaining INTEGER, needed INTEGER, expires INTEGER, checked INTEGER,
+ skipped INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS budget_wait (
  name TEXT PRIMARY KEY, stage TEXT, resource TEXT, remaining INTEGER, needed INTEGER, checked INTEGER);
 CREATE TABLE IF NOT EXISTS fleet (
@@ -333,8 +336,22 @@ class Coordinator:
                     "SELECT cost FROM runs WHERE finished IS NULL AND id<>?", (rid,))]
                 for k in RESOURCES:
                     cost[k] = max(cost[k], old[k])
-                    if remaining[k] < reserve[k] + cost[k] + sum(r[k] for r in others):
+                    own = reserve[k] + cost[k]
+                    needed = own + sum(r[k] for r in others)
+                    if remaining[k] < needed:
+                        if k == "core" and run["stage"] == "fix" and run["exact"]:
+                            # Use only the reset measured for this admission. The
+                            # hint can defer a scan but can never admit a worker.
+                            sample = db.execute(
+                                "SELECT reset FROM quota_samples WHERE name=? AND stage=? AND checked=?",
+                                (name, run["stage"], run["started"])).fetchone()
+                            if sample and sample[0] and now < sample[0] <= now + 3660:
+                                db.execute("""INSERT OR REPLACE INTO fix_scan_wait
+                                    (name,repo,remaining,needed,expires,checked) VALUES(?,?,?,?,?,?)""",
+                                    (name, run["repo"], remaining[k], own, min(now + 1200, sample[0]), now))
                         return {"wait": "shared GitHub budget: " + k}
+                if run["stage"] == "fix":
+                    db.execute("DELETE FROM fix_scan_wait WHERE name=?", (name,))
                 db.execute("UPDATE runs SET cost=? WHERE id=?", (json.dumps(cost), rid))
                 return {"ok": True}
             if action == "forecast":
@@ -610,6 +627,14 @@ class Coordinator:
         if check:
             if stage in ("review", "merge") and pool_meter.idle_stage(db, repo, stage, now):
                 return {"wait": "recent empty queue"}
+            if stage == "fix" and exact:
+                # Recompute peer costs: do not sleep until reset after a peer
+                # releases the capacity that caused an earlier resize denial.
+                peer_core = sum(json.loads(r["cost"])["core"] for r in busy)
+                if db.execute("""UPDATE fix_scan_wait SET skipped=skipped+1
+                                 WHERE name=? AND repo=? AND expires>? AND remaining<needed+?""",
+                              (node["name"], repo, now, peer_core)).rowcount:
+                    return {"wait": "shared GitHub budget: core"}
             # Negative hint only. An admission still requires fresh worker measurements.
             if db.execute("""UPDATE quota_retry SET skipped=skipped+1
                              WHERE name=? AND stage=? AND retry>?""",
@@ -622,6 +647,8 @@ class Coordinator:
         reset = data.get("core_reset")
         if type(reset) is not int or not now < reset <= now + 3660:
             reset = None
+        db.execute("DELETE FROM fix_scan_wait WHERE expires<=? OR (name=? AND ?='fix')",
+                   (now, node["name"], stage))
         db.execute("DELETE FROM quota_samples WHERE checked<?", (now-86400,))
         db.execute("INSERT OR REPLACE INTO quota_samples VALUES(?,?,?,?,?)",
                    (node["name"], now, stage, remaining["core"], reset))
@@ -726,6 +753,16 @@ class Coordinator:
                                      FROM budget_wait LEFT JOIN quota_retry USING(name,stage)
                                      WHERE name=? AND (checked>? OR retry>?)""",
                                   (n["name"], now-180, now)).fetchone()
+                if not wait:
+                    hint = db.execute("SELECT * FROM fix_scan_wait WHERE name=? AND repo=? AND expires>?",
+                                      (n["name"], n["repo"], now)).fetchone()
+                    if hint:
+                        needed = hint["needed"] + sum(json.loads(r[0])["core"] for r in db.execute(
+                            "SELECT cost FROM runs WHERE finished IS NULL AND node<>?", (n["name"],)))
+                        if needed > hint["remaining"]:
+                            wait = dict(stage="fix", resource="core", remaining=hint["remaining"],
+                                        needed=needed, checked=hint["checked"], retry=hint["expires"],
+                                        skipped=hint["skipped"])
                 n["budget_wait"] = dict(wait) if wait else None
                 n["busy_seconds"] = db.execute("""
                     SELECT coalesce(sum(max(0,min(?,CASE WHEN phase='resolved' OR finished IS NULL AND seen<?
