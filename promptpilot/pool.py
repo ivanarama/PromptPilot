@@ -719,6 +719,12 @@ class Coordinator:
                 require(re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?", url))
                 return {"url": url + self.team.call(name, data)["path"]}
             return self.team.call(name, data)
+        if action == "decisions":
+            if __package__:
+                from . import pool_decisions
+            else:
+                import pool_decisions
+            return pool_decisions.report(os.environ.get("PP_GITHUB_CACHE"), pool_meter.cache(now))
         if action == "profile":
             row = db.execute("SELECT info,seen FROM fleet JOIN nodes USING(name) WHERE name=?",
                              (data["node"],)).fetchone()
@@ -892,7 +898,7 @@ class Handler(BaseHTTPRequestHandler):
             require(isinstance(data, dict))
             action, token = self.path[4:], auth[7:]
             if getattr(self.server, "control", False):
-                if action not in {"status", "team-status", "profile", "assign", "node-pause", "schedule", "enqueue", "withdraw"}:
+                if action not in {"status", "decisions", "team-status", "profile", "assign", "node-pause", "schedule", "enqueue", "withdraw"}:
                     raise PermissionError
                 key = self.server.pool.key.with_name("control.key").read_text(encoding="ascii").strip()
                 if len(key) < 40 or not secrets.compare_digest(digest(token), digest(key)):

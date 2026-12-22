@@ -249,6 +249,18 @@ class Gateway:
                      mode="app" if token else "public", failure=None)
             dump(self.public, c)
 
+        if token and (self.root/"decision-rules.json").exists():
+            try:
+                if __package__:
+                    from . import pool_decisions
+                else:
+                    import pool_decisions
+                pool_decisions.refresh(self.root, dict(c, scanned=generation, rows=rows),
+                                       lambda q: api("graphql", token, {"query": q})[0])
+            except Exception:
+                # A failed optional report must not invalidate the scheduling cache.
+                print("Decision report unavailable", flush=True)
+
     def loop(self):
         due = 0
         while True:
