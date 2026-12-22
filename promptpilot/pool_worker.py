@@ -160,6 +160,26 @@ def codex_windows(root, now):
     return windows
 
 
+HEAVY_STAGES = frozenset({"fix", "review", "merge"})
+
+
+def disk_snapshot(working_dir=None):
+    """Check local paths only. Never send filesystem paths to the coordinator."""
+    import shutil
+    paths = {os.environ.get("PP_DATA_DIR") or str(Path.home()), str(Path.cwd())}
+    paths.update(os.environ[key] for key in ("TEMP", "TMP", "TMPDIR", "GOCACHE") if os.environ.get(key)
+                 and Path(os.environ[key]).is_dir())
+    if working_dir:
+        paths.add(str(working_dir))
+    if os.environ.get("PP_POOL_CONFIG"):
+        paths.add(str(Path(os.environ["PP_POOL_CONFIG"]).absolute().parent))
+    try:
+        free = min(shutil.disk_usage(p).free for p in paths)
+    except OSError:
+        free = -1
+    return {"disk_mib": free // (1024**2), "disk_floor": 5120}
+
+
 def fleet_snapshot(config):
     info = {"scheduled": config.get("scheduled_only") is True}
     if config.get("share_limits") is True:
@@ -206,9 +226,25 @@ def outside_hours():
         return True
 
 
+def configure_scratch(config):
+    """Only the local operator may choose a private worker temp directory."""
+    import tempfile
+    directory = config.get("scratch_dir")
+    if directory is None:
+        return
+    path = Path(directory)
+    if not path.is_absolute() or not path.is_dir() or path.resolve(strict=True) != path:
+        raise ValueError("scratch_dir must be an existing absolute directory without links")
+    with tempfile.TemporaryFile(dir=path):
+        pass
+    os.environ.update(TEMP=directory, TMP=directory, TMPDIR=directory)
+    tempfile.tempdir = directory
+
+
 def announce(stop):
     from . import db, pipeline_insights as pi
     client = Client.local()
+    configure_scratch(client.config)
 
     def loop():
         while not stop.is_set():
@@ -217,19 +253,38 @@ def announce(stop):
                 models = {s.get("model") for s in rows if s.get("model")}
                 ready = {}
                 watch = None
+                schedule = {}
+                disk = disk_snapshot()
                 # Remain online for ordinary scheduled claims, without volunteering
                 # for early dispatch, refill or CI probes on a limited account.
-                for row in ([] if client.config.get("scheduled_only") is True else rows):
+                for row in rows:
                     if row["paused"] or row["ended"] or row["next_status"] != "pending":
                         continue
                     task = db.get_task(row["next_task_id"])
                     match = pi._matching_queue(task) if task else None
                     if (match and match[1]["repository"].lower() == client.config["repository"]
                             and match[2]["id"] in STAGES):
+                        deadlines = [int(t.timestamp()) for t in (getattr(task, "scheduled_at", None),
+                                                                   getattr(task, "next_run_at", None)) if t]
+                        if deadlines:
+                            schedule[match[2]["id"]] = max(deadlines)
+                        if client.config.get("scheduled_only") is True:
+                            continue
+                        if match[2]["id"] in HEAVY_STAGES and getattr(task, "working_dir", None):
+                            sample = disk_snapshot(task.working_dir)
+                            disk["disk_mib"] = min(disk["disk_mib"], sample["disk_mib"])
                         ready[match[2]["id"]] = row["id"]
                         if match[2]["id"] == "merge" and client.config.get("merge_watch") is True:
                             watch = match[2]
                 info = fleet_snapshot(client.config)
+                info.update(disk)
+                from .gh_meter import recent
+                info["gh_calls"] = recent()
+                info["schedule"] = schedule
+                if disk["disk_mib"] < disk["disk_floor"]:
+                    for stage in HEAVY_STAGES:
+                        ready.pop(stage, None)
+                    watch = None
                 if (not in_hours(client.config.get("hours"), time.time()) or
                         info.get("balance") and any(info.get(k, [0])[0] >= 90 for k in ("300", "10080"))):
                     ready.clear()
@@ -260,6 +315,12 @@ def announce(stop):
                 pool_catalog.sync(client)
             except Exception as exc:
                 print(f"Pool catalog unavailable ({type(exc).__name__})", flush=True)
+            try:
+                from . import pool_intake
+                if not db.is_paused():
+                    pool_intake.publish(client)
+            except Exception as exc:
+                print(f"Pool intake unavailable ({type(exc).__name__})", flush=True)
             stop.wait(90)
     threading.Thread(target=catalog_loop, daemon=True, name="pp-pool-catalog").start()
 
@@ -309,6 +370,11 @@ def acquire(task):
         return None, "unassigned project"
     _, profile, queue = match
     stage = queue["id"]
+    if stage in HEAVY_STAGES:
+        disk = disk_snapshot(getattr(task, "working_dir", None))
+        if disk["disk_mib"] < disk["disk_floor"]:
+            space = str(disk["disk_mib"])+" MiB" if disk["disk_mib"] >= 0 else "unknown"
+            return None, f"disk space {space}, need {disk['disk_floor']} MiB"
     provider = load_providers().get(task.provider or DEFAULT_CLI, {})
     if (stage not in STAGES or task.machine or task.detached or task.worktree or task.herdr_target
             or provider.get("executor") == "herdr"
@@ -331,6 +397,13 @@ def acquire(task):
         params.update(budget(profile, measure=True))
     else:
         params.update(budget(profile))
+    staged = check.get("resize") is True and bool(fix or review or (
+        stage == "merge" and (queue.get("execution") or {}).get("stage") == "merge"))
+    if staged:
+        costs = (pi._github_budget_policy(profile) or {}).get("costs") or {}
+        staged = "tool_preflight" in costs
+        if staged:
+            params["cost"] = dict(costs["tool_preflight"])
     reply = client.call("claim", **params, attempt=f"{task.id}@{task.started_at.isoformat()}",
                         model=f"{task.model or task.provider} {task.effort or ''}".strip())
     if "ticket" not in reply:
@@ -338,6 +411,7 @@ def acquire(task):
     if reply["exact"] and not (fix or review) or (fix and not reply["exact"]):
         raise RuntimeError("Unexpected pool assignment")
     attempt = Attempt(client, reply, stage, fix)
+    attempt.staged = staged
     if client.config.get("adaptive_budget") is True:
         attempt.login = (profile.get("priority_control") or {}).get("trusted_account")
     return attempt, None
@@ -433,6 +507,20 @@ def deliver_finish(client, ticket, status, result, sample=None):
         except (OSError, subprocess.SubprocessError, http.client.HTTPException, json.JSONDecodeError):
             if delay == 30:
                 raise
+
+
+def reserve_route(policy, limits):
+    attempt = current.get()
+    if not getattr(attempt, "staged", False):
+        return
+    try:
+        reply = attempt.client.call("resize", ticket=attempt.ticket, cost=policy["requested_cost"],
+                                    reserve=policy["minimum_remaining"],
+                                    remaining={k: limits[k]["remaining"] for k in RESOURCES})
+    except Exception as exc:
+        raise ValueError("pool reservation unavailable") from exc
+    if reply.get("ok") is not True:
+        raise ValueError("shared GitHub budget insufficient for execution")
 
 
 def adaptive_policy(policy, queue, route):

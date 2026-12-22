@@ -4,7 +4,7 @@ import json
 import re
 import sys
 
-from .project_pipeline import GitHub, PipelineError, stable_timeline
+from .project_pipeline import GitHub, PipelineError, epoch, proof, stable_timeline, validate_epoch_safety
 
 
 REPOSITORY = "ivanarama/onebase"
@@ -18,6 +18,17 @@ def read(gh, number, kind):
         if not snapshot["labelsComplete"] or not snapshot["updatedAt"]:
             raise PipelineError("incomplete timeline")
         data = {"timeline": snapshot}
+        # A current HEAD may itself carry a prior FIX trailer and report.
+        # Never infer recovery or ownership from a fixed number of events.
+        try:
+            info = epoch(snapshot, "ivanarama")
+            validate_epoch_safety(info, "ivanarama")
+            data["current_epoch"] = {
+                "anchor_index": info["anchor_index"], "hash": info["hash"],
+                "completion": proof(info, snapshot["headRefOid"], "ivanarama"),
+            }
+        except PipelineError as exc:
+            data["epoch_error"] = str(exc)
     elif kind == "pr":
         pr = gh.json("api", f"repos/{REPOSITORY}/pulls/{number}")
         head = pr["head"]

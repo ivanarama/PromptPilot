@@ -205,6 +205,24 @@ def validate(preflight: dict) -> dict:
     return lease
 
 
+def check_repository(gh, repository: str) -> dict:
+    """Resolve the exact configured repository once per FIX admission."""
+    from .project_pipeline import PipelineError
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repository):
+        raise PipelineError("invalid FIX repository")
+    info = gh.json("api", "repos/" + repository)
+    if (not isinstance(info, dict)
+            or not isinstance(info.get("full_name"), str)
+            or info["full_name"].lower() != repository.lower()
+            or not isinstance(info.get("permissions"), dict)
+            or info["permissions"].get("push") is not True
+            or info.get("archived") is not False
+            or info.get("disabled") is not False):
+        raise PipelineError("FIX repository identity or write access not confirmed")
+    return {"full_name": info["full_name"], "push": True}
+
+
 def gate(gh, config: dict, lease_value: str, *, config_path=None,
          ownership_only: bool = False) -> dict:
     """Admission first, then a distinct ownership check for every mutation.
@@ -231,7 +249,8 @@ def gate(gh, config: dict, lease_value: str, *, config_path=None,
     if consumer_digest(config, lease["health_checkout"]) != lease["consumer_sha256"]:
         raise pp.PipelineError("paired FIX consumer changed")
     health = pp.run_health(config, config_path=config_path,
-                           working_dir=lease["health_checkout"])
+                           working_dir=lease["health_checkout"],
+                           **({"verify_only": True} if config.get("verify_base_at_fallback") else {}))
     if (config.get("parallel_fix_enabled") is not True
             or config.get("repository") != lease["repository"]
             or pp.digest(config) != lease["config_sha256"]):
@@ -269,6 +288,7 @@ def gate(gh, config: dict, lease_value: str, *, config_path=None,
         "reason": "repository FIX mutation gates still required before every write",
     }
     if not ownership_only:
+        result["repository_check"] = check_repository(gh, lease["repository"])
         result["ownership_lease"] = pp.encode_signed_lease({
             **lease, "purpose": OWNER_PROTOCOL,
         })

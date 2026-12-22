@@ -3,6 +3,7 @@ import json
 import sqlite3
 import sys
 import threading
+import time
 
 import pytest
 
@@ -939,3 +940,200 @@ def test_balance_uses_local_cache(monkeypatch, tmp_path):
         info = pool_worker.fleet_snapshot(config)
         assert info["balance"] and info["300"][0] == 92
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("stage", ["fix", "merge", "review"])
+def test_disk_floor_blocks_before_budget_or_claim(monkeypatch, stage):
+    import shutil
+    from types import SimpleNamespace
+    monkeypatch.setattr(pool_worker.Client, "local", lambda: SimpleNamespace(config={"repository": REPO}))
+    monkeypatch.setattr(pi, "_matching_queue", lambda _: ("test", {"repository": REPO}, {"id": stage}))
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=5*1024**3-1))
+    attempt, reason = pool_worker.acquire(SimpleNamespace(working_dir=None))
+    assert attempt is None and "disk space 5119 MiB" in reason
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=5*1024**3))
+    assert pool_worker.disk_snapshot()["disk_mib"] == 5120
+
+
+def test_unreadable_disk_does_not_hide_heartbeat(monkeypatch):
+    import shutil
+    def failed(path):
+        raise OSError()
+    monkeypatch.setattr(shutil, "disk_usage", failed)
+    assert pool.fleet_info(pool_worker.disk_snapshot(), 0)["disk_mib"] == -1
+
+
+def test_pool_scratch_local_only(tmp_path, monkeypatch):
+    import tempfile
+    import os
+    monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
+    for key in ("TEMP", "TMP", "TMPDIR"):
+        monkeypatch.setenv(key, "old")
+    with pytest.raises(ValueError):
+        pool_worker.configure_scratch({"scratch_dir": "relative"})
+    path = str(tmp_path.resolve())
+    pool_worker.configure_scratch({"scratch_dir": path})
+    assert tempfile.gettempdir() == path
+    assert all(os.environ[key] == path for key in ("TEMP", "TMP", "TMPDIR"))
+
+
+def test_coordinator_resources_separate_logs_and_available_memory(hub, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setattr(pool.sys, "platform", "linux")
+    dbdir = tmp_path / "server"
+    logs = SimpleNamespace(stat=lambda: SimpleNamespace(st_dev=dbdir.stat().st_dev+1))
+    memory = tmp_path/"meminfo"
+    memory.write_text("MemTotal: 1000 kB\nMemFree: 10 kB\nMemAvailable: 550 kB\n")
+    monkeypatch.setattr(pool.shutil, "disk_usage",
+                        lambda p: SimpleNamespace(total=500, free=0 if p is logs else 250))
+    sample = pool.coordinator_resources(dbdir, logs, memory)
+    assert sample["disk"]["available"] == 250
+    if pool.os.name == "posix":
+        assert sample["logs"]["available"] == 0
+    assert sample["ram"] == {"total": 1024000, "available": 563200}
+    memory.write_text("MemAvailable: invalid")
+    sample = pool.coordinator_resources(dbdir, dbdir, memory)
+    assert "logs" not in sample and sample["ram"] is None
+    assert "resources" in hub[2](None, "status")
+
+
+def test_pause_one_node_preserves_running_task_and_assignments(hub):
+    _, _, req = hub
+    ticket = req(0, "claim", **offer())["ticket"]
+    req(None, "node-pause", node="first", paused=True)
+    req(0, "finish", ticket=ticket, status="completed")
+    req(None, "enqueue", repo=REPO, stage="fix")
+    assert not req(0, "hello", available=["fix"])["wake"]
+    assert req(0, "observe") == {"wait": 60}
+    first = next(n for n in req(None, "status")["nodes"] if n["name"] == "first")
+    assert first["central_paused"] and not first["available"]
+    for action in ("check", "claim"):
+        assert req(0, action, **offer()) == {"wait": "node paused"}
+    assert req(1, "hello", available=["fix"])["wake"] == ["fix"]
+    req(None, "node-pause", node="first", paused=False)
+    assert req(0, "check", **offer())["ok"]
+
+
+def test_staged_budget_rechecks_other_workers_and_ownership(hub):
+    _, _, req = hub
+    first = req(0, "claim", **offer())["ticket"]
+    req(0, "bind", ticket=first, number=17, revision="a"*40)
+    second = req(1, "claim", **offer())["ticket"]
+    resize = dict(ticket=second, cost=vector(17), reserve=vector(5), remaining=vector(30))
+    with pytest.raises(PermissionError):
+        req(2, "resize", **resize)
+    assert "wait" in req(1, "resize", **resize)
+    req(0, "finish", ticket=first, status="completed")
+    assert req(1, "resize", **resize)["ok"]
+    req(1, "finish", ticket=second, status="completed")
+    with pytest.raises(PermissionError):
+        req(1, "resize", **resize)
+
+
+def test_empty_hint_never_overrides_new_event_ship_or_explicit_request(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    mirror = dict(mode="app", generation=1, scanned=1, captured=now, last_event=now-40, rows={})
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *a: mirror)
+    ticket = req(0, "claim", **offer("merge", False))["ticket"]
+    req(0, "finish", ticket=ticket, status="completed", result="ПУСТО")
+    obs = req(0, "observe")
+    req(0, "publish", ticket=obs["ticket"], queues={"merge": 0}, captured=now)
+    assert req(1, "check", stage="merge")["wait"] == "recent empty queue"
+    # The observer sleeps for twenty quiet minutes. Keep the negative hint
+    # valid in its second ten minutes, but never past the refresh deadline.
+    with monkeypatch.context() as clock:
+        clock.setattr(pool.time, "time", lambda: now+750)
+        assert req(1, "check", stage="merge")["wait"] == "recent empty queue"
+        clock.setattr(pool.time, "time", lambda: now+1200)
+        mirror["captured"] = now+1200
+        assert req(1, "check", stage="merge")["ok"]
+    mirror["captured"] = now
+    mirror["generation"] += 1
+    assert req(1, "check", stage="merge")["ok"]
+    mirror["scanned"] += 1
+    mirror["rows"]["1"] = {"pr": True, "labels": ["ship"]}
+    assert req(1, "check", stage="merge")["ok"]
+    mirror["rows"].clear()
+    req(None, "enqueue", repo=REPO, stage="merge")
+    assert req(1, "check", stage="merge")["ok"]
+
+
+def test_background_scan_yields_to_scheduled_task(hub):
+    _, _, req = hub
+    req(0, "hello", fleet={"schedule": {"fix": int(time.time())+80}})
+    assert req(1, "observe") == {"wait": 60}
+    req(None, "node-pause", node="first", paused=True)
+    assert "ticket" in req(1, "observe")
+
+
+def test_cli_meter_never_stores_argv(tmp_path, monkeypatch):
+    from promptpilot import gh_meter
+    monkeypatch.setenv("PP_DATA_DIR", str(tmp_path))
+    (tmp_path / "gh-meter.enabled").touch()
+    gh_meter.observe("subprocess.Popen", ("gh.exe", ["gh", "api", "graphql", "secret-argv"]))
+    gh_meter.observe("subprocess.Popen", (None, '"gh.exe" api user'))
+    assert gh_meter.recent() == {"graphql": 1, "quota": 1}
+    assert b"secret-argv" not in (tmp_path / "gh-meter.db").read_bytes()
+
+
+def test_intake_report_is_advisory_per_node_and_expires(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    report = dict(captured=now, remaining=999, reset=now+300,
+                  stages={"fix": dict(active=1, limit=10, flags=0, pool=850, local=2050,
+                                      full=2650, items=[[-1900, 1, 1, 0], [2201, 1, 0, 6]])})
+    req(0, "intake", report=report)
+    req(0, "intake", report=dict(report, captured=now-10, remaining=0))
+    nodes = {n["name"]: n for n in req(None, "status")["nodes"]}
+    assert nodes["first"]["intake"] == report
+    assert "intake" not in nodes["second"]
+    assert req(0, "check", **offer())["ok"]
+    for bad in (dict(report, title="private"), dict(report, captured=now+3600),
+                dict(report, stages={"ship": {"items": [[1, 1, 1, "prompt"]]}})):
+        with pytest.raises(ValueError):
+            req(0, "intake", report=bad)
+    monkeypatch.setattr(pool.time, "time", lambda: now+86401)
+    assert "intake" not in req(None, "status")["nodes"][0]
+
+
+@pytest.mark.parametrize("reset,limit", [(80, 80), (3100, 1200)])
+def test_fix_resize_denial_skips_scans_only_until_reset_or_ttl(hub, monkeypatch, reset, limit):
+    _, _, req = hub
+    now = int(pool.time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    ticket = req(0, "claim", **offer(), core_reset=now + reset)["ticket"]
+    assert req(0, "resize", ticket=ticket, cost=vector(27), reserve=vector(5),
+               remaining=vector(30))["wait"] == "shared GitHub budget: core"
+    req(0, "finish", ticket=ticket, status="pending")
+    now += limit - 1
+    assert "wait" in req(0, "check", **offer())
+    assert req(1, "check", **offer())["ok"]
+    assert req(0, "check", **offer("merge", False))["ok"]
+    node = next(n for n in req(None, "status")["nodes"] if n["name"] == "first")
+    assert node["budget_wait"]["skipped"] == 1
+    assert node["budget_wait"]["retry"] == now + 1
+    now += 1
+    assert req(0, "check", **offer())["ok"]
+
+
+def test_fix_resize_denial_releases_immediately_with_peer(hub):
+    _, _, req = hub
+    first = req(0, "claim", **offer())["ticket"]
+    req(0, "bind", ticket=first, number=17, revision="a"*40)
+    second = req(1, "claim", **offer(), core_reset=int(pool.time.time()) + 600)["ticket"]
+    assert "wait" in req(1, "resize", ticket=second, cost=vector(17),
+                         reserve=vector(5), remaining=vector(30))
+    req(1, "finish", ticket=second, status="pending")
+    assert "wait" in req(1, "check", **offer())
+    req(0, "finish", ticket=first, status="completed")
+    assert req(1, "check", **offer())["ok"]
+
+
+def test_fix_resize_without_valid_reset_does_not_suppress_scan(hub):
+    _, _, req = hub
+    ticket = req(0, "claim", **offer())["ticket"]
+    assert "wait" in req(0, "resize", ticket=ticket, cost=vector(27),
+                         reserve=vector(5), remaining=vector(30))
+    req(0, "finish", ticket=ticket, status="pending")
+    assert req(0, "check", **offer())["ok"]

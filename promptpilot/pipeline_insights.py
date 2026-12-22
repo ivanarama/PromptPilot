@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+from . import gh_meter  # noqa: F401 - optional pool CLI accounting
 from . import db
 from .config import (CONCURRENCY, DB_DIR, DEFAULT_CLI, POLL_INTERVAL,
                      TASK_TIMEOUT, load_providers)
@@ -1649,6 +1650,9 @@ def _reserve_execution_admission(
                 raise ValueError(
                     "running task identity is unavailable for GitHub reservation")
             token = uuid.uuid4().hex
+            if os.environ.get("PP_POOL_CONFIG"):
+                from .pool_worker import reserve_route
+                reserve_route(policy, limits)
             reserved = db.reserve_pipeline_github_budget(
                 policy["lease_scope"], token=token, task_id=task_id,
                 task_started_at=started_at, profile_id=profile_id,
@@ -2732,7 +2736,13 @@ def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=(), queue_i
               if isinstance(item, dict) and type(item.get("number")) is int
               and item.get("head")}
     over_limit = len(active) >= limit
-    restrict = over_limit or policy.get("restrict_to_matches") is True
+    rules = policy.get("allow_when_match", [])
+    below = policy.get("allow_below_limit")
+    restrict = over_limit or policy.get("restrict_to_matches") is True or below is not None
+    if not over_limit and below is not None:
+        if not isinstance(below, list):
+            raise ValueError("backpressure.allow_below_limit must be a list")
+        rules = [*rules, *below]
     parked = {}
     if "candidate_environment" in policy:
         from .candidate_environment import unavailable
@@ -2753,7 +2763,7 @@ def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=(), queue_i
             continue
         if not restrict or any(isinstance(rule, dict) and rule.get("key") in item
                and item[rule["key"]] in rule.get("values", [])
-               for rule in policy.get("allow_when_match", [])):
+               for rule in rules):
             allowed.append(item)
     reason = f"WIP: активных PR {len(active)}, порог новых задач {limit}"
     if parked:
@@ -3867,6 +3877,11 @@ def _fix_target_prompt(envelope: dict, fallback_prompt: str) -> str:
             "каждый процесс остатком времени. Для двух полных проходов GraphQL используй "
             "timeline_read_command, без копирования Markdown. Проверь exit=0 и JSON. "
             "Это только чтение. Сверяй все данные по скиллу, включая комментарии REST. "
+            "Не требуй фиксированной длины или формы всей истории. current_epoch даёт "
+            "индекс якоря HEAD и связанную completion, epoch_error требует остановки. "
+            "Независимо проверь proof, решения и все переходы по скиллу. При новом "
+            "завершённом REVIEW этого HEAD прежний trailer сам по себе не разрешает "
+            "финализацию старого FIX. Не копируй одноразовые проверки прошлых кругов. "
             "На опубликованном PP-Fix-Transition сначала проверь recovery и исходный "
             "отчёт отправившего узла. Не повторяй push и тесты опубликованного дерева.\n\n"
         )
@@ -3879,7 +3894,10 @@ def _fix_target_prompt(envelope: dict, fallback_prompt: str) -> str:
         "Работай только в отдельном worktree/ветке этой цели.\n\n"
         "Перед первой внешней мутацией выполни точный gate_command. Требуются "
         "exit=0, action=validated, phase=admitted, точные repository/stage/target "
-        "и mutation_authorized=false. Сохрани выданный ownership_lease как ASCII "
+        "и mutation_authorized=false. При допуске PromptPilot проверяет аккаунт, "
+        "репозиторий и право push (repository_check). Для обязательных повторных "
+        "проверок используй gh api repos/OWNER/REPO без завершающего слеша. "
+        "Сохрани выданный ownership_lease как ASCII "
         "в отдельный локальный файл. Перед КАЖДОЙ последующей мутацией выполни "
         "ownership_gate_command с --lease-file этого файла; требуются exit=0, "
         "action=validated, phase=ownership и та же исходная цель. Исходный файл "
@@ -6481,12 +6499,8 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
             "queues": snapshot_queues,
         }
         history_rows = db.list_pipeline_snapshots(
-            profile_id, since=now - timedelta(hours=max(_HISTORY_WINDOWS) + 1), limit=10000)
-        history_rows = [
-            row for row in history_rows
-            if isinstance(row.get("payload"), dict)
-            and row["payload"].get("profile_hash") == profile_hash
-        ]
+            profile_id, since=now - timedelta(hours=max(_HISTORY_WINDOWS) + 1),
+            limit=10000, profile_hash=profile_hash)
         history_rows.append({"captured_at": now.isoformat(), "payload": snapshot})
         windows = {f"{hours}h": _window_metrics(
             history_rows, snapshot, series_ids, now, hours) for hours in _HISTORY_WINDOWS}

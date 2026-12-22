@@ -3685,7 +3685,7 @@ def add_pipeline_snapshot(profile_id: str, repository: str, payload: dict,
 
 
 def list_pipeline_snapshots(profile_id: str, since: Optional[datetime] = None,
-                            limit: int = 1000) -> list[dict]:
+                            limit: int = 1000, *, profile_hash: Optional[str] = None) -> list[dict]:
     """Return profile snapshots oldest-first for trend calculations."""
     clauses = ["profile_id = ?"]
     params: list = [profile_id]
@@ -3694,15 +3694,27 @@ def list_pipeline_snapshots(profile_id: str, since: Optional[datetime] = None,
         params.append(_to_utc_iso(since))
     params.append(max(1, min(int(limit), 10000)))
     with _connect() as conn:
+        # Dashboard history can exceed 100 MiB. Map reads on this connection
+        # only, and retain only the selected profile's decoded observations.
+        if profile_hash is not None:
+            conn.execute("PRAGMA mmap_size=268435456")
         rows = conn.execute(
             f"""SELECT id, profile_id, repository, captured_at, payload_json
                 FROM pipeline_snapshots WHERE {' AND '.join(clauses)}
                 ORDER BY captured_at ASC LIMIT ?""",
             params,
-        ).fetchall()
-    return [{"id": row["id"], "profile_id": row["profile_id"],
-             "repository": row["repository"], "captured_at": row["captured_at"],
-             "payload": json.loads(row["payload_json"])} for row in rows]
+        )
+        result = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            # Filter after LIMIT to preserve the original trend window.
+            if profile_hash is not None and (
+                    not isinstance(payload, dict) or payload.get("profile_hash") != profile_hash):
+                continue
+            result.append({"id": row["id"], "profile_id": row["profile_id"],
+                           "repository": row["repository"], "captured_at": row["captured_at"],
+                           "payload": payload})
+        return result
 
 
 _PIPELINE_SNAPSHOT_LOOKUP_LIMIT = 64

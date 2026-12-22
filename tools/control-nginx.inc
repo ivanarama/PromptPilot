@@ -9,7 +9,7 @@
         add_header X-Content-Type-Options nosniff always;
         proxy_pass http://10.0.0.2:8744/;
     }
-    location ~ ^/control/v1/(status|team-status|profile|assign|schedule|enqueue|withdraw)$ {
+    location ~ ^/control/v1/(status|team-status|profile|assign|node-pause|schedule|enqueue|withdraw)$ {
         limit_except POST { deny all; }
         limit_req zone=pp_team burst=10 nodelay;
         limit_req_status 429;
