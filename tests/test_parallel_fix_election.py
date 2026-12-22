@@ -124,6 +124,7 @@ def _setup_handoff(isolated_db, monkeypatch, tmp_path, candidates):
     health = _health(*candidates)
     monkeypatch.setattr(pipelinectl, "run_health", lambda *_args, **_kwargs: health)
     monkeypatch.setattr(pipelinectl, "ensure_identity", lambda *_args: None)
+    monkeypatch.setattr(fix_handoff, "check_repository", lambda gh, repo: {"full_name": repo, "push": True})
     return health
 
 
@@ -138,6 +139,7 @@ def test_fix_handoff_is_signed_and_gate_keeps_exact_target(
     }
     assert fix_handoff.validate(preflight)["target"] == preflight["target"]
     gated = fix_handoff.gate(None, dict(CONFIG), preflight["handoff"]["lease"])
+    assert gated["repository_check"] == {"full_name": "owner/repo", "push": True}
     assert gated["action"] == "validated"
     assert gated["mutation_authorized"] is False
 
@@ -434,3 +436,23 @@ def test_signed_fix_uses_readonly_base_for_both_gates(isolated_db, monkeypatch, 
     gate = fix_handoff.gate(None, config, admission["lease"])
     fix_handoff.gate(None, config, gate["ownership_lease"], ownership_only=True)
     assert len(calls) == 2 and all(call["verify_only"] for call in calls)
+
+
+@pytest.mark.parametrize("override", [
+    {}, {"full_name": "other/repo"}, {"permissions": {}}, {"permissions": {"push": 1}},
+    {"archived": True}, {"disabled": True}, {"disabled": None},
+])
+def test_fix_repository_check(override):
+    class Client:
+        def json(self, *args):
+            assert args == ("api", "repos/owner/repo")
+            return {"full_name": "Owner/Repo", "permissions": {"push": True},
+                    "archived": False, "disabled": False, **override}
+
+    if override:
+        with pytest.raises(pipelinectl.PipelineError):
+            fix_handoff.check_repository(Client(), "owner/repo")
+    else:
+        assert fix_handoff.check_repository(Client(), "owner/repo")["push"] is True
+    with pytest.raises(pipelinectl.PipelineError):
+        fix_handoff.check_repository(Client(), "owner/repo/")
