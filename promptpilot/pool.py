@@ -325,7 +325,7 @@ class Coordinator:
             if run["finished"] is not None:
                 if (action == "finish" and run["phase"] == "done"
                         and run["status"] == data.get("status") and run["result"] == data.get("result", "")):
-                    return {"ok": True}
+                    return self.finish_receipt(db, run, now)
                 raise PermissionError
             rid = run["id"]
             if action == "resize":
@@ -372,7 +372,7 @@ class Coordinator:
                         db.execute("""INSERT OR IGNORE INTO requests(repo,stage,queued)
                                       SELECT repo,stage,? FROM queue JOIN review_wake USING(repo)
                                       WHERE repo=? AND stage='review' AND enabled""", (now, run["repo"]))
-                return {"ok": True}
+                return self.finish_receipt(db, run, now)
             if run["seen"] < now - STALE:
                 return {"ok": False, "reason": "quarantine"}
             if action in ("merge-share", "merge-send", "merge-confirmed"):
@@ -407,6 +407,9 @@ class Coordinator:
                         re.fullmatch(r"[a-f0-9]{40}([a-f0-9]{24})?", revision))
                 require(not db.execute("SELECT 1 FROM fix_recovery WHERE repo=? AND number=? AND node<>?",
                                        (run["repo"], number, name)).fetchone())
+                if run["stage"] == "fix":
+                    require(not any(item["repo"] == run["repo"] and item["number"] == number
+                                    for item in self.fix_cooldowns(db, now)))
                 # A different PR can be admitted only after the first election is durable.
                 db.execute("UPDATE runs SET phase='running',number=?,revision=? WHERE id=?",
                            (number, revision, rid))
@@ -414,6 +417,33 @@ class Coordinator:
                 raise ValueError
             db.execute("UPDATE runs SET seen=? WHERE id=?", (now, rid))
             return {"ok": True}
+
+    @staticmethod
+    def fix_cooldowns(db, now):
+        """Two consecutive terminal blockers on a bound target, across all nodes."""
+        return [dict(row) for row in db.execute("""
+            WITH recent AS (
+                SELECT repo,number,revision,finished,result,id,
+                       row_number() OVER (PARTITION BY repo,number ORDER BY id DESC) AS seq
+                FROM runs WHERE stage='fix' AND exact=1 AND number IS NOT NULL
+                  AND finished>? AND phase='done' AND status='completed'
+            )
+            SELECT a.repo,a.number,a.finished+14400 AS until,a.id AS run_id
+            FROM recent a JOIN recent b USING(repo,number,revision)
+            WHERE a.seq=1 AND b.seq=2 AND a.finished+14400>?
+              AND a.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
+              AND b.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
+              AND NOT EXISTS (SELECT 1 FROM fix_recovery f
+                              WHERE f.repo=a.repo AND f.number=a.number)
+            ORDER BY a.repo,a.number
+        """, (now-86400, now))]
+
+    def finish_receipt(self, db, run, now):
+        if run["stage"] == "fix" and run["exact"] and run["number"]:
+            for item in self.fix_cooldowns(db, now):
+                if item["run_id"] == run["id"]:
+                    return {"ok": True, "fix_cooldown": item}
+        return {"ok": True}
 
     @staticmethod
     def retry_selection(db, node, queue, now):
@@ -594,6 +624,10 @@ class Coordinator:
                  or (stage == "review" and data.get("signed_review") is True))
         recovery = (db.execute("SELECT number,node FROM fix_recovery WHERE repo=?", (repo,)).fetchall()
                     if stage == "fix" else [])
+        cooldowns = ([item["number"] for item in self.fix_cooldowns(db, now)
+                      if item["repo"] == repo] if stage == "fix" else [])
+        if cooldowns and not exact:
+            return {"wait": "FIX cooldown requires exact selection"}
         if recovery and not exact:
             return {"wait": "FIX recovery requires exact selection"}
         busy = db.execute("SELECT * FROM runs WHERE finished IS NULL").fetchall()
@@ -684,7 +718,7 @@ class Coordinator:
             pool_meter.record(db, rid, remaining["core"], reset)
         db.execute("UPDATE queue SET due=?+cooldown WHERE repo=? AND stage=?", (now, repo, stage))
         db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
-        excluded = {row["number"] for row in peers}
+        excluded = {row["number"] for row in peers} | set(cooldowns)
         excluded.update(row["number"] for row in recovery if row["node"] != node["name"])
         if stage in ("review", "merge") and db.execute(
                 "SELECT 1 FROM idle_dispatch WHERE repo=?", (repo,)).fetchone():
@@ -778,6 +812,7 @@ class Coordinator:
                     "usage": rows("""SELECT m.*,r.repo,r.node,r.stage,r.started,r.finished FROM rest_meter m
                                       JOIN runs r ON m.run=r.id ORDER BY r.id DESC LIMIT 100"""),
                     "idle_dispatch": [r[0] for r in db.execute("SELECT repo FROM idle_dispatch")],
+                    "fix_cooldowns": self.fix_cooldowns(db, now),
                     "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
                     "catalogs": rows("SELECT * FROM catalog WHERE captured>%d" % (now-900)),
                     "observations": rows("""SELECT repo,producer,captured,queues,scans,skips,owner,expires
