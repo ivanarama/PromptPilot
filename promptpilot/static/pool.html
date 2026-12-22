@@ -45,6 +45,16 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 #cards .now.busy{background:#edf9f2;border-color:#1d9263}
 #cards .now b,#cards .now small{display:block}
 #cards .now b{margin:3px 0;font-size:15px}
+#sim h2{margin:0}#sim select,#sim input{max-width:100%}#simFind{width:146px}
+#simStats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:16px 0}
+#simStats button{text-align:left;display:grid;background:#f3f6fa;border:1px solid transparent;color:#21354b;padding:12px 16px}
+#simStats button.active{border-color:#0d8379;background:#edf9f5}
+#simStats strong{font-size:25px}#simNotes p{padding:9px 12px;border-left:3px solid #a4b8c9;background:#f6f9fc}
+#simNotes p.warn{background:#fff7e8;border-color:#d69a33}
+#sim .simTools{margin:16px 0}#sim td:last-child{white-space:normal;overflow-wrap:anywhere;width:45%}
+#sim button:disabled{opacity:.45;cursor:default}#sim a{color:#116b80;font-weight:650}
+#sim .blocked{background:#fff0df;color:#8a4919;border-radius:6px;padding:3px 9px}
+@media(max-width:720px){#simStats{grid-template-columns:1fr 1fr}#sim thead{display:none}#sim tr{display:flex;gap:10px;align-items:center;flex-wrap:wrap;border-bottom:1px solid #dce4ed;padding:12px 0}#sim td{padding:0;border:0}#sim td:last-child{width:100%}#sim td:nth-child(4){margin-left:auto}#sim table,#sim tbody{display:block}#sim{padding:12px}}
 </style>
 <header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
 
@@ -67,6 +77,22 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
  <table><thead><tr><th>Компьютер</th><th>Этап</th><th>Замеры</th><th>Расход за интервалы</th><th>Прогноз</th><th>Резерв P1</th></tr></thead><tbody id="apiRows"></tbody></table>
  <details><summary>Отдельные запуски</summary><table><thead><tr><th>Старт</th><th>Узел</th><th>Этап</th><th>Остаток до</th><th>После</th><th>Расход</th></tr></thead><tbody id="apiHistory"></tbody></table></details>
  <small>Расход по изменению общего остатка за время запуска. В него могут входить сторонние запросы. Пересечения и сбросы квоты исключены. Показаны последние 100 запусков.</small>
+</section>
+<section id="sim">
+<div class="line"><h2>Прогноз отбора</h2><div class="line">
+<select id="simNode" aria-label="Компьютер"></select>
+<select id="simMode" aria-label="Сценарий"><option value="1">Текущий WIP</option><option value="2">WIP на пределе</option></select></div></div>
+<p id="simAge"></p>
+<div id="simStats"></div>
+<div id="simNotes"></div>
+<div class="line simTools"><div class="line">
+<select id="simStage" aria-label="Этап"><option value="all">Все этапы</option><option value="fix">FIX</option><option value="plan">PLAN</option><option value="review">REVIEW</option><option value="merge">MERGE</option><option value="ship">Ждут ship</option><option value="human">Ждут решения</option></select>
+<select id="simFilter" aria-label="Результат"><option value="all">Все результаты</option><option value="pass">Проходят отбор</option><option value="stop">Не проходят</option><option value="wait">Ждут решения</option></select>
+<input id="simFind" type="search" placeholder="Номер задачи" aria-label="Номер задачи" inputmode="numeric"></div>
+<small id="simCount"></small></div>
+<table><thead><tr><th>Задача</th><th>Этап</th><th>Приоритет</th><th>Результат</th><th>Причина</th></tr></thead><tbody id="simRows"></tbody></table>
+<div class="line simTools"><button id="simPrev" class="subtle">← Назад</button><small id="simPage"></small><button id="simNext" class="subtle">Далее →</button></div>
+<small>Прогноз по локальному снимку. Не запускает агентов, не меняет очередь и не расходует GitHub API. Перед запуском проверяются права, актуальность задачи, резервы и лимиты.</small>
 </section>
 <div id="catalogs"></div>
 <section id="team" hidden>
@@ -106,7 +132,7 @@ if(remote){
 $('logout').onclick=()=>location.reload()
 const tabs=[
  ['Обзор конвейера',['metrics','devices','cards','observations']],
- ['Задачи',['catalogs','observations']],['Этапы',['queues','recoveryPanel']],
+ ['Задачи',['catalogs','observations']],['Симулятор',['sim']],['Этапы',['queues','recoveryPanel']],
  ['Команда',['team']],['GitHub API',['api']],['Запуски',['runs']]
 ]
 $('nav').innerHTML=tabs.map(([name],i)=>'<button type="button" data-tab="'+i+'">'+name+'</button>').join('')
@@ -273,6 +299,78 @@ function showResources(s){
  $('resources').innerHTML=parts.join('')
  $('alerts').innerHTML=alerts.map(a=>'<div>'+esc(a)+'</div>').join('')
 }
+let simState,simPage=0
+function liveNode(s,n){return s.now-n.seen<=s.stale}
+function renderSim(){
+ if(!simState)return
+ const s=simState,pick=$('simNode'),prev=pick.value
+ const nodes=s.nodes.filter(n=>n.intake).sort((a,b)=>b.intake.captured-a.intake.captured)
+ pick.innerHTML=nodes.map(n=>'<option>'+esc(n.name)+'</option>').join('')
+ const n=nodes.find(x=>x.name===prev)||nodes[0]
+ if(n)pick.value=n.name
+ const snap=n?.intake, age=snap?s.now-snap.captured:0
+ const missing=s.nodes.filter(x=>!x.intake&&x.stages).map(x=>x.name)
+ $('simAge').textContent=(snap?'Снимок '+new Date(snap.captured*1000).toLocaleString('ru-RU')+(age>900?' · данные устарели':''):'Ожидаем снимок исполнителя')+(missing.length?' · Без снимка: '+missing.join(', '):'')
+ const mode=+$('simMode').value, rows=[],notes=[], stages=snap?.stages||{}
+ const reasons=['Форк вне разрешённого репозитория','Нужен Docker Linux','Нет требуемого дерева Git','Другая версия Go','Нужна macOS','Нужен Linux','Нужна отдельная среда FIX','Нет подтверждения прав записи','Ограничение окружения']
+ const explain=bits=>reasons.filter((_,i)=>bits&(1<<i)).join(' · ')
+ const stageLabel={ship:'SHIP',human:'Решение'}
+ const link=(num)=>'<a href="https://github.com/'+esc(n.repo)+'/'+(num>0?'pull':'issues')+'/'+Math.abs(num)+'" target="_blank" rel="noopener noreferrer">'+(num>0?'PR ':'')+'#'+Math.abs(num)+'</a>'
+ const assigned=n?.stages.split(',')||[]
+ for(const k of ['fix','plan','review','merge','ship','human']){
+  const block=stages[k]
+  if(!block)continue
+  const intake=k==='fix'||k==='plan'
+  const flags=block.flags||0, stage=stageLabel[k]||k.toUpperCase()
+  const issues=[]
+  if(intake&&['all',k].includes($('simStage').value)){
+   if(!liveNode(s,n))issues.push('нет свежего сигнала от узла')
+   if(n.outside)issues.push('вне рабочего времени')
+   if(n.central_paused||n.state==='paused'||(flags&1))issues.push('пауза')
+   if(!assigned.includes(k))issues.push('не назначен на этом узле')
+   if(!s.queue.some(q=>q.repo===n.repo&&q.stage===k&&q.enabled))issues.push('этап выключен')
+   if(flags&2)issues.push('в промпте остался запрет на новые заявки')
+   if(flags&4)issues.push('прошлый запуск завершился ошибкой gh auth status')
+   if(flags&8)issues.push('есть незавершённая передача FIX')
+   const quota=snap.remaining>=0&&snap.reset>s.now
+   if(quota&&block.local>snap.remaining)issues.push('по снимку не хватает '+(block.local-snap.remaining)+' запросов REST')
+   else if(quota&&block.full>snap.remaining)issues.push('для полного запуска не хватает '+(block.full-snap.remaining)+' запросов REST')
+   const info='WIP '+(mode===2?block.limit:block.active)+' / '+block.limit+' · REST для пула '+block.pool+', локально '+block.local+(block.full!==block.local?', полный запуск '+block.full:'')
+   notes.push('<p class="'+(issues.length?'warn':'')+'"><b>'+stage+'</b> · '+info+(issues.length?'<br>'+esc(issues.join(' · ')):'')+'</p>')
+  }
+  for(const [num,priority,pass,blockers] of block.items){
+   const waiting=k==='ship'||k==='human'
+   let why=explain(blockers)
+   if(!why&&intake&&!(pass&mode))why=mode===2||block.active>=block.limit?'Достигнут лимит WIP':'Ограничение отбора'
+   if(!why&&intake&&(flags&8))why='Не завершена передача FIX'
+   if(!why&&k==='fix'&&(flags&2)&&num<0&&priority>0)why='Запрет в промпте FIX'
+   const status=waiting?'wait':why?'stop':'pass'
+   if(!why)why=k==='ship'?'Требуется решение владельца о ship':k==='human'?'Нужно решение человека':intake?'Допущена по правилам отбора':'Кандидат по снимку'
+   rows.push({num,k,stage,priority,status,why})
+  }
+ }
+ if(snap)notes.unshift('<small>GitHub REST · '+(snap.remaining<0?'нет замера':snap.remaining+' на момент снимка'+(snap.reset<=s.now?' · окно уже сменилось':''))+' · Пороги рассчитаны без параллельных резервов.</small>')
+ $('simNotes').innerHTML=notes.join('')
+ const filter=$('simFilter').value,stage=$('simStage').value,query=$('simFind').value.trim().replace(/^#/,'')
+ // Preserve the order of election within each result group.
+ const rank={pass:0,stop:1,wait:2}
+ rows.sort((a,b)=>rank[a.status]-rank[b.status])
+ const base=rows.filter(r=>(stage==='all'||stage===r.k)&&String(Math.abs(r.num)).includes(query))
+ const labels={all:'Всего',pass:'Проходят отбор',stop:'Не проходят',wait:'Ждут решения'}
+ $('simStats').innerHTML=Object.keys(labels).map(key=>'<button class="'+(filter===key?'active':'')+'" data-result="'+key+'"><small>'+labels[key]+'</small><strong>'+base.filter(r=>key==='all'||r.status===key).length+'</strong></button>').join('')
+ const list=base.filter(r=>filter==='all'||filter===r.status)
+ const size=20,pages=Math.max(1,Math.ceil(list.length/size))
+ simPage=Math.min(simPage,pages-1)
+ $('simCount').textContent='Найдено · '+list.length
+ $('simRows').innerHTML=list.slice(simPage*size,(simPage+1)*size).map(r=>'<tr><td>'+link(r.num)+'</td><td>'+r.stage+'</td><td>P'+r.priority+'</td><td><span class="'+({pass:'good',stop:'blocked',wait:'wait'})[r.status]+'">'+({pass:'Проходит',stop:'Стоп',wait:'Ожидание'})[r.status]+'</span></td><td>'+esc(r.why)+'</td></tr>').join('')||'<tr><td colspan="5">Нет задач по этому фильтру</td></tr>'
+ $('simPage').textContent=(simPage+1)+' из '+pages
+ $('simPrev').disabled=!simPage
+ $('simNext').disabled=simPage+1>=pages
+}
+$('sim').oninput=e=>{e.stopPropagation();simPage=0;renderSim()}
+$('simStats').onclick=e=>{const b=e.target.closest('button');if(b){$('simFilter').value=b.dataset.result;simPage=0;renderSim()}}
+$('simPrev').onclick=()=>{simPage=Math.max(0,simPage-1);renderSim()}
+$('simNext').onclick=()=>{simPage++;renderSim()}
 async function update(action,data){
  try{
  if(action)await ask(action,data)
@@ -286,6 +384,7 @@ async function update(action,data){
  const visible=row=>$('scope').value==='*'||row.repo===$('scope').value
  s.nodes=s.nodes.filter(visible).sort((a,b)=>Number(s.now-b.seen<=s.stale)-Number(s.now-a.seen<=s.stale))
  for(const k of ['queue','recovery','catalogs','observations','runs','usage'])if(s[k])s[k]=s[k].filter(visible)
+ simState=s;renderSim()
  if(s.github&&!visible(s.github))s.github=null
  const gh=s.github, usage=(s.usage||[]).filter(u=>s.now-u.started<86400)
  $('api').hidden=!gh&&!usage.length&&!s.quota?.length

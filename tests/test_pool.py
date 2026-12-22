@@ -1075,3 +1075,23 @@ def test_cli_meter_never_stores_argv(tmp_path, monkeypatch):
     gh_meter.observe("subprocess.Popen", (None, '"gh.exe" api user'))
     assert gh_meter.recent() == {"graphql": 1, "quota": 1}
     assert b"secret-argv" not in (tmp_path / "gh-meter.db").read_bytes()
+
+
+def test_intake_report_is_advisory_per_node_and_expires(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    report = dict(captured=now, remaining=999, reset=now+300,
+                  stages={"fix": dict(active=1, limit=10, flags=0, pool=850, local=2050,
+                                      full=2650, items=[[-1900, 1, 1, 0], [2201, 1, 0, 6]])})
+    req(0, "intake", report=report)
+    req(0, "intake", report=dict(report, captured=now-10, remaining=0))
+    nodes = {n["name"]: n for n in req(None, "status")["nodes"]}
+    assert nodes["first"]["intake"] == report
+    assert "intake" not in nodes["second"]
+    assert req(0, "check", **offer())["ok"]
+    for bad in (dict(report, title="private"), dict(report, captured=now+3600),
+                dict(report, stages={"ship": {"items": [[1, 1, 1, "prompt"]]}})):
+        with pytest.raises(ValueError):
+            req(0, "intake", report=bad)
+    monkeypatch.setattr(pool.time, "time", lambda: now+86401)
+    assert "intake" not in req(None, "status")["nodes"][0]

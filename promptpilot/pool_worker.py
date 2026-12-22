@@ -315,6 +315,12 @@ def announce(stop):
                 pool_catalog.sync(client)
             except Exception as exc:
                 print(f"Pool catalog unavailable ({type(exc).__name__})", flush=True)
+            try:
+                from . import pool_intake
+                if not db.is_paused():
+                    pool_intake.publish(client)
+            except Exception as exc:
+                print(f"Pool intake unavailable ({type(exc).__name__})", flush=True)
             stop.wait(90)
     threading.Thread(target=catalog_loop, daemon=True, name="pp-pool-catalog").start()
 

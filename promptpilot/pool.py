@@ -15,9 +15,10 @@ import sys
 import time
 
 if __package__:
-    from . import pool_meter
+    from . import pool_meter, pool_intake
 else:
     import pool_meter
+    import pool_intake
 
 STAGES = ("triage", "plan", "fix", "review", "merge", "tail")
 RESOURCES = ("core", "graphql", "search")
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS fix_recovery (
  PRIMARY KEY(repo,number));
 CREATE TABLE IF NOT EXISTS refill_notice (run_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS refill (repo TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS intake (name TEXT PRIMARY KEY, captured INTEGER, report TEXT);
 CREATE TABLE IF NOT EXISTS catalog (
  repo TEXT PRIMARY KEY, producer TEXT, captured INTEGER, entries TEXT);
 CREATE TABLE IF NOT EXISTS observations (
@@ -227,6 +229,13 @@ class Coordinator:
                     return {"item": None}
                 return {"captured": cached["captured"], "item": {
                     k: row.get(k) for k in ("number", "head", "comments", "ci", "review", "updated")}}
+            if action == "intake":
+                report = data["report"]
+                pool_intake.validate(report, now)
+                db.execute("""INSERT INTO intake VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET
+                    captured=excluded.captured, report=excluded.report WHERE excluded.captured>=intake.captured""",
+                           (name, report["captured"], json.dumps(report, separators=(",", ":"))))
+                return {"ok": True}
             if action == "catalog":
                 return self.catalog(db, node, data, now)
             if action == "observe" and self.node_paused(db, name):
@@ -697,6 +706,10 @@ class Coordinator:
             for n in nodes:
                 f = db.execute("SELECT * FROM fleet WHERE name=?", (n["name"],)).fetchone()
                 n["fleet"] = json.loads(f["info"]) if f else {}
+                preview = db.execute("SELECT report FROM intake WHERE name=? AND captured>?",
+                                     (n["name"], now-86400)).fetchone()
+                if preview:
+                    n["intake"] = json.loads(preview[0])
                 if f and f["target"] and f["expires"] > now:
                     n["fleet"]["pending"] = f["target"]
                 n["hours"] = self.hours.get(n["name"])
@@ -866,7 +879,7 @@ def exchange():
     """One node message on SSH stdin. No administrative actions or arbitrary destinations."""
     request = json.loads(sys.stdin.buffer.readline(16385))
     action = request["action"]
-    require(action in ("resize", "cached-pr", "forecast", "catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
+    require(action in ("intake", "resize", "cached-pr", "forecast", "catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
                        "merge-ci", "merge-share", "merge-send", "merge-confirmed"))
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}", request["token"]))
     with closing(http.client.HTTPConnection("127.0.0.1", 8741, timeout=8)) as connection:
