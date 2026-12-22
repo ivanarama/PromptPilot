@@ -6499,12 +6499,8 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
             "queues": snapshot_queues,
         }
         history_rows = db.list_pipeline_snapshots(
-            profile_id, since=now - timedelta(hours=max(_HISTORY_WINDOWS) + 1), limit=10000)
-        history_rows = [
-            row for row in history_rows
-            if isinstance(row.get("payload"), dict)
-            and row["payload"].get("profile_hash") == profile_hash
-        ]
+            profile_id, since=now - timedelta(hours=max(_HISTORY_WINDOWS) + 1),
+            limit=10000, profile_hash=profile_hash)
         history_rows.append({"captured_at": now.isoformat(), "payload": snapshot})
         windows = {f"{hours}h": _window_metrics(
             history_rows, snapshot, series_ids, now, hours) for hours in _HISTORY_WINDOWS}
