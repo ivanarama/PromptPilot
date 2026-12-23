@@ -55,6 +55,12 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 #sim button:disabled{opacity:.45;cursor:default}#sim a{color:#116b80;font-weight:650}
 #sim .blocked{background:#fff0df;color:#8a4919;border-radius:6px;padding:3px 9px}
 @media(max-width:720px){#simStats{grid-template-columns:1fr 1fr}#sim thead{display:none}#sim tr{display:flex;gap:10px;align-items:center;flex-wrap:wrap;border-bottom:1px solid #dce4ed;padding:12px 0}#sim td{padding:0;border:0}#sim td:last-child{width:100%}#sim td:nth-child(4){margin-left:auto}#sim table,#sim tbody{display:block}#sim{padding:12px}}
+#decisionRows{display:grid;gap:12px;margin-top:16px;overflow-wrap:anywhere}
+#decisionRows article{min-width:0;background:#f8fafd}
+#decisionRows a{color:#125797}
+.decisionMeta{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
+.decisionMeta span{padding:4px 10px;border-radius:6px;background:#e5eef8;color:#274d70}
+#decisionFilters>*{max-width:100%;margin:4px 8px 4px 0}
 </style>
 <header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
 
@@ -67,6 +73,11 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 <nav id="nav"></nav><div id="metrics"></div>
 <div class="line"><h2 id="devices">Устройства</h2></div>
 <div id="cards"></div><div id="observations"></div>
+<section id="decisions">
+<p id="decisionNote" role="status">Сверяем данные GitHub…</p>
+<div id="decisionFilters" hidden><select id="lane" aria-label="Группа решений"></select>
+<input id="findDecision" aria-label="Поиск в группе" placeholder="Номер или название в группе"></div>
+<div id="decisionRows"></div></section>
 <section id="api" hidden>
  <div class="line"><h2>GitHub API</h2><b id="apiMode"></b></div>
  <p id="apiStatus"></p>
@@ -132,11 +143,75 @@ if(remote){
 $('logout').onclick=()=>location.reload()
 const tabs=[
  ['Обзор конвейера',['metrics','devices','cards','observations']],
- ['Задачи',['catalogs','observations']],['Симулятор',['sim']],['Этапы',['queues','recoveryPanel']],
+ ['Задачи',['catalogs','observations']],['Решения владельца',['decisions']],['Симулятор',['sim']],['Этапы',['queues','recoveryPanel']],
  ['Команда',['team']],['GitHub API',['api']],['Запуски',['runs']]
 ]
 $('nav').innerHTML=tabs.map(([name],i)=>'<button type="button" data-tab="'+i+'">'+name+'</button>').join('')
+const lanes={
+ choice:'Нужен выбор владельца',policy:'Уточнить политику',blocked:'Зависимости',
+ deferred:'Отложено',plan:'Многоэтапные планы',fix:'Доработка',technical:'Технические и поставка',
+ paused:'Пауза без запроса выбора',check:'Проверить вручную',recorded:'Решение зафиксировано'
+}
+const phases={
+ 'changes-requested':'нужна доработка','in-work':'в работе','plan-in-review':'план на ревью',
+ 'plan-needed':'нужен план',manual:'ручной шаг',reviewed:'ревью пройдено',review:'открытый PR',
+ waiting:'ожидает',approved:'согласовано',hold:'пауза',absent:'нет в открытых, проверить итог'
+}
+let decisionRequest=0, decisionData=null
+function renderDecisions(){
+ const d=decisionData
+ if(!d)return
+ const lane=$('lane').value, items=d.items.filter(x=>lane==='policy'?d.policy[x.number]:x.lane===lane)
+ const base='https://github.com/'+d.repo+'/issues/'
+ const link=(n,label,ref)=>'<a target="_blank" rel="noopener noreferrer" href="'+esc(base+n+(ref?'#issuecomment-'+ref:''))+'">'+esc(label)+'</a>'
+ const related=rows=>rows.map(r=>link(r.number,'#'+r.number)+' · '+phases[r.phase]).join(' &nbsp; ')
+ const query=$('findDecision').value.toLowerCase().replace(/^#/,'').trim()
+ $('decisionRows').innerHTML=items.filter(x=>!query||String(x.number)===query||x.title.toLowerCase().includes(query)).map(x=>{
+  const choice=x.selected.length?'Вариант '+esc(x.selected.join(', ')):
+    ({recorded:x.approved&&x.recommend?'Принято по рекомендации '+esc(x.recommend):'Принято',choice:'Вариант не выбран',deferred:'Отложено',check:'Сверить решение',unknown:'Нет подтверждения'})[x.state]
+  const access=x.pr?(x.ship?'Есть ship':'Без ship'):(x.approved?'Есть approved':'Без approved')
+  const action=x.hold?'На паузе · '+access:access
+  const info=lane==='policy'?'<p><b>'+esc(d.policy[x.number])+'</b> · вопрос из ревью</p>':''
+  return '<article><div class="line"><strong>'+link(x.number,'#'+x.number)+' '+esc(x.title)+'</strong>'+
+    (x.source?link(x.number,'Комментарий',x.source):'')+'</div>'+info+
+    '<div class="decisionMeta"><span>'+(x.pr?'PR':choice)+'</span><span>'+action+'</span><span>'+phases[x.phase]+'</span></div>'+
+    (x.lane==='choice'?(x.choices||[]).map(c=>'<p>'+esc(c)+'</p>').join('')+'<b>Рекомендация триажа · '+esc(x.recommend)+'</b>':'')+
+    (x.dependencies.length?'<p>Зависит от '+related(x.dependencies)+'</p>':'')+
+    (x.slices.length?'<p>Срезы · '+related(x.slices)+'</p><small>В промежуточном PR укажите Fixes для дочерней задачи и Refs #'+x.number+'. Закрытие родителя — после итоговой приёмки.'+(x.hold?'':' Проверьте защиту родителя от повторного FIX.')+'</small>':'')+
+    (x.incomplete?'<small>Видны последние 20 комментариев. Проверьте историю.</small>':'')+'</article>'
+ }).join('')||'<p>В этой группе совпадений нет.</p>'
+}
+$('lane').onchange=$('findDecision').oninput=renderDecisions
+$('decisions').oninput=e=>e.stopPropagation()
+async function loadDecisions(){
+ const id=++decisionRequest,scope=$('scope').value
+ const msg=$('decisionNote')
+ try{
+  const d=await ask('decisions')
+  if(id!==decisionRequest)return
+  if(d.status!=='ok'||(scope!=='*'&&scope!==d.repo)){
+   msg.textContent=({pending:'Ждём синхронизации отчёта с GitHub.',offline:'Нет свежих данных GitHub.',disabled:'Отчёт не настроен.'})[d.status]||'Нет отчёта для этого проекта.'
+   decisionData=null
+  }else{
+   const old=$('lane').value
+   decisionData=d
+   msg.textContent=d.repo+' · '+new Date(d.captured*1000).toLocaleString('ru-RU')+' · Только чтение. Выбор варианта сам по себе не разрешает запуск.'
+   if(document.activeElement!==$('lane')){
+    $('lane').innerHTML=Object.entries(lanes).map(([k,v])=>'<option value="'+k+'">'+v+' · '+(k==='policy'?Object.keys(d.policy).length:d.items.filter(x=>x.lane===k).length)+'</option>').join('')
+    $('lane').value=old||'choice'
+   }
+  }
+ }catch{
+  if(id!==decisionRequest)return
+  decisionData=null
+  msg.textContent='Отчёт недоступен. Проверьте соединение и версию координатора.'
+ }
+ $('decisionFilters').hidden=!decisionData
+ if(decisionData)renderDecisions()
+ else $('decisionRows').replaceChildren()
+}
 function tab(i){
+ if(tabs[i][1].includes('decisions'))loadDecisions()
  $('title').textContent=tabs[i][0]
  for(const el of $('nav').children)el.classList.toggle('active',+el.dataset.tab===i)
  for(const id of new Set(tabs.flatMap(t=>t[1]))){
@@ -425,6 +500,7 @@ async function update(action,data){
  return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live&&!n.central_paused?'good':'wait')+'">'+state+'</span></div>'+nodeNow(s,n,live)+'<div id="extra'+i+'"></div><div class="node-actions"><small>'+esc(n.stages.toUpperCase().split(',').join(' · ')||'Нет этапов')+'</small><button class="subtle" id="pause'+i+'">'+(n.central_paused?'Возобновить':'Пауза узла')+'</button></div><details data-node="'+esc(n.name)+'" '+(expanded.has(n.name)?'open':'')+'><summary>Этапы и загрузка</summary><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p>'+ghCalls(n.fleet?.gh_calls)+'<small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></details></article>'
  }).join('')||'Добавьте первый компьютер командой pool add.'
  overview(s)
+ if($('decisions').style.display!=='none')loadDecisions()
  s.nodes.forEach((n,i)=>$('pause'+i).onclick=()=>{
   if(n.central_paused||confirm('Приостановить '+n.name+' до ручного возобновления? Текущая задача завершится.'))update('node-pause',{node:n.name,paused:!n.central_paused})
  })
