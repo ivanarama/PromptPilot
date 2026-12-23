@@ -335,6 +335,46 @@ def test_finish_retry_after_lost_reply_does_not_touch_next_run(hub, monkeypatch)
         request(1, "finish", ticket=first, status="failed")
 
 
+def test_lease_recovers_after_transport_timeout_without_reassigning(hub):
+    from types import SimpleNamespace
+
+    server, _, request = hub
+    ticket = request(0, "claim", **offer())["ticket"]
+    params = dict(ticket=ticket, attempt=offer()["attempt"])
+    request(0, "bind", ticket=ticket, number=42, revision="a"*40)
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE runs SET seen=0")
+    db.close()
+    with pytest.raises(PermissionError):
+        request(1, "beat", **params)
+    assert not request(0, "beat", ticket=ticket, attempt="wrong")["ok"]
+    assert "wait" in request(1, "claim", **offer())
+
+    delays = []
+
+    def wait(delay):
+        delays.append(delay)
+        return len(delays) >= 3
+
+    def transport(action, **data):
+        if len(delays) == 1:
+            raise TimeoutError
+        return request(0, action, **data)
+
+    worker = SimpleNamespace(stop=SimpleNamespace(wait=wait), client=SimpleNamespace(call=transport),
+                             stage="fix", ticket=ticket, attempt_id=params["attempt"])
+    pool_worker.Attempt.beat(worker)
+    assert delays == [30, 5, 30]
+    status = request(None, "status")
+    run, = status["runs"]
+    assert run["seen"] >= status["now"] - pool.STALE
+    assert run["number"] == 42 and run["phase"] == "running"
+    assert request(1, "claim", **offer())["excluded"] == [42]
+    request(0, "finish", ticket=ticket, status="completed")
+    with pytest.raises(PermissionError):
+        request(0, "beat", **params)
+
+
 def test_lost_heartbeat_holds_after_restart(hub, tmp_path):
     server, nodes, request = hub
     first = request(0, "claim", **offer())
@@ -349,6 +389,8 @@ def test_lost_heartbeat_holds_after_restart(hub, tmp_path):
     for stage in ("fix", "merge"):
         request(None, "schedule", repo=REPO, stage=stage, cooldown=0, enabled=False)
     request(None, "resolve", id=1, confirmation="STOPPED 1")
+    with pytest.raises(PermissionError):
+        request(0, "beat", ticket=first["ticket"], attempt=offer()["attempt"])
     assert "wait" in request(1, "claim", **offer())
     with pytest.raises(PermissionError):
         request(0, "finish", ticket=first["ticket"], status="completed")

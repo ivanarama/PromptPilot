@@ -404,13 +404,14 @@ def acquire(task):
         staged = "tool_preflight" in costs
         if staged:
             params["cost"] = dict(costs["tool_preflight"])
-    reply = client.call("claim", **params, attempt=f"{task.id}@{task.started_at.isoformat()}",
+    attempt_id = f"{task.id}@{task.started_at.isoformat()}"
+    reply = client.call("claim", **params, attempt=attempt_id,
                         model=f"{task.model or task.provider} {task.effort or ''}".strip())
     if "ticket" not in reply:
         return None, reply.get("wait", "not admitted")
     if reply["exact"] and not (fix or review) or (fix and not reply["exact"]):
         raise RuntimeError("Unexpected pool assignment")
-    attempt = Attempt(client, reply, stage, fix)
+    attempt = Attempt(client, reply, stage, fix, attempt_id)
     attempt.staged = staged
     if client.config.get("adaptive_budget") is True:
         attempt.login = (profile.get("priority_control") or {}).get("trusted_account")
@@ -418,7 +419,8 @@ def acquire(task):
 
 
 class Attempt:
-    def __init__(self, client, reply, stage, fix):
+    def __init__(self, client, reply, stage, fix, attempt_id=None):
+        self.attempt_id = attempt_id
         self.client, self.stage, self.fix = client, stage, fix
         self.ticket = reply["ticket"]
         self.sharing = stage == "merge" and client.config.get("merge_watch") is True
@@ -432,13 +434,20 @@ class Attempt:
         threading.Thread(target=self.beat, daemon=True, name="pp-pool-lease").start()
 
     def beat(self):
-        while not self.stop.wait(30):
+        delay = 30
+        while not self.stop.wait(delay):
             try:
-                if not self.client.call("beat", ticket=self.ticket)["ok"]:
+                if not self.client.call("beat", ticket=self.ticket, attempt=self.attempt_id)["ok"]:
+                    print(f"Pool lease rejected ({self.stage})", flush=True)
                     return
-            except Exception:
-                # Keep retrying. A missed heartbeat cannot transfer ownership.
-                pass
+            except Exception as exc:
+                if delay == 30:
+                    print(f"Pool lease unavailable ({self.stage}, {type(exc).__name__})", flush=True)
+                delay = 5 if delay == 30 else min(20, delay * 2)
+            else:
+                if delay != 30:
+                    print(f"Pool lease restored ({self.stage})", flush=True)
+                delay = 30
 
     def confirm(self, task, route):
         if route.get("queue_id") != self.stage:
@@ -460,7 +469,7 @@ class Attempt:
                 return False
             return self.client.call("bind", ticket=self.ticket, number=number, revision=head)["ok"]
         if not self.fix:
-            return self.client.call("beat", ticket=self.ticket)["ok"]
+            return self.client.call("beat", ticket=self.ticket, attempt=self.attempt_id)["ok"]
         reservation = route.get("pipeline_target_reservation") or {}
         if (reservation.get("repository") != self.client.config["repository"]
                 or reservation.get("stage") not in ("fix-pr", "fix-issue")

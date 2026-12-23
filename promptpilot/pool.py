@@ -387,7 +387,12 @@ class Coordinator:
                         db.execute("""INSERT OR REPLACE INTO quota_retry(name,stage,retry)
                                       VALUES(?,?,?)""", (name, run["stage"], min(now+600, sample[0])))
                 return self.finish_receipt(db, run, now)
-            if run["seen"] < now - STALE:
+            # A disconnected run still owns its reservation. Only its authenticated
+            # heartbeat may refresh it, never a bind or a new claim.
+            if run["seen"] < now - STALE and not (
+                action == "beat" and data.get("attempt") == run["attempt"]
+                and run["phase"] in ("selecting", "running")
+            ):
                 return {"ok": False, "reason": "quarantine"}
             if action in ("merge-share", "merge-send", "merge-confirmed"):
                 require(run["stage"] == "merge" and run["phase"] == "running")
