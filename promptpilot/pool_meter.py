@@ -2,12 +2,23 @@
 import json
 import math
 import os
+import re
+from statistics import median
 from pathlib import Path
 
 
 QUIET_REFRESH = 1200
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS app_observation(
+ repo TEXT PRIMARY KEY, generation INTEGER, captured INTEGER, checked INTEGER, queues TEXT);
+CREATE TABLE IF NOT EXISTS pool_preview(
+ repo TEXT, stage TEXT, signature TEXT, captured INTEGER, items INTEGER,
+ PRIMARY KEY(repo,stage));
+CREATE TABLE IF NOT EXISTS merge_floor(run INTEGER PRIMARY KEY, amount INTEGER);
+CREATE TABLE IF NOT EXISTS admission_events(
+ at INTEGER, repo TEXT, node TEXT, stage TEXT, reason TEXT, available INTEGER, required INTEGER);
+CREATE INDEX IF NOT EXISTS admission_time ON admission_events(at);
 CREATE TABLE IF NOT EXISTS rest_meter(
  run INTEGER PRIMARY KEY, initial INTEGER NOT NULL, reset INTEGER,
  final INTEGER, spent INTEGER, overlapping INTEGER DEFAULT 0,
@@ -160,3 +171,68 @@ def adapt(policy, recommendation, now):
         cost["core"] = max(math.ceil(cost["core"]*.8), min(estimated, cost["core"]))
         selected["requested_cost"] = cost
     return selected
+
+
+def preview(mirror, stage, queries, now):
+    """Reproduce only the supported open-list filters for scheduling hints."""
+    if (not mirror or mirror.get("mode") != "app" or not 0 <= now-mirror["captured"] < 900
+            or mirror["generation"] != mirror["scanned"]):
+        return None
+    if stage == "tail":
+        history = mirror.get("merged_main")
+        if not history:
+            return None
+        return {number: [stamp] for stamp, number in history["events"]}
+    if not isinstance(queries, list) or not 1 <= len(queries) <= 8:
+        return None
+    items = {}
+    for query in queries:
+        if not isinstance(query, str) or len(query) > 512:
+            return None
+        terms = set(query.lower().split())
+        if "is:open" not in terms or len(terms & {"is:pr", "is:issue"}) != 1:
+            return None
+        labels = terms - {"is:open", "is:pr", "is:issue", "-is:draft"}
+        if not all(re.fullmatch("-?label:[a-z0-9_.-]+", t) for t in labels):
+            return None
+        for row in mirror["rows"].values():
+            if row["pr"] != ("is:pr" in terms):
+                continue
+            if "-is:draft" in terms and type(row.get("draft")) is not bool:
+                return None
+            if "-is:draft" in terms and row["draft"]:
+                continue
+            names = {v.lower() for v in row["labels"]}
+            if all((term.split(":")[1] in names) != term.startswith("-") for term in labels):
+                key = row["number"] if row["pr"] else -row["number"]
+                items[key] = [row.get(k) for k in ("updated", "head", "review", "ci", "merge_state",
+                                                    "draft", "comments")] + [sorted(names)]
+    return items
+
+
+def scan_cost(db, repo, stage, now, base, ceiling):
+    # The account delta can include unrelated reads. Bound its influence and
+    # ignore overlapping, failed and reset-straddling samples.
+    samples = [r[0] for r in db.execute("""SELECT m.spent FROM rest_meter m JOIN runs r ON r.id=m.run
+        WHERE r.repo=? AND r.stage=? AND r.started>=? AND m.spent>0 AND m.overlapping=0
+        AND r.status='completed' AND r.result='ГОТОВО' ORDER BY r.id DESC LIMIT 12""",
+        (repo, stage, now-30*86400))]
+    estimate = math.ceil(median(samples)) if len(samples) >= 5 else base
+    return max(base, min(ceiling, estimate))
+
+
+def metrics(db, now):
+    result = []
+    for repo, in db.execute("SELECT DISTINCT repo FROM queue"):
+        rows = db.execute("""SELECT r.stage,count(*),sum(r.result='ГОТОВО'),
+            sum(r.result LIKE 'Бюджет GitHub API%' OR r.result LIKE 'shared GitHub budget%'),
+            sum(CASE WHEN m.overlapping=0 THEN m.spent END),
+            count(CASE WHEN m.overlapping=0 THEN m.spent END)
+            FROM runs r LEFT JOIN rest_meter m ON r.id=m.run
+            WHERE r.repo=? AND r.finished>? GROUP BY r.stage""", (repo, now-86400))
+        stages = {k: dict(total=n, done=d or 0, budget=b or 0, delta=s, samples=c)
+                  for k, n, d, b, s, c in rows}
+        skips = [dict(r) for r in db.execute("""SELECT stage,reason,count(*) AS n,max(at) AS last
+            FROM admission_events WHERE repo=? AND at>? GROUP BY stage,reason""", (repo, now-86400))]
+        result.append(dict(repo=repo, stages=stages, skips=skips))
+    return result

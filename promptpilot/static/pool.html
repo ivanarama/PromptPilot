@@ -89,6 +89,7 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
  <table><thead><tr><th>PR</th><th>HEAD</th><th>CI</th><th>Ревью</th><th>Комментариев</th></tr></thead><tbody id="prRows"></tbody></table></details>
  <h3>Расход REST за последние 24 часа</h3>
  <p id="lastBalance"></p>
+ <div id="economy"></div>
  <table><thead><tr><th>Компьютер</th><th>Этап</th><th>Замеры</th><th>Расход за интервалы</th><th>Прогноз</th><th>Резерв P1</th></tr></thead><tbody id="apiRows"></tbody></table>
  <details><summary>Отдельные запуски</summary><table><thead><tr><th>Старт</th><th>Узел</th><th>Этап</th><th>Остаток до</th><th>После</th><th>Расход</th></tr></thead><tbody id="apiHistory"></tbody></table></details>
  <small>Расход по изменению общего остатка за время запуска. В него могут входить сторонние запросы. Пересечения и сбросы квоты исключены. Показаны последние 100 запусков.</small>
@@ -490,6 +491,15 @@ async function update(action,data){
  $('apiStatus').textContent=gh?'Обновлено '+time(gh.captured)+' · осталось '+(gh.remaining??'—')+' · PR '+gh.pulls.length+' · задач '+gh.issues+' · событий '+gh.events+' · ответов 304 '+gh.hits+(gh.generation!==gh.scanned?' · ожидает обновления':''):''
  $('prCache').hidden=!gh
  $('prRows').innerHTML=(gh?.pulls||[]).map(p=>'<tr><td><a href="https://github.com/'+esc(gh.repo)+'/pull/'+p.number+'">#'+p.number+'</a></td><td>'+esc((p.head||'—').slice(0,8))+'</td><td>'+esc(p.ci||'—')+'</td><td>'+esc(p.review||'—')+'</td><td>'+p.comments+'</td></tr>').join('')
+ const reasons={merge:'резерв MERGE',peer:'занято другим запуском',unchanged:'очередь без изменений',core:'лимит REST',search:'лимит поиска',graphql:'лимит GraphQL'}
+ $('economy').innerHTML=(s.economy||[]).filter(x=>visible(x)&&(Object.keys(x.stages).length||x.skips.length)).map(x=>{
+  const rows=Object.entries(x.stages), total=rows.reduce((a,[,v])=>a+v.total,0), denied=rows.reduce((a,[,v])=>a+v.budget,0)
+  return '<h3>'+esc(x.repo)+' · отложено из-за API '+(total?(100*denied/total).toFixed(1)+'%':'—')+'</h3>'+
+   '<table><thead><tr><th>Этап</th><th>Готово / всего</th><th>Отложено</th><th>Расход REST</th><th>Замеры</th></tr></thead><tbody>'+
+   rows.map(([k,v])=>'<tr><td>'+esc(k.toUpperCase())+'</td><td>'+v.done+' / '+v.total+'</td><td>'+v.budget+'</td><td>'+(v.delta??'—')+'</td><td>'+v.samples+'</td></tr>').join('')+'</tbody></table>'+
+   '<p>До запуска · '+(x.skips.map(v=>esc(v.stage.toUpperCase())+' — '+esc(reasons[v.reason]||v.reason)+' × '+v.n+' ('+time(v.last)+')').join(' · ')||'пропусков нет')+'</p>'+
+   '<small>Готово учитывает вердикт ГОТОВО. Расход отражает изменение общего остатка без пересечений и сбросов. В скобках время последнего пропуска.</small>'
+ }).join('')
  const groupsByStage=new Map(), probe=s.quota?.[0]
  let last=usage.find(u=>u.reset>s.now)
  if(probe&&(!last||probe.checked>(last.finished||last.started)))last={started:probe.checked,initial:probe.remaining,reset:probe.reset}
@@ -502,7 +512,9 @@ async function update(action,data){
  }
  $('apiHistory').innerHTML=usage.map(u=>'<tr><td>#'+u.run+' · '+time(u.started)+'</td><td>'+esc(u.node)+'</td><td>'+esc(u.stage.toUpperCase())+'</td><td>'+u.initial+'</td><td>'+(u.final??'—')+'</td><td>'+(u.overlapping?'Пересечение':u.spent??(u.finished?'Нет замера':'В работе'))+'</td></tr>').join('')
  $('apiRows').innerHTML=Array.from(groupsByStage.values(),g=>'<tr><td>'+esc(g.u.node)+'</td><td>'+esc(g.u.stage.toUpperCase())+'</td><td>'+g.count+'</td><td>'+(g.count?g.total:'—')+'</td><td>'+(g.u.estimate??'—')+'</td><td>'+g.u.retention+'%</td></tr>').join('')
- $('observations').innerHTML=(s.observations||[]).map(o=>{
+ const appRows=(s.app_observations||[]).filter(o=>visible(o)&&o.repo===gh?.repo&&gh.generation===gh.scanned&&o.generation===gh.generation&&s.now-o.captured<900)
+ $('observations').innerHTML=appRows.map(o=>'<section><h2>Предварительный отбор GitHub App · '+esc(o.repo)+'</h2><b>'+
+  Object.entries(JSON.parse(o.queues)).map(([k,v])=>esc(k.toUpperCase())+' '+Number(v)).join(' · ')+'</b><p>Открытые задачи и PR · '+time(o.captured)+'</p></section>').join('')+(s.observations||[]).filter(visible).map(o=>{
  const age=s.now-o.captured, counts=Object.entries(JSON.parse(o.queues)).map(([k,v])=>esc(k.toUpperCase())+' '+esc(v)).join(' · ')
  const stamp=o.captured?esc(o.producer)+' · '+time(o.captured)+(age>=300?' · устарело':''):'Ожидание первого снимка'
  return '<section><h2>Общая очередь · '+esc(o.repo)+'</h2><b>'+counts+'</b><p>'+stamp+'</p><small>Снимков '+o.scans+' · пропущено фоновых опросов '+o.skips+(o.expires>s.now?' · обновляет '+esc(o.owner):'')+'</small></section>'

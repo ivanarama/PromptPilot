@@ -252,6 +252,7 @@ def announce(stop):
                 rows = db.list_series()
                 models = {s.get("model") for s in rows if s.get("model")}
                 ready = {}
+                filters = {}
                 watch = None
                 schedule = {}
                 disk = disk_snapshot()
@@ -274,6 +275,9 @@ def announce(stop):
                             sample = disk_snapshot(task.working_dir)
                             disk["disk_mib"] = min(disk["disk_mib"], sample["disk_mib"])
                         ready[match[2]["id"]] = row["id"]
+                        if client.config.get("adaptive_budget") is True and not filters:
+                            filters = {q["id"]: q.get("queries", []) for q in match[1].get("queues", [])
+                                       if q["id"] in STAGES}
                         if match[2]["id"] == "merge" and client.config.get("merge_watch") is True:
                             watch = match[2]
                 info = fleet_snapshot(client.config)
@@ -289,7 +293,7 @@ def announce(stop):
                         info.get("balance") and any(info.get(k, [0])[0] >= 90 for k in ("300", "10080"))):
                     ready.clear()
                     watch = None
-                reply = client.call("hello", fleet=info, models=", ".join(sorted(models))[:500],
+                reply = client.call("hello", filters=filters, fleet=info, models=", ".join(sorted(models))[:500],
                                     available=list(ready), paused=db.is_paused(), merge_watch=bool(watch))
                 target = reply.get("profile")
                 if target and target != info.get("active") and target in info.get("profiles", {}):
@@ -387,6 +391,8 @@ def acquire(task):
     review = stage == "review" and client.config.get("signed_review") is True and review_tool(queue)
     if review:
         params["signed_review"] = True
+    if client.config.get("adaptive_budget") is True:
+        params["filters"] = queue.get("queries", [])
     check = client.call("check", **params)
     if not check.get("ok"):
         return None, check.get("wait", "not admitted")
@@ -404,6 +410,12 @@ def acquire(task):
         staged = "tool_preflight" in costs
         if staged:
             params["cost"] = dict(costs["tool_preflight"])
+    if "filters" in params:
+        policy = pi._github_budget_policy(profile)
+        costs = policy["costs"]
+        params["merge_core"] = (policy.get("priority_one_headroom") or {}).get("core", 0)
+        params["ceiling"] = max(row["core"] for row in costs.values())
+        params["execution_core"] = costs.get("tool", params["cost"])["core"] if staged else params["cost"]["core"]
     attempt_id = f"{task.id}@{task.started_at.isoformat()}"
     reply = client.call("claim", **params, attempt=attempt_id,
                         model=f"{task.model or task.provider} {task.effort or ''}".strip())

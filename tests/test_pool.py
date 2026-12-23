@@ -1255,3 +1255,109 @@ def test_flow_budget_retry_does_not_cross_nodes(hub):
     req(0, "finish", ticket=ticket, status="pending", result="Бюджет GitHub API · повтор позже")
     assert "budget" in req(0, "check", **offer())["wait"]
     assert req(1, "check", **offer())["ok"]
+
+
+def app_mirror(now):
+    return dict(repo=REPO, mode="app", generation=3, scanned=3, captured=now, last_event=now-60,
+                rows={"9": dict(number=9, pr=True, draft=False, labels=["Ship"], comments=1, head="a"*40),
+                      "2": dict(number=2, pr=False, labels=["ready-fix"], comments=0)})
+
+
+def test_app_discovery_and_safe_fallback():
+    now = int(time.time())
+    mirror = app_mirror(now)
+    preview = pool.pool_meter.preview
+    filters = ["is:open is:pr -is:draft label:ship -label:hold"]
+    assert list(preview(mirror, "merge", filters, now)) == [9]
+    assert list(preview(mirror, "fix", ["is:issue is:open label:ready-fix"], now)) == [-2]
+    assert preview(mirror, "fix", ["is:issue is:open author:me"], now) is None
+    assert preview(mirror, "merge", filters, now+900) is None
+    assert preview(dict(mirror, generation=4), "merge", filters, now) is None
+    assert preview(dict(mirror, mode="public"), "merge", filters, now) is None
+    mirror["merged_main"] = {"events": [[now, 42]]}
+    assert list(preview(mirror, "tail", [], now)) == [42]
+
+
+def adaptive(stage="fix"):
+    return dict(offer(stage, stage == "fix"), filters=["is:open is:pr label:ship"], execution_core=12,
+                ceiling=16, merge_core=10, core_reset=int(time.time())+900)
+
+
+def test_early_budget_and_merge_floor(hub):
+    _, _, req = hub
+    assert "budget" in req(0, "claim", **dict(adaptive(), remaining=vector(26)))["wait"]
+    assert req(None, "status")["economy"][0]["skips"][0]["reason"] == "merge"
+    ticket = req(0, "claim", **dict(adaptive("merge"), remaining=vector(15)))["ticket"]
+    req(0, "finish", ticket=ticket, status="completed", result="ГОТОВО")
+    ticket = req(1, "claim", **adaptive())["ticket"]
+    assert "wait" in req(1, "resize", ticket=ticket, cost=vector(12), reserve=vector(5), remaining=vector(26))
+    assert req(1, "resize", ticket=ticket, cost=vector(12), reserve=vector(5), remaining=vector(27))["ok"]
+    assert req(None, "status")["economy"][0]["stages"]["merge"]["done"] == 1
+
+
+def test_unchanged_queue_expires_and_webhook_wakes(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    mirror = app_mirror(now)
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    ticket = req(0, "claim", **adaptive())["ticket"]
+    req(0, "finish", ticket=ticket, status="completed", result="ПУСТО")
+    assert req(0, "check", **adaptive())["wait"] == "recent empty queue"
+    mirror["rows"]["9"]["head"] = "b"*40
+    assert req(0, "check", **adaptive())["ok"]
+    mirror["rows"]["9"]["head"] = "a"*40
+    mirror["generation"] += 1
+    assert req(0, "check", **adaptive())["ok"]
+    mirror["scanned"] += 1
+    mirror["last_event"] = now
+    assert req(0, "check", **adaptive())["ok"]
+    mirror["last_event"] = now-60
+    monkeypatch.setattr(pool.time, "time", lambda: now+1300)
+    mirror["captured"] = now+1300
+    assert req(0, "check", **adaptive())["ok"]
+
+
+def test_app_refresh_replaces_only_background_reads(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    mirror = app_mirror(now)
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    ticket = req(0, "observe")["ticket"]
+    req(0, "publish", ticket=ticket, queues={"fix": 3}, captured=now-100)
+    req(0, "hello", filters={"fix": ["is:issue is:open label:ready-fix"], "tail": []})
+    status = req(None, "status")
+    assert json.loads(status["app_observations"][0]["queues"]) == {"fix": 1}
+    assert json.loads(status["observations"][0]["queues"]) == {"fix": 3}
+    assert req(0, "observe") == {"wait": 60}
+    mirror["generation"] += 1
+    assert "ticket" in req(0, "observe")
+
+
+def test_forecast_bounds_and_peer_exclusion(hub, monkeypatch):
+    server, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    reset = adaptive()["core_reset"]
+    for _ in range(5):
+        now += 10
+        ticket = req(0, "claim", **dict(adaptive(), core_reset=reset, remaining=vector(100)))["ticket"]
+        req(0, "finish", ticket=ticket, status="completed", result="ГОТОВО",
+            core_end=dict(remaining=50, reset=reset))
+    with sqlite3.connect(server.db) as db:
+        assert pool.pool_meter.scan_cost(db, REPO, "fix", int(time.time()), 12, 16) == 16
+        db.execute("UPDATE rest_meter SET overlapping=1 WHERE run=1")
+        assert pool.pool_meter.scan_cost(db, REPO, "fix", int(time.time()), 12, 16) == 12
+    db.close()
+
+
+def test_partial_nodes_share_only_same_app_scan(hub, monkeypatch):
+    _, _, req = hub
+    mirror = app_mirror(int(time.time()))
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    req(0, "hello", filters={"fix": ["is:issue is:open label:ready-fix"]})
+    other = {"merge": ["is:open is:pr label:ship"]}
+    req(1, "hello", filters=other)
+    assert json.loads(req(None, "status")["app_observations"][0]["queues"]) == {"merge": 1, "fix": 1}
+    mirror["captured"] -= 1
+    req(1, "hello", filters=other)
+    assert json.loads(req(None, "status")["app_observations"][0]["queues"]) == {"merge": 1}
