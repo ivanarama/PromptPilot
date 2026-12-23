@@ -166,6 +166,8 @@ def fleet_info(raw, now):
     free, floor = raw.get("disk_mib"), raw.get("disk_floor")
     if type(free) is int and -1 <= free < 2**50 and type(floor) is int and 0 < floor < 2**40:
         disk = {"disk_mib": free, "disk_floor": floor}
+    if raw.get("merge_git") in ("ok", "unsupported", "config"):
+        disk["merge_git"] = raw["merge_git"]
     meter = raw.get("gh_calls")
     if isinstance(meter, dict):
         disk["gh_calls"] = {k: v for k, v in meter.items() if k in ("graphql", "quota", "rest", "other")

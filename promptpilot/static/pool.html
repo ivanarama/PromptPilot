@@ -272,6 +272,8 @@ function overview(s){
   const profiles=Object.keys(f.profiles||{})
   box.innerHTML=(r?'<p>В работе '+Math.floor((s.now-r.started)/60)+' мин · '+esc(r.model)+'</p>':'')+
    '<p><small>'+esc(n.repo)+' · '+(n.seen?Math.max(0,Math.floor((s.now-n.seen)/60))+' мин назад':'нет связи')+'</small></p>'+
+   (f.merge_git==='unsupported'?'<p class="bad">MERGE недоступен · нужен Git 2.38+ с merge-tree --write-tree. Проверьте PP_GIT_BIN.</p>':'')+
+   (f.merge_git==='config'?'<p class="bad">MERGE недоступен · проверьте файл конфигурации этапа.</p>':'')+
    (f.disk_floor?'<p class="'+(f.disk_mib<f.disk_floor?'bad':'')+'"><b>Диск · '+
     (f.disk_mib<0?'нет замера':(f.disk_mib/1024).toFixed(1)+' ГиБ свободно')+'</b>'+
     (f.disk_mib<f.disk_floor?' · FIX, REVIEW и MERGE ждут '+f.disk_floor/1024+' ГиБ':'')+'</p>':'')+

@@ -997,6 +997,33 @@ def test_disk_floor_blocks_before_budget_or_claim(monkeypatch, stage):
     assert pool_worker.disk_snapshot()["disk_mib"] == 5120
 
 
+def test_merge_git_gate_uses_project_binary_before_claim(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from promptpilot import base_sync_carry as carry
+    queue = {"id": "merge", "execution": {"merge_confirmation": "bounded-v1",
+             "command": ["{python}", "-m", "promptpilot.project_pipeline",
+                         "--config", "pipeline.json", "next", "merge"]}}
+    task = SimpleNamespace(working_dir=str(tmp_path))
+    monkeypatch.setattr(pool_worker.Client, "local", lambda: SimpleNamespace(config={"repository": REPO}))
+    monkeypatch.setattr(pi, "_matching_queue", lambda _: ("test", {"repository": REPO}, queue))
+    monkeypatch.setattr(pool_worker, "disk_snapshot", lambda _: dict(disk_mib=6000, disk_floor=5120))
+    assert pool_worker.merge_git_status(queue, task) == "config"
+    (tmp_path / "pipeline.json").write_text('{"repository":"a/b","trusted_account":"a",'
+                                          '"health_command":["check"],"git_bin":"pinned"}')
+    def probe(config, *args, **kwargs):
+        assert carry.git_bin(config) == "pinned"
+        return 0, "git version 2.37.1 (Apple Git)" if args[0] == "--version" else "usage: merge-tree"
+    monkeypatch.setattr(carry, "_git", probe)
+    attempt, reason = pool_worker.acquire(task)
+    assert attempt is None and "--write-tree" in reason
+    assert pool_worker.merge_git_status(dict(queue, id="fix"), task) is None
+    assert pool_worker.merge_git_status({"id": "merge"}, task) is None
+    monkeypatch.setattr(carry, "_git", lambda *a, **kw: (0, "git version 2.56.1 --write-tree"))
+    assert pool_worker.merge_git_status(queue, task) == "ok"
+    assert pool.fleet_info({"merge_git": "unsupported"}, 0)["merge_git"] == "unsupported"
+    assert "merge_git" not in pool.fleet_info({"merge_git": "private path"}, 0)
+
+
 def test_unreadable_disk_does_not_hide_heartbeat(monkeypatch):
     import shutil
     def failed(path):

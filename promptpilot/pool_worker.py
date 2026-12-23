@@ -251,6 +251,25 @@ def sample_idle(client, login, requested):
         print(f"Pool idle measurement unavailable ({type(exc).__name__})", flush=True)
 
 
+def merge_git_status(queue, task):
+    """Probe the same binary as merge_done_proof, without touching GitHub."""
+    execution = queue.get("execution") or {}
+    if queue["id"] != "merge" or execution.get("merge_confirmation") != "bounded-v1":
+        return None
+    from . import base_sync_carry as carry, pipeline_insights as pi, project_pipeline as pp
+    try:
+        command = pi._tool_command(execution, "merge") or []
+        path = Path(getattr(task, "working_dir", None) or ".") / command[command.index("--config")+1]
+        config = pp.load_config(str(path))
+    except (OSError, ValueError, IndexError, TypeError, pp.PipelineError):
+        return "config"
+    try:
+        carry.ensure_tree_proof_possible(dict(config, base_sync_timeout_seconds=5))
+    except (carry._Refused, pp.PipelineError):
+        return "unsupported"
+    return "ok"
+
+
 def announce(stop):
     from . import db, pipeline_insights as pi
     client = Client.local()
@@ -266,6 +285,7 @@ def announce(stop):
                 idle_login = None
                 watch = None
                 schedule = {}
+                git_status = None
                 disk = disk_snapshot()
                 # Remain online for ordinary scheduled claims, without volunteering
                 # for early dispatch, refill or CI probes on a limited account.
@@ -276,6 +296,10 @@ def announce(stop):
                     match = pi._matching_queue(task) if task else None
                     if (match and match[1]["repository"].lower() == client.config["repository"]
                             and match[2]["id"] in STAGES):
+                        if match[2]["id"] == "merge":
+                            git_status = merge_git_status(match[2], task)
+                            if git_status in ("config", "unsupported"):
+                                continue
                         deadlines = [int(t.timestamp()) for t in (getattr(task, "scheduled_at", None),
                                                                    getattr(task, "next_run_at", None)) if t]
                         if deadlines:
@@ -294,6 +318,8 @@ def announce(stop):
                             watch = match[2]
                 info = fleet_snapshot(client.config)
                 info.update(disk)
+                if git_status:
+                    info["merge_git"] = git_status
                 from .gh_meter import recent, window
                 info["gh_calls"] = recent()
                 info["schedule"] = schedule
@@ -395,6 +421,11 @@ def acquire(task):
         if disk["disk_mib"] < disk["disk_floor"]:
             space = str(disk["disk_mib"])+" MiB" if disk["disk_mib"] >= 0 else "unknown"
             return None, f"disk space {space}, need {disk['disk_floor']} MiB"
+    git_status = merge_git_status(queue, task)
+    if git_status == "config":
+        return None, "MERGE configuration unavailable"
+    if git_status == "unsupported":
+        return None, "MERGE requires git merge-tree --write-tree (Git 2.38+ or PP_GIT_BIN)"
     provider = load_providers().get(task.provider or DEFAULT_CLI, {})
     if (stage not in STAGES or task.machine or task.detached or task.worktree or task.herdr_target
             or provider.get("executor") == "herdr"
