@@ -1435,6 +1435,29 @@ def test_app_ci_hint_is_short_lived_and_never_a_positive_gate(hub, monkeypatch):
     assert pending()
 
 
+@pytest.mark.parametrize("integration,auto,status,result,expected", [
+    (True, True, "completed", "ГОТОВО", ["merge"]),
+    (False, True, "completed", "ГОТОВО", []),
+    (True, False, "completed", "ГОТОВО", []),
+    (True, True, "failed", "ГОТОВО", []),
+    (True, True, "completed", "НУЖЕН ЧЕЛОВЕК", []),
+])
+def test_integration_handoff_waits_for_parallel_fix(hub, integration, auto, status, result, expected):
+    _, _, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    req(None, "idle-dispatch", repo=REPO, enabled=auto)
+    review = req(1, "claim", **offer("review", False), signed_review=True)["ticket"]
+    req(1, "bind", ticket=review, integration=integration, number=42, revision="a"*40)
+    fix = req(0, "claim", **offer())["ticket"]
+    req(0, "bind", ticket=fix, number=43, revision="b"*40)
+    req(1, "finish", ticket=review, status=status, result=result)
+    assert req(2, "hello", available=["merge"])["wake"] == []
+    req(0, "finish", ticket=fix, status="completed", result="УЖЕ СДЕЛАНО")
+    assert req(2, "hello", available=["merge"])["wake"] == expected
+    assert req(0, "hello", available=["merge"])["wake"] == []
+
+
 def test_bound_integration_only_allows_another_fix(hub, tmp_path, monkeypatch):
     from types import SimpleNamespace
     from promptpilot import fallback_handoff as fh

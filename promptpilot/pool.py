@@ -414,6 +414,12 @@ class Coordinator:
                         db.execute("""INSERT OR IGNORE INTO requests(repo,stage,queued)
                                       SELECT repo,stage,? FROM queue JOIN review_wake USING(repo)
                                       WHERE repo=? AND stage='review' AND enabled""", (now, run["repo"]))
+                if (run["stage"] == "review" and status == "completed" and result == "ГОТОВО"
+                        and db.execute("SELECT 1 FROM bound_integration WHERE run=?", (rid,)).fetchone()
+                        and db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (run["repo"],)).fetchone()):
+                    # Remember the handoff even while another node is finishing FIX.
+                    # A wake requests normal MERGE election, never approval of a PR.
+                    self.wake_stage(db, run["repo"], "merge", now)
                 if status == "pending" and result.startswith("Бюджет GitHub API"):
                     # Avoid repeating a full scan on this node after the execution
                     # gate declined. Keep other nodes and all hard reserves intact.
