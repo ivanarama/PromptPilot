@@ -1086,7 +1086,7 @@ def _effective_timeout(task):
     return None if TASK_TIMEOUT == 0 else TASK_TIMEOUT
 
 
-def _recur_after_run(task):
+def _recur_after_run(task, *, fix_cooldown_until=None):
     """Продлить расписание после завершившегося прогона — успешного или нет.
 
     Раньше следующее вхождение создавалось только на успешном пути, и первое же
@@ -1112,6 +1112,10 @@ def _recur_after_run(task):
         return
     _maybe_recur(fresh, failed=fresh.status.value == "failed")
     if fresh.series_id:
+        # The repeat guard inside _maybe_recur can create a pause for this very
+        # occurrence. Only acknowledge a still-live exact FIX exclusion afterwards.
+        if fix_cooldown_until and fix_cooldown_until > time.time():
+            db.resume_resolved_pipeline_blocker(fresh.series_id, fresh.id)
         db.consume_pipeline_series_wake(fresh.series_id)
 
 
@@ -2453,9 +2457,10 @@ def execute_task(task, admission_complete=None):
         # task's reservation; a hard process crash is recovered by the lease
         # TTL in the database.
         provider_stopped = _close_registered_provider_tree(task.id)
+        fix_cooldown_until = None
         if pool_attempt is not None:
             try:
-                pool_attempt.close(task, provider_stopped)
+                fix_cooldown_until = pool_attempt.close(task, provider_stopped)
             except Exception as exc:
                 print(f"Pool completion needs reconciliation ({type(exc).__name__})", flush=True)
         if not provider_stopped:
@@ -2471,7 +2476,10 @@ def execute_task(task, admission_complete=None):
                 flush=True,
             )
         try:
-            _recur_after_run(task)
+            if fix_cooldown_until:
+                _recur_after_run(task, fix_cooldown_until=fix_cooldown_until)
+            else:
+                _recur_after_run(task)
         except Exception as exc:
             print(f"  !! не смог продлить расписание #{task.id}: {exc}", flush=True)
         try:
