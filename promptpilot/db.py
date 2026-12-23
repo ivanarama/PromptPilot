@@ -379,6 +379,17 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     UNIQUE(round_id, role, attempt_no)
 );
 
+CREATE TABLE IF NOT EXISTS workorder_role_attempts (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
+);
+
+CREATE TABLE IF NOT EXISTS workorder_codex_threads (
+    workflow_id TEXT PRIMARY KEY REFERENCES workflows(id),
+    thread_id TEXT NOT NULL UNIQUE,
+    provider_sha256 TEXT NOT NULL,
+    last_task_id INTEGER NOT NULL REFERENCES tasks(id)
+);
+
 CREATE TABLE IF NOT EXISTS workflow_findings (
     id TEXT PRIMARY KEY,
     workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE RESTRICT,
@@ -5427,7 +5438,8 @@ def get_pipeline_refresh_status(profile_id: str, *, strict: bool = False) -> Opt
 def touch_worker_heartbeat(pid: int, now: Optional[datetime] = None):
     """Publish a portable worker liveness signal for the server and dashboards."""
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    payload = {"pid": int(pid), "heartbeat_at": stamp.isoformat(), "stopped": False}
+    payload = {"pid": int(pid), "heartbeat_at": stamp.isoformat(), "stopped": False,
+               "execution_policies": ["internal_codex_v1"]}
     set_setting("worker_runtime", json.dumps(payload, separators=(",", ":")))
 
 
@@ -5458,6 +5470,8 @@ def worker_runtime_status(now: Optional[datetime] = None,
             "heartbeat_at": heartbeat.isoformat() if heartbeat else None,
             "age_seconds": age, "pid": payload.get("pid"),
             "paused": is_paused(),
+            **({"execution_policies": ["internal_codex_v1"]} if online
+               and payload.get("execution_policies") == ["internal_codex_v1"] else {}),
         }
     except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
         return {

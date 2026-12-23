@@ -416,6 +416,9 @@ class WorkorderGuardConfig(BaseModel):
     run_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
     worker_key: str = Field(min_length=1, max_length=200)
     lease_token: str = Field(min_length=1, max_length=4096)
+    # Optional execution policy advertised to the website (GET .../capabilities).
+    execution_policy: Optional[str] = Field(
+        default=None, max_length=64, pattern=r"^[a-z0-9][a-z0-9_]*$")
 
     @field_validator("worker_key", "lease_token")
     @classmethod
