@@ -1137,3 +1137,32 @@ def test_fix_resize_without_valid_reset_does_not_suppress_scan(hub):
                          reserve=vector(5), remaining=vector(30))
     req(0, "finish", ticket=ticket, status="pending")
     assert req(0, "check", **offer())["ok"]
+
+
+@pytest.mark.parametrize("next_revision", ["a", "b"])
+def test_pool_fix_cooldown_follows_revision_across_nodes(hub, next_revision, monkeypatch):
+    _, _, request = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    for who, revision in enumerate(("a", next_revision)):
+        claim = request(who, "claim", **offer())
+        assert not claim["excluded"]
+        ticket = claim["ticket"]
+        request(who, "bind", ticket=ticket, number=72, revision=revision*40)
+        end = dict(ticket=ticket, status="completed", result="НУЖЕН ЧЕЛОВЕК")
+        receipt = request(who, "finish", **end)
+        assert receipt == request(who, "finish", **end)
+    if next_revision == "b":
+        assert receipt == {"ok": True}
+        return
+    assert receipt["fix_cooldown"]["number"] == 72
+    assert request(None, "status")["fix_cooldowns"] == [receipt["fix_cooldown"]]
+    assert "wait" in request(2, "claim", **offer(exact=False))
+    other = request(2, "claim", **offer())
+    assert other["excluded"] == [72]
+    with pytest.raises(ValueError):
+        request(2, "bind", ticket=other["ticket"], number=72, revision="a"*40)
+    request(2, "bind", ticket=other["ticket"], number=73, revision="a"*40)
+    request(2, "finish", ticket=other["ticket"], status="completed", result="ГОТОВО")
+    now += 14400
+    assert not request(0, "claim", **offer())["excluded"]

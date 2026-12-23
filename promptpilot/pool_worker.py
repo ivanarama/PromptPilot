@@ -493,7 +493,11 @@ class Attempt:
                     sample = {key: live[key] for key in ("remaining", "reset")}
                 except Exception:
                     pass
-            deliver_finish(self.client, self.ticket, latest.status.value, result_summary(latest), sample)
+            receipt = deliver_finish(self.client, self.ticket, latest.status.value, result_summary(latest), sample)
+            cooldown = (receipt or {}).get("fix_cooldown")
+            if (self.fix and cooldown and cooldown["repo"] == self.client.config["repository"]
+                    and cooldown["until"] > time.time() and latest.series_id):
+                return cooldown["until"]
 
 
 def deliver_finish(client, ticket, status, result, sample=None):
