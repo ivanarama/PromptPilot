@@ -227,6 +227,13 @@ class Coordinator:
             if not node or node["name"] != data.get("node") or node["repo"] != data.get("repository"):
                 raise PermissionError
             name = node["name"]
+            if action == "sample-core":
+                slot = db.execute("SELECT * FROM sample_slot WHERE repo=?", (node["repo"],)).fetchone()
+                require(slot and slot["node"] == name and slot["requested"] == data["requested"]
+                        and 0 <= now-slot["requested"] < 90)
+                if not db.execute("SELECT 1 FROM runs WHERE finished IS NULL").fetchone():
+                    pool_meter.balance(db, node["repo"], name, now, "idle", data["sample"])
+                return {"ok": True}
             if action == "cached-pr":
                 number = data["number"]
                 require(type(number) is int and number > 0)
@@ -234,6 +241,17 @@ class Coordinator:
                 row = cached and cached["rows"].get(str(number))
                 if not row or not row["pr"] or cached["generation"] != cached["scanned"]:
                     return {"item": None}
+                if "pending_head" in data:
+                    # A rollup can include optional checks. Allow one negative
+                    # hint per head per ten minutes. Never infer success.
+                    if (cached.get("mode") != "app" or not 0 <= now-cached["captured"] <= 120
+                            or row.get("ci") not in ("PENDING", "EXPECTED")
+                            or not row.get("head") or row["head"] != data["pending_head"]):
+                        return {"wait": False}
+                    db.execute("DELETE FROM ci_delay WHERE at<=?", (now-600,))
+                    inserted = db.execute("INSERT OR IGNORE INTO ci_delay VALUES(?,?,?,?)",
+                                          (node["repo"], number, row["head"], now)).rowcount
+                    return {"wait": bool(inserted)}
                 return {"captured": cached["captured"], "item": {
                     k: row.get(k) for k in ("number", "head", "comments", "ci", "review", "updated")}}
             if action == "intake":
@@ -270,6 +288,7 @@ class Coordinator:
                 require(isinstance(models, str) and len(models) <= 500)
                 db.execute("UPDATE nodes SET seen=?,models=?,state=? WHERE name=?",
                            (now, models, "paused" if data.get("paused") else "online", name))
+                pool_meter.activity(db, name, now, data.get("activity"))
                 info = fleet_info(data.get("fleet", {}), now)
                 db.execute("INSERT INTO fleet(name,info) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET info=excluded.info",
                            (name, json.dumps(info)))
@@ -307,6 +326,14 @@ class Coordinator:
                             and db.execute("SELECT 1 FROM refill WHERE repo=?", (node["repo"],)).fetchone()):
                         self.refill(db, node, now, wake)
                 reply = {"stages": assigned, "wake": wake}
+                if (data.get("idle_meter") is True and enabled and not data.get("paused") and not wake
+                        and not db.execute("SELECT 1 FROM runs WHERE finished IS NULL").fetchone()
+                        and not db.execute("""SELECT 1 FROM core_observation WHERE repo=? AND
+                            (at>? OR (remaining=0 AND reset>?))""", (node["repo"], now-300, now)).fetchone()
+                        and not db.execute("SELECT 1 FROM sample_slot WHERE repo=? AND requested>?",
+                                           (node["repo"], now-300)).fetchone()):
+                    db.execute("INSERT OR REPLACE INTO sample_slot VALUES(?,?,?)", (node["repo"], name, now))
+                    reply["sample_at"] = now
                 if target in info["profiles"] and not db.execute(
                         "SELECT 1 FROM runs WHERE node=? AND finished IS NULL", (name,)).fetchone():
                     reply["profile"] = target
@@ -370,6 +397,7 @@ class Coordinator:
                 return pool_meter.recommendation(db, run, now)
             if action == "finish":
                 pool_meter.finish(db, run, now, data.get("core_end"))
+                pool_meter.balance(db, run["repo"], name, now, "finish", data.get("core_end"))
                 status, result = data["status"], data.get("result", "")
                 require(status in ("completed", "failed", "cancelled", "pending", "rate_limited")
                         and isinstance(result, str) and len(result) <= 160)
@@ -427,6 +455,12 @@ class Coordinator:
                         return {"ok": False}
                     db.execute("UPDATE runs SET phase='running',exact=0,seen=? WHERE id=?", (now, rid))
                     return {"ok": True}
+                if data.get("integration") is True:
+                    require(run["stage"] == "review")
+                    if db.execute("""SELECT 1 FROM runs WHERE repo=? AND id<>? AND finished IS NULL
+                                     AND stage<>'fix'""", (run["repo"], rid)).fetchone():
+                        return {"ok": False}
+                    db.execute("INSERT INTO bound_integration VALUES(?)", (rid,))
                 number, revision = data["number"], data["revision"]
                 require(type(number) is int and 0 < number < 2**63 and
                         re.fullmatch(r"[a-f0-9]{40}([a-f0-9]{24})?", revision))
@@ -732,6 +766,10 @@ class Coordinator:
         peers = [r for r in busy if r["repo"] == repo]
         if any(r["node"] == node["name"] for r in busy):
             return {"wait": "node busy"}
+        integration = bool(peers and db.execute("SELECT 1 FROM bound_integration WHERE run=?",
+                                                (peers[0]["id"],)).fetchone())
+        if integration and stage != "fix":
+            return {"wait": "repository busy"}
         # A scheduled FIX can race a queued MERGE even without a refill
         # notification. Preserve one parallel slot only for FIX work that
         # already started before the request. Never preempt a running task.
@@ -747,7 +785,7 @@ class Coordinator:
                 AND NOT EXISTS (SELECT 1 FROM requests f WHERE f.repo=r.repo
                                 AND f.stage='fix' AND f.queued<r.queued)""",
                 (repo, now, now-STALE, now)).fetchone()
-            if waiting and (not peers or waiting["queued"] <= peers[0]["started"]):
+            if waiting and not integration and (not peers or waiting["queued"] <= peers[0]["started"]):
                 return {"wait": "queued MERGE has priority"}
         if peers:
             # A whole-stage skill can touch any item. Only bound FIX and signed REVIEW work may overlap.
@@ -804,6 +842,7 @@ class Coordinator:
         # unexpired denials. A fresh claim replaces only its own hint.
         db.execute("DELETE FROM quota_retry WHERE retry<=? OR (name=? AND stage=?)",
                    (now, node["name"], stage))
+        pool_meter.balance(db, repo, node["name"], now, "claim", data.get("core_start"))
         margin = 0
         if "filters" in data:
             db.execute("DELETE FROM admission_events WHERE at<?", (now-86400,))
@@ -1102,7 +1141,7 @@ def exchange():
     """One node message on SSH stdin. No administrative actions or arbitrary destinations."""
     request = json.loads(sys.stdin.buffer.readline(16385))
     action = request["action"]
-    require(action in ("intake", "resize", "cached-pr", "forecast", "catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
+    require(action in ("sample-core", "intake", "resize", "cached-pr", "forecast", "catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
                        "merge-ci", "merge-share", "merge-send", "merge-confirmed"))
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}", request["token"]))
     with closing(http.client.HTTPConnection("127.0.0.1", 8741, timeout=8)) as connection:

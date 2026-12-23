@@ -1361,3 +1361,97 @@ def test_partial_nodes_share_only_same_app_scan(hub, monkeypatch):
     mirror["captured"] -= 1
     req(1, "hello", filters=other)
     assert json.loads(req(None, "status")["app_observations"][0]["queues"]) == {"merge": 1}
+
+
+def test_idle_samples_separate_window_and_count_replays_once(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    activity = [[now//60, {"graphql": 4, "rest": 5}]]
+    for _ in range(2):
+        req(0, "hello", activity=activity)
+    reset = now+1800
+    first = req(0, "claim", **offer(), core_start=dict(remaining=120, reset=reset))
+    now += 15
+    req(0, "finish", ticket=first["ticket"], status="completed", core_end=dict(remaining=90, reset=reset))
+    now += 10
+    second = req(1, "claim", **offer(), core_start=dict(remaining=70, reset=reset))
+    req(1, "finish", ticket=second["ticket"], status="completed")
+    now += 5
+    req(0, "claim", **offer(), core_start=dict(remaining=60, reset=reset+60))
+    h = req(None, "status")["economy"][0]["history"]
+    assert h["calls"]["first"]["rest"] == 5
+    assert sum(h["busy"]["first"]) == 15
+    assert h["idle_delta"] == 20
+    assert sum(v or 0 for v in h["spend"]) == 50
+
+
+def test_app_ci_hint_is_short_lived_and_never_a_positive_gate(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    mirror = app_mirror(now)
+    mirror["rows"]["9"]["ci"] = "PENDING"
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+
+    def pending(sha="a"*40):
+        return req(0, "cached-pr", number=9, pending_head=sha).get("wait")
+
+    assert not pending("b"*40)
+    assert pending()
+    assert not pending()
+    monkeypatch.setattr(pool.time, "time", lambda: now+601)
+    assert not pending()
+    mirror["captured"] += 601
+    mirror["rows"]["9"]["ci"] = "SUCCESS"
+    assert not pending()
+    mirror["rows"]["9"]["ci"] = "PENDING"
+    assert pending()
+
+
+def test_bound_integration_only_allows_another_fix(hub, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from promptpilot import fallback_handoff as fh
+    _, clients, req = hub
+    for name in ("second", "third"):
+        req(None, "assign", node=name, stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    monkeypatch.setenv("PP_PIPELINE_LEASE_KEY_FILE", str(tmp_path / "key"))
+    client = SimpleNamespace(config=clients[1], call=lambda action, **kw: req(1, action, **kw))
+    reply = req(1, "claim", **offer("review", False), signed_review=True)
+    attempt = pool_worker.Attempt(client, reply, "review", None)
+    try:
+        target = dict(stage="integration-review", number=42, head="a"*40)
+        issued = int(time.time())
+        signed = dict(version=1, purpose=fh.PROTOCOL, stage="review", repository=REPO, target=target,
+                      config_sha256="b"*64, issued_at=issued, expires_at=issued+3600)
+        envelope = dict(protocol=fh.PROTOCOL, stage="review", repository=REPO,
+                        target=target, lease=pp.encode_signed_lease(signed))
+        preflight = dict(action="fallback", target=target, handoff=envelope)
+        route = dict(queue_id="review", mode="skill", preflight=preflight, target=target,
+                     next_already_run=True, integration_review_provider="local", gate_command=["gate"])
+        assert not attempt.confirm(None, dict(route, target=dict(target, number=43)))
+        assert attempt.confirm(None, route)
+        assert "wait" in req(2, "check", **offer("review", False), signed_review=True)
+        assert "wait" in req(0, "check", **offer("merge", False))
+        assert req(0, "claim", **offer())["excluded"] == [42]
+    finally:
+        attempt.stop.set()
+        pool_worker.current.reset(attempt.context)
+
+
+def test_idle_probe_once_per_repo_no_work_or_exhausted_window(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    options = dict(available=["fix"], idle_meter=True)
+    assert req(0, "hello", **options)["sample_at"] == now
+    assert "sample_at" not in req(1, "hello", **options)
+    data = dict(requested=now, sample=dict(remaining=0, reset=now+600))
+    with pytest.raises(ValueError):
+        req(1, "sample-core", **data)
+    assert req(0, "sample-core", **data)["ok"]
+    now += 301
+    assert "sample_at" not in req(1, "hello", **options)
+    now += 301
+    req(0, "claim", **offer())
+    assert "sample_at" not in req(1, "hello", **options)

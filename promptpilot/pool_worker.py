@@ -241,6 +241,16 @@ def configure_scratch(config):
     tempfile.tempdir = directory
 
 
+def sample_idle(client, login, requested):
+    try:
+        from .pipeline_insights import _live_rest_core
+        live = _live_rest_core(login)
+        client.call("sample-core", requested=requested,
+                    sample={k: live[k] for k in ("remaining", "reset")})
+    except Exception as exc:
+        print(f"Pool idle measurement unavailable ({type(exc).__name__})", flush=True)
+
+
 def announce(stop):
     from . import db, pipeline_insights as pi
     client = Client.local()
@@ -253,6 +263,7 @@ def announce(stop):
                 models = {s.get("model") for s in rows if s.get("model")}
                 ready = {}
                 filters = {}
+                idle_login = None
                 watch = None
                 schedule = {}
                 disk = disk_snapshot()
@@ -276,13 +287,14 @@ def announce(stop):
                             disk["disk_mib"] = min(disk["disk_mib"], sample["disk_mib"])
                         ready[match[2]["id"]] = row["id"]
                         if client.config.get("adaptive_budget") is True and not filters:
+                            idle_login = (match[1].get("priority_control") or {}).get("trusted_account")
                             filters = {q["id"]: q.get("queries", []) for q in match[1].get("queues", [])
                                        if q["id"] in STAGES}
                         if match[2]["id"] == "merge" and client.config.get("merge_watch") is True:
                             watch = match[2]
                 info = fleet_snapshot(client.config)
                 info.update(disk)
-                from .gh_meter import recent
+                from .gh_meter import recent, window
                 info["gh_calls"] = recent()
                 info["schedule"] = schedule
                 if disk["disk_mib"] < disk["disk_floor"]:
@@ -293,8 +305,12 @@ def announce(stop):
                         info.get("balance") and any(info.get(k, [0])[0] >= 90 for k in ("300", "10080"))):
                     ready.clear()
                     watch = None
-                reply = client.call("hello", filters=filters, fleet=info, models=", ".join(sorted(models))[:500],
-                                    available=list(ready), paused=db.is_paused(), merge_watch=bool(watch))
+                reply = client.call("hello", filters=filters, fleet=info, activity=window(), models=", ".join(sorted(models))[:500],
+                                    available=list(ready), paused=db.is_paused(), merge_watch=bool(watch),
+                                    idle_meter=bool(idle_login))
+                if idle_login and reply.get("sample_at"):
+                    threading.Thread(target=sample_idle, args=(client, idle_login, reply["sample_at"]),
+                                     daemon=True, name="pp-idle-meter").start()
                 target = reply.get("profile")
                 if target and target != info.get("active") and target in info.get("profiles", {}):
                     from . import pipeline_execution_profiles as profiles
@@ -466,6 +482,18 @@ class Attempt:
             return False
         if self.review:
             preflight = route.get("preflight") or {}
+            if route.get("integration_review_provider") and "handoff" in preflight:
+                from .fallback_handoff import INTEGRATION_REVIEW_STAGES, validate
+                lease = validate(preflight, "review")
+                target = lease["target"]
+                if (route.get("mode") != "skill" or route.get("target") != target
+                        or not route.get("gate_command") or not route.get("next_already_run")
+                        or target["stage"] not in INTEGRATION_REVIEW_STAGES
+                        or lease["repository"].lower() != self.client.config["repository"]
+                        or target["number"] in self.excluded):
+                    return False
+                return self.client.call("bind", ticket=self.ticket, number=target["number"],
+                                        revision=target["head"], integration=True)["ok"]
             if preflight.get("action") != "audit":
                 # Escalation and integration skills may re-elect. Require sole ownership.
                 return self.client.call("bind", ticket=self.ticket, exclusive=True)["ok"]

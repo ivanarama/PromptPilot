@@ -804,3 +804,25 @@ def test_repeated_merge_target_with_stale_snapshot_keeps_series_guard(
     guard = isolated_db.pause_pipeline_series_on_repeated_blocker(second.series_id, second.id)
     assert guard["suppress_recurrence"] and guard["previous_task_id"] == first.id
     assert isolated_db.list_series()[0]["paused"]
+
+
+def test_integration_only_signed_provider(config, monkeypatch):
+    config["integration_only_handoff"] = True
+    h = health()
+    preflight = pp.fallback_target(config, h, "review", h["integration_owner"],
+                                    "integration/base-sync state requires the full skill")
+    command = [sys.executable, "-m", "promptpilot.project_pipeline", "--config", "p.json", "next", "review"]
+    queue = {"id": "review", "execution": {"mode": "tool", "stage": "review", "command": command,
+              "standard_integration_review": True, "integration_review_provider": "local-codex"}}
+    monkeypatch.setattr(pipeline_insights, "_matching_queue", lambda _: ("onebase", config, queue))
+    monkeypatch.setattr(pipeline_insights, "_tool_available", lambda *_: (True, ""))
+    monkeypatch.setattr(pipeline_insights, "_tool_preflight", lambda *a, **kw: preflight)
+    route = pipeline_insights.execution_route(SimpleNamespace(), "/the-skill")
+    assert route["action"] == "prompt" and route["next_already_run"]
+    assert route["integration_review_provider"] == "local-codex"
+    assert route["target"]["number"] == 42
+    assert "gate-fallback" in route["gate_command"]
+    preflight["handoff"]["lease"] = "invalid"
+    assert pipeline_insights.execution_route(SimpleNamespace(), "/the-skill")["action"] == "block"
+    assert "handoff" not in pp.fallback_target(config, health("review"), "review",
+                                              dict(stage="review", number=42, head=HEAD), "other")

@@ -10,6 +10,16 @@ from pathlib import Path
 QUIET_REFRESH = 1200
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS sample_slot(repo TEXT PRIMARY KEY, node TEXT, requested INTEGER);
+CREATE TABLE IF NOT EXISTS bound_integration(run INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS ci_delay(repo TEXT, number INTEGER, head TEXT, at INTEGER,
+ PRIMARY KEY(repo,number,head));
+CREATE TABLE IF NOT EXISTS core_observation(
+ repo TEXT, at INTEGER, node TEXT, source TEXT, remaining INTEGER, reset INTEGER,
+ PRIMARY KEY(repo, at, node, source));
+CREATE INDEX IF NOT EXISTS core_by_time ON core_observation(at);
+CREATE TABLE IF NOT EXISTS cli_activity(
+ node TEXT, minute INTEGER, counts TEXT, PRIMARY KEY(node,minute));
 CREATE TABLE IF NOT EXISTS app_observation(
  repo TEXT PRIMARY KEY, generation INTEGER, captured INTEGER, checked INTEGER, queues TEXT);
 CREATE TABLE IF NOT EXISTS pool_preview(
@@ -234,5 +244,63 @@ def metrics(db, now):
                   for k, n, d, b, s, c in rows}
         skips = [dict(r) for r in db.execute("""SELECT stage,reason,count(*) AS n,max(at) AS last
             FROM admission_events WHERE repo=? AND at>? GROUP BY stage,reason""", (repo, now-86400))]
-        result.append(dict(repo=repo, stages=stages, skips=skips))
+        result.append(dict(repo=repo, stages=stages, skips=skips, history=history(db, repo, now)))
     return result
+
+
+def balance(db, repo, name, now, source, sample):
+    # Compare only /user samples. Admission may use a different, lower bucket.
+    if not isinstance(sample, dict):
+        return
+    remaining, reset = sample.get("remaining"), sample.get("reset")
+    if (type(remaining) is int and 0 <= remaining <= 10**7 and type(reset) is int
+            and now < reset <= now+3660):
+        db.execute("DELETE FROM core_observation WHERE at<?", (now-90000,))
+        db.execute("INSERT OR REPLACE INTO core_observation VALUES(?,?,?,?,?,?)",
+                   (repo, now, name, source, remaining, reset))
+
+
+def activity(db, name, now, rows):
+    if not isinstance(rows, list) or len(rows) > 15:
+        return
+    db.execute("DELETE FROM cli_activity WHERE minute<?", (now//60-1500,))
+    for item in rows:
+        if not isinstance(item, list) or len(item) != 2:
+            continue
+        minute, values = item
+        if (type(minute) is int and now//60-16 <= minute <= now//60
+                and isinstance(values, dict) and set(values) <= {"rest", "graphql", "quota", "other"}
+                and all(type(n) is int and 0 <= n <= 10**6 for n in values.values())):
+            db.execute("INSERT OR REPLACE INTO cli_activity VALUES(?,?,?)", (name, minute, json.dumps(values)))
+
+
+def history(db, repo, now):
+    start = now//3600*3600-23*3600
+    nodes = {r[0]: [0]*24 for r in db.execute("SELECT name FROM nodes WHERE repo=?", (repo,))}
+    runs = list(db.execute("""SELECT node,started,coalesce(finished,?) FROM runs
+        WHERE (finished IS NULL OR finished>?) ORDER BY started""", (now, start)))
+    for name, begin, end in runs:
+        if name in nodes:
+            for i in range(24):
+                left = start+i*3600
+                nodes[name][i] += max(0, min(left+3600, end)-max(left, begin))
+    calls = {}
+    for name, minute, raw in db.execute("SELECT * FROM cli_activity WHERE minute>=?", (start//60,)):
+        if name in nodes:
+            group = calls.setdefault(name, {})
+            for kind, count in json.loads(raw).items():
+                group[kind] = group.get(kind, 0)+count
+    gaps = []
+    spend = [None]*24
+    prev = None
+    for at, node, source, remaining, reset in db.execute("""SELECT at,node,source,remaining,reset
+            FROM core_observation WHERE repo=? AND at>=? AND at<=? ORDER BY at,rowid""", (repo, start, now)):
+        if prev and prev[2] == reset and remaining <= prev[1]:
+            delta = prev[1]-remaining
+            i = (at-start)//3600
+            spend[i] = (spend[i] or 0)+delta
+            if delta and not any(a < at and b > prev[0] for _, a, b in runs):
+                gaps.append(dict(begin=prev[0], end=at, delta=delta, before=prev[3], after=node))
+        prev = at, remaining, reset, node
+    return dict(start=start, busy=nodes, spend=spend, calls=calls,
+                idle_delta=sum(g["delta"] for g in gaps), gaps=gaps[-10:])

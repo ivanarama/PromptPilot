@@ -4583,6 +4583,27 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         # An optional local skill handles the integration owner. Never widen
         # ordinary audits, malformed handoffs or unavailable-tool paths.
         integration_provider = None
+        signed_integration = None
+        if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
+                and execution.get("standard_integration_review") is True
+                and command[1:4] == ["-m", "promptpilot.project_pipeline", "--config"]
+                and command[-2:] == ["next", "review"]
+                and preflight_action == "fallback" and "handoff" in preflight
+                and preflight.get("reason") == "integration/base-sync state requires the full skill"):
+            from .fallback_handoff import INTEGRATION_REVIEW_STAGES
+            from .project_pipeline import PipelineError
+            try:
+                signed = _validate_targeted_handoff(preflight, stage)
+                configured = execution.get("integration_review_provider")
+                if (signed["target"]["stage"] in INTEGRATION_REVIEW_STAGES
+                        and signed["repository"] == profile["repository"]
+                        and isinstance(configured, str) and configured.strip()):
+                    signed_integration = configured.strip()
+                    fallback_lease = signed
+                    validated_target_stage = signed["target"]["stage"]
+            except (PipelineError, KeyError, TypeError, ValueError):
+                # The normal malformed-handoff path below will block execution.
+                pass
         if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
                 and (execution.get("prepare_review") or
                      (execution.get("standard_integration_review") is True
@@ -4603,7 +4624,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             if isinstance(configured, str) and configured.strip():
                 escalation_provider = configured.strip()
         provider_route = None
-        if preflight_action == "fallback" and (mode == "auto" or integration_provider or escalation_provider):
+        if preflight_action == "fallback" and (mode == "auto" or integration_provider or escalation_provider or signed_integration):
             provider_route = ("fallback_targeted" if "handoff" in preflight
                               else "skill")
         elif preflight_action in {"audit", "merge", "cleanup", "recover"}:
@@ -4868,7 +4889,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         "profile_id": profile_id, "queue_id": queue.get("id"),
                         "preflight": preflight,
                     }
-            if mode == "auto":
+            if mode == "auto" or signed_integration:
                 if stage == "merge" and queue.get("item_blockers") is True:
                     from .pipeline_item_holds import register_target
                     target = fallback_lease["target"]
@@ -5107,6 +5128,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     "action": "prompt", "mode": "skill", "prompt": prompt,
                     "next_already_run": True, "command": command,
                     "gate_command": gate_command, "target": preflight["target"],
+                    **({"integration_review_provider": signed_integration} if signed_integration else {}),
                     "fallback_reason": preflight_reason, "profile_id": profile_id,
                     "queue_id": queue.get("id"), "preflight": preflight,
                     **({"review_routing_protocol": "review-routing-v1"} if typed_queue else {}),

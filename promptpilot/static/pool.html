@@ -65,6 +65,12 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 .flow-grid strong{display:block;font-size:26px;color:#193149}
 .flow-grid small{display:block;margin-bottom:4px}
 #flow article{margin:0 0 18px;overflow-wrap:anywhere}#flow a{color:#145398}
+.meterPlot{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));align-items:end;gap:3px;height:56px;border-bottom:1px solid #c8d7e7;margin:8px 0 3px}
+.meterPlot span{display:flex;align-items:end;height:100%;background:#eef3fa;border-radius:3px 3px 0 0}
+.meterPlot i{display:block;width:100%;border-radius:3px 3px 0 0}
+.meterPlot span:hover,.meterPlot span:focus{outline:2px solid #2563eb}
+.meterScale{display:flex;justify-content:space-between;color:#50617a;font-size:11px;margin-bottom:10px}
+.meterBox{margin:12px 0;padding:12px;border:1px solid #dce5f1;border-radius:10px}
 </style>
 <header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
 
@@ -491,11 +497,31 @@ async function update(action,data){
  $('apiStatus').textContent=gh?'Обновлено '+time(gh.captured)+' · осталось '+(gh.remaining??'—')+' · PR '+gh.pulls.length+' · задач '+gh.issues+' · событий '+gh.events+' · ответов 304 '+gh.hits+(gh.generation!==gh.scanned?' · ожидает обновления':''):''
  $('prCache').hidden=!gh
  $('prRows').innerHTML=(gh?.pulls||[]).map(p=>'<tr><td><a href="https://github.com/'+esc(gh.repo)+'/pull/'+p.number+'">#'+p.number+'</a></td><td>'+esc((p.head||'—').slice(0,8))+'</td><td>'+esc(p.ci||'—')+'</td><td>'+esc(p.review||'—')+'</td><td>'+p.comments+'</td></tr>').join('')
+ function meterHistory(h){
+  if(!h)return ''
+  const hour=i=>new Date((h.start+i*3600)*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})
+  function chart(name,values,color,unit,max){
+   const bars=values.map((v,i)=>{
+    const title=hour(i)+' · '+(v==null?'Нет замера':v+unit)
+    return '<span tabindex="0" title="'+esc(title)+'" aria-label="'+esc(title)+'"><i style="height:'+(v==null?0:Math.min(100,Math.max(v?3:0,100*v/max)))+'%;background:'+color+'"></i></span>'
+   }).join('')
+   return '<b>'+esc(name)+'</b><div class="meterPlot">'+bars+'</div><div class="meterScale">'+[0,6,12,18,23].map(hour).map(t=>'<span>'+esc(t)+'</span>').join('')+'</div>'
+  }
+  let html=chart('Снижение общего остатка REST по часам',h.spend,'#c16328',' запросов',Math.max(1,...h.spend))
+  for(const [name,seconds] of Object.entries(h.busy)){
+   const calls=h.calls[name]||{}
+   const load=seconds.map((v,i)=>Math.round(100*v/Math.min(3600,Math.max(1,s.now-h.start-i*3600))))
+   html+=chart(name+' · занятость',load,'#087f82','%',100)
+   html+='<p>Вызовы gh · '+(Object.keys(calls).length?Object.entries(calls).map(([k,v])=>esc(k)+' '+Number(v)).join(' · '):'нет данных')+'</p>'
+  }
+  html+='<b>Между запусками · '+Number(h.idle_delta)+' запросов</b><p>'+h.gaps.slice().reverse().map(g=>time(g.begin)+' — '+time(g.end)+' · '+Number(g.delta)+' · замеры '+esc(g.before)+' → '+esc(g.after)).join('<br>')+'</p>'
+  return '<div class="meterBox">'+html+'<small>Текущий час и 23 предыдущих. Разница замеров /user отнесена к часу последнего замера. Пропуски и смена окна квоты не суммируются. Узел замера не обязательно источник расхода. Вызовы gh из Python могут включать несколько запросов.</small></div>'
+ }
  const reasons={merge:'резерв MERGE',peer:'занято другим запуском',unchanged:'очередь без изменений',core:'лимит REST',search:'лимит поиска',graphql:'лимит GraphQL'}
  $('economy').innerHTML=(s.economy||[]).filter(x=>visible(x)&&(Object.keys(x.stages).length||x.skips.length)).map(x=>{
   const rows=Object.entries(x.stages), total=rows.reduce((a,[,v])=>a+v.total,0), denied=rows.reduce((a,[,v])=>a+v.budget,0)
   return '<h3>'+esc(x.repo)+' · отложено из-за API '+(total?(100*denied/total).toFixed(1)+'%':'—')+'</h3>'+
-   '<table><thead><tr><th>Этап</th><th>Готово / всего</th><th>Отложено</th><th>Расход REST</th><th>Замеры</th></tr></thead><tbody>'+
+   meterHistory(x.history)+'<table><thead><tr><th>Этап</th><th>Готово / всего</th><th>Отложено</th><th>Расход REST</th><th>Замеры</th></tr></thead><tbody>'+
    rows.map(([k,v])=>'<tr><td>'+esc(k.toUpperCase())+'</td><td>'+v.done+' / '+v.total+'</td><td>'+v.budget+'</td><td>'+(v.delta??'—')+'</td><td>'+v.samples+'</td></tr>').join('')+'</tbody></table>'+
    '<p>До запуска · '+(x.skips.map(v=>esc(v.stage.toUpperCase())+' — '+esc(reasons[v.reason]||v.reason)+' × '+v.n+' ('+time(v.last)+')').join(' · ')||'пропусков нет')+'</p>'+
    '<small>Готово учитывает вердикт ГОТОВО. Расход отражает изменение общего остатка без пересечений и сбросов. В скобках время последнего пропуска.</small>'

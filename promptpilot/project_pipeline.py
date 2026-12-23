@@ -1830,6 +1830,10 @@ def fallback_target(config: dict, health: dict, stage: str, target: dict, reason
         return {"action": "fallback", "reason": reason}
     from .fallback_handoff import MERGE_STAGES, REVIEW_STAGES, create
 
+    if stage == "review" and config.get("integration_only_handoff") is True:
+        from .fallback_handoff import INTEGRATION_REVIEW_STAGES
+        if not isinstance(target, dict) or target.get("stage") not in INTEGRATION_REVIEW_STAGES:
+            return {"action": "fallback", "reason": reason}
     allowed = REVIEW_STAGES if stage == "review" else MERGE_STAGES
     if not isinstance(target, dict) or target.get("stage") not in allowed:
         return {"action": "fallback", "reason": reason}
@@ -2229,6 +2233,21 @@ def list_ship(gh: GitHub, config: dict) -> list[dict]:
         if "ship" in labels and not labels & {"hold", "needs-decision"} and item.get("base", {}).get("ref") == config["base_branch"]:
             result.append(item)
     return sorted(result, key=lambda value: (queue_priority(value, config), value["number"]))
+
+
+def app_ci_pending(config, number, head):
+    """Skip an expensive election read only. Final gates always use GitHub."""
+    if not os.environ.get("PP_POOL_CONFIG"):
+        return False
+    try:
+        from .pool_worker import Client
+        client = Client.local()
+        if (client.config.get("adaptive_budget") is True
+                and client.config["repository"] == config["repository"].lower()):
+            return client.call("cached-pr", number=number, pending_head=head).get("wait") is True
+    except Exception:
+        pass
+    return False
 
 
 def pr_checks(gh: GitHub, config: dict, number: int) -> tuple[dict, list[dict]]:
@@ -2647,6 +2666,8 @@ def _ready_owner_action(gh: GitHub, config: dict, health: dict, *, intent=None) 
     if not any(item == owner for item in health.get("merge_executable") or []):
         return None
     number, head = int(owner["number"]), owner["head"]
+    if not intent and app_ci_pending(config, number, head):
+        return {"action": "wait", "number": number, "reason": "GitHub App reports pending CI"}
     snapshot = stable_timeline(gh, config, number)
     validate_common(snapshot, config, owner)
     if "ship" not in snapshot["labels"] or set(snapshot["labels"]) & {"hold", "needs-decision", "changes-requested"}:
@@ -2772,6 +2793,8 @@ def next_merge(gh: GitHub, config: dict, *, config_path: str | None = None) -> d
             return {"action": "empty", "verdict": "ПУСТО", "reason": "merge queue is empty"}
         item = queue[0]
         target = {"number": item["number"], "head": item["head"]["sha"], "stage": "merge"}
+    if app_ci_pending(config, item["number"], item["head"]["sha"]):
+        return {"action": "wait", "number": item["number"], "reason": "GitHub App reports pending CI"}
     snapshot = stable_timeline(gh, config, item["number"])
     validate_common(snapshot, config, {"head": item["head"]["sha"]})
     info = epoch(snapshot, config["trusted_account"])
