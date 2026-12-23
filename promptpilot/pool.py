@@ -15,9 +15,10 @@ import sys
 import time
 
 if __package__:
-    from . import pool_meter, pool_intake
+    from . import pool_meter, pool_intake, pool_flow
 else:
     import pool_meter
+    import pool_flow
     import pool_intake
 
 STAGES = ("triage", "plan", "fix", "review", "merge", "tail")
@@ -31,6 +32,8 @@ CREATE TABLE IF NOT EXISTS node_pauses (name TEXT PRIMARY KEY REFERENCES nodes(n
 CREATE TABLE IF NOT EXISTS queue (
  repo TEXT, stage TEXT, enabled INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
  cooldown INTEGER DEFAULT 900, PRIMARY KEY(repo,stage));
+CREATE TABLE IF NOT EXISTS merge_priority (
+ repo TEXT PRIMARY KEY, signature TEXT NOT NULL, sent INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS requests (
  repo TEXT, stage TEXT, queued INTEGER, notified_until INTEGER DEFAULT 0, PRIMARY KEY(repo,stage));
 CREATE TABLE IF NOT EXISTS runs (
@@ -180,6 +183,7 @@ class Coordinator:
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = directory / "pool.sqlite"
+        self.fix_routes = pool_flow.load_routes(directory/"fix-routes.json")
         hours = directory / "hours.json"
         self.hours = json.loads(hours.read_text(encoding="utf-8-sig")) if hours.exists() else {}
         for window in self.hours.values():
@@ -280,11 +284,13 @@ class Coordinator:
                 wake = []
                 if not data.get("paused") and not db.execute(
                         "SELECT 1 FROM runs WHERE node=? AND finished IS NULL", (name,)).fetchone():
+                    if "merge" in assigned and "merge" in enabled:
+                        self.prioritize_merge(db, node, now)
                     for row in db.execute("""SELECT r.stage FROM requests r JOIN queue q USING(repo,stage)
                         WHERE r.repo=? AND q.enabled AND r.notified_until<=? AND q.due<=?
                         AND (r.stage='fix' OR NOT EXISTS
                              (SELECT 1 FROM runs WHERE repo=r.repo AND finished IS NULL))
-                        ORDER BY r.queued""", (node["repo"], now, now)):
+                        ORDER BY (r.stage='merge') DESC,r.queued""", (node["repo"], now, now)):
                         stage = row["stage"]
                         if stage in assigned and stage in enabled:
                             db.execute("UPDATE requests SET notified_until=? WHERE repo=? AND stage=?",
@@ -372,6 +378,14 @@ class Coordinator:
                         db.execute("""INSERT OR IGNORE INTO requests(repo,stage,queued)
                                       SELECT repo,stage,? FROM queue JOIN review_wake USING(repo)
                                       WHERE repo=? AND stage='review' AND enabled""", (now, run["repo"]))
+                if status == "pending" and result.startswith("Бюджет GitHub API"):
+                    # Avoid repeating a full scan on this node after the execution
+                    # gate declined. Keep other nodes and all hard reserves intact.
+                    sample = db.execute("SELECT reset FROM quota_samples WHERE name=? AND stage=? ORDER BY checked DESC LIMIT 1",
+                                        (name, run["stage"])).fetchone()
+                    if sample and sample[0] and now < sample[0] <= now+3660:
+                        db.execute("""INSERT OR REPLACE INTO quota_retry(name,stage,retry)
+                                      VALUES(?,?,?)""", (name, run["stage"], min(now+600, sample[0])))
                 return self.finish_receipt(db, run, now)
             if run["seen"] < now - STALE:
                 return {"ok": False, "reason": "quarantine"}
@@ -408,6 +422,7 @@ class Coordinator:
                 require(not db.execute("SELECT 1 FROM fix_recovery WHERE repo=? AND number=? AND node<>?",
                                        (run["repo"], number, name)).fetchone())
                 if run["stage"] == "fix":
+                    require(number not in pool_flow.excluded(self.fix_routes, run["repo"], name))
                     require(not any(item["repo"] == run["repo"] and item["number"] == number
                                     for item in self.fix_cooldowns(db, now)))
                 # A different PR can be admitted only after the first election is durable.
@@ -548,6 +563,24 @@ class Coordinator:
         db.execute("UPDATE observations SET owner=NULL,ticket=NULL,expires=0,due=? WHERE repo=?", (due, repo))
         return {"wait": max(1, due-now)}
 
+    def prioritize_merge(self, db, node, now):
+        repo = node["repo"]
+        if (not db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (repo,)).fetchone()
+                or db.execute("SELECT 1 FROM runs WHERE repo=? AND finished IS NULL", (repo,)).fetchone()
+                or db.execute("SELECT 1 FROM requests WHERE repo=? AND stage='merge'", (repo,)).fetchone()):
+            return
+        ready = pool_flow.candidates(pool_meter.cache(now, repo), now)
+        if not ready:
+            return
+        prior = db.execute("SELECT signature,sent FROM merge_priority WHERE repo=?", (repo,)).fetchone()
+        signature = digest(json.dumps(ready))
+        if prior and now-prior["sent"] < (3600 if signature == prior["signature"] else STALE):
+            return
+        if self.claim(db, node, {"stage": "merge"}, now, True).get("ok"):
+            # Hint only. The worker still elects and verifies the actual PR.
+            self.wake_stage(db, repo, "merge", now)
+            db.execute("INSERT OR REPLACE INTO merge_priority VALUES(?,?,?)", (repo, signature, now))
+
     def dispatch_idle(self, db, node, now, available, wake):
         """Notify one idle worker. The usual live election and admission still run."""
         repo = node["repo"]
@@ -626,6 +659,8 @@ class Coordinator:
                     if stage == "fix" else [])
         cooldowns = ([item["number"] for item in self.fix_cooldowns(db, now)
                       if item["repo"] == repo] if stage == "fix" else [])
+        if stage == "fix":
+            cooldowns.extend(pool_flow.excluded(self.fix_routes, repo, node["name"]))
         if cooldowns and not exact:
             return {"wait": "FIX cooldown requires exact selection"}
         if recovery and not exact:
@@ -813,6 +848,7 @@ class Coordinator:
                     "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
                     "team_enabled": self.team is not None,
                     "github": pool_meter.overview(now),
+                    "throughput": pool_flow.report(db, now, pool_meter.cache(now), STALE),
                     "quota": rows("""SELECT name,stage,remaining,checked,reset FROM quota_samples
                                      WHERE reset>%d ORDER BY checked DESC LIMIT 1""" % now),
                     "usage": rows("""SELECT m.*,r.repo,r.node,r.stage,r.started,r.finished FROM rest_meter m

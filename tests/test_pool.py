@@ -1166,3 +1166,50 @@ def test_pool_fix_cooldown_follows_revision_across_nodes(hub, next_revision, mon
     request(2, "finish", ticket=other["ticket"], status="completed", result="ГОТОВО")
     now += 14400
     assert not request(0, "claim", **offer())["excluded"]
+
+
+def test_flow_uses_github_and_union_of_overlapping_intervals(hub, monkeypatch):
+    coordinator, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    with sqlite3.connect(coordinator.db) as db:
+        for i in range(2):
+            db.execute("""INSERT INTO runs(token,repo,node,stage,started,finished,status,result,phase)
+                VALUES(?,?,?,'fix',?,?,'completed','ГОТОВО','done')""",
+                       (str(i), REPO, str(i), now-10800, now))
+    report = req(None, "status")["throughput"][0]
+    assert report["merged"] is None and report["idle"]["6"] == 50
+    assert report["counts"]["done"] == 2
+
+
+def test_flow_merge_hint_and_node_routing(hub, monkeypatch):
+    coordinator, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    item = dict(number=27, pr=True, head="a"*40, labels=["reviewed","ship","hold"],
+                draft=False, ci="SUCCESS", merge_state="CLEAN")
+    cache = dict(repo=REPO, mode="app", captured=now, generation=3, scanned=3,
+                 rows={"27": item}, merged_main={"events":[[now-10,12]], "cutoff":0})
+    real = pool.pool_meter.cache
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda t, repo=None: cache if repo else real(t))
+    req(None, "idle-dispatch", repo=REPO, enabled=True)
+    assert req(0, "hello", available=["merge"])["wake"] == []
+    item["labels"].remove("hold")
+    assert req(0, "hello", available=["merge"])["wake"] == ["merge"]
+    assert not req(1, "hello", available=["merge"])["wake"]
+    ticket = req(0, "claim", **offer("merge", False))["ticket"]
+    req(0, "finish", ticket=ticket, status="completed", result="ПУСТО")
+    assert not req(1, "hello", available=["merge"])["wake"]
+    coordinator.fix_routes = {REPO: {"7":["second"], "8":[]}}
+    claim = req(0, "claim", **offer())
+    assert claim["excluded"] == [7, 8]
+    with pytest.raises(ValueError):
+        req(0, "bind", ticket=claim["ticket"], number=7, revision="a"*40)
+
+
+def test_flow_budget_retry_does_not_cross_nodes(hub):
+    _, _, req = hub
+    ticket = req(0, "claim", **offer(), core_reset=int(time.time())+1200)["ticket"]
+    req(0, "finish", ticket=ticket, status="pending", result="Бюджет GitHub API · повтор позже")
+    assert "budget" in req(0, "check", **offer())["wait"]
+    assert req(1, "check", **offer())["ok"]

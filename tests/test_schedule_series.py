@@ -3550,6 +3550,8 @@ def test_integration_review_is_a_separate_opt_in(isolated_db, monkeypatch, tmp_p
         retry = run()
         assert retry["review_escalation_provider"] == "local-codex"
         assert "Не повторяй next" in retry["prompt"]
+        assert "двумя или более" in retry["prompt"]
+        assert "отрицательные заключения" in retry["prompt"]
         assert "integration_review_provider" not in retry
         preflight["handoff"] = {}
         assert run()["action"] == "block"

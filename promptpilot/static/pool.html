@@ -61,6 +61,10 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 .decisionMeta{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
 .decisionMeta span{padding:4px 10px;border-radius:6px;background:#e5eef8;color:#274d70}
 #decisionFilters>*{max-width:100%;margin:4px 8px 4px 0}
+.flow-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));gap:16px;margin:14px 0}
+.flow-grid strong{display:block;font-size:26px;color:#193149}
+.flow-grid small{display:block;margin-bottom:4px}
+#flow article{margin:0 0 18px;overflow-wrap:anywhere}#flow a{color:#145398}
 </style>
 <header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
 
@@ -70,7 +74,7 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 <main hidden id="panel">
 <div class="line"><h1 id="title">Обзор конвейера</h1><div class="line"><select id="scope" aria-label="Проект"></select> <select aria-label="Период" id="period"><option value="1">24 часа</option><option value="7">7 дней</option></select> <button class="subtle" id="refresh">Обновить</button> <button class="subtle" id="logout">Выйти</button></div></div>
 <div id="resources"></div><div id="alerts" role="alert" aria-live="polite"></div>
-<nav id="nav"></nav><div id="metrics"></div>
+<nav id="nav"></nav><div id="metrics"></div><div id="flow"></div>
 <div class="line"><h2 id="devices">Устройства</h2></div>
 <div id="cards"></div><div id="observations"></div>
 <section id="decisions">
@@ -142,7 +146,7 @@ if(remote){
 }
 $('logout').onclick=()=>location.reload()
 const tabs=[
- ['Обзор конвейера',['metrics','devices','cards','observations']],
+ ['Обзор конвейера',['metrics','flow','devices','cards','observations']],
  ['Задачи',['catalogs','observations']],['Решения владельца',['decisions']],['Симулятор',['sim']],['Этапы',['queues','recoveryPanel']],
  ['Команда',['team']],['GitHub API',['api']],['Запуски',['runs']]
 ]
@@ -222,13 +226,32 @@ function tab(i){
 }
 $('nav').onclick=e=>{if(e.target.dataset.tab)tab(+e.target.dataset.tab)}
 tab(0)
+function showFlow(s){
+ const scope=$('scope').value
+ const items=(s.throughput||[]).filter(x=>scope==='*'?s.nodes.some(n=>n.repo===x.repo)&&!x.repo.startsWith('example/'):x.repo===scope)
+ $('flow').innerHTML=items.map(x=>{
+  const c=x.counts, latest=x.latest
+  const link=n=>'<a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(x.repo)+'/pull/'+Number(n)+'">#'+Number(n)+'</a>'
+  const blocked=(s.fix_cooldowns||[]).filter(i=>i.repo===x.repo)
+  const stamp=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
+  const waiting=x.ready.map(link).join(', ')
+  return '<article><div class="line"><b>'+esc(x.repo)+' · последние 24 часа</b><small>'+(x.merged==null?'Нет полной истории GitHub':'Снимок GitHub · '+stamp(x.captured))+'</small></div>'+
+   '<div class="flow-grid"><div><small>Влито в main</small><strong>'+(x.merged??'—')+'</strong>'+(latest?link(latest[1])+' · '+stamp(latest[0]):'')+'</div>'+
+   '<div><small>Все узлы свободны</small><strong>'+x.idle['24']+'%</strong>За 6 часов · '+x.idle['6']+'%</div>'+
+   '<div><small>Отложено из-за GitHub API</small><strong>'+(c.budget||0)+'</strong>Из '+(c.total||0)+' завершённых запусков</div>'+
+   '<div><small>Причины остановок</small>Пусто · '+(c.empty||0)+'<br>Ошибка · '+(c.failed||0)+'<br>Нет снимка · '+(c.snapshot||0)+'</div></div>'+
+   '<div>Кандидаты MERGE по данным GitHub · '+(waiting||'—')+' &nbsp; Нужен человек · '+(c.human||0)+' запусков</div>'+
+   (blocked.length?'<div>Временная пауза FIX · '+blocked.map(i=>'#'+i.number+' до '+stamp(i.until)).join(', ')+'</div>':'')+'</article>'
+ }).join('')
+}
 function overview(s){
+ showFlow(s)
  const days=+$('period').value
  const sum=(n,k)=>n.history?.filter(h=>h.age<days).reduce((a,h)=>a+h[k],0)||0
  const total=k=>s.nodes.reduce((a,n)=>a+sum(n,k),0)
  const live=s.nodes.filter(n=>s.now-n.seen<=s.stale)
  const active=s.runs.filter(r=>!r.finished&&s.now-r.seen<=s.stale)
- $('metrics').innerHTML=[['На связи',live.length+' / '+s.nodes.length,'Устройства'],['В работе',active.length,'Сейчас'],['Готово',total('done'),'Из '+total('total')+' попыток'],['Ошибки',total('errors'),'Лимит достигнут · '+total('limited')]].map(([title,x,hint])=>'<article><small>'+title+'</small><strong>'+x+'</strong><small>'+hint+'</small></article>').join('')
+ $('metrics').innerHTML=[['На связи',live.length+' / '+s.nodes.length,'Устройства'],['В работе',active.length,'Сейчас'],['Запуски с вердиктом «Готово»',total('done'),'Из '+total('total')+' попыток'],['Ошибки',total('errors'),'Лимит достигнут · '+total('limited')]].map(([title,x,hint])=>'<article><small>'+title+'</small><strong>'+x+'</strong><small>'+hint+'</small></article>').join('')
  for(const [i,n] of s.nodes.entries()){
   const box=$('extra'+i), f=n.fleet||{}, r=active.find(a=>a.node===n.name)
   const bars=Array.from({length:7},(_,j)=>n.history?.find(h=>h.age===6-j)||{total:0,done:0})
