@@ -264,6 +264,18 @@ class Gateway:
                      mode="app" if token else "public", failure=None, merged_main=history)
             dump(self.public, c)
 
+        if token and time.time() - (c.get("delivery") or {}).get("at", 0) > 900:
+            try:
+                if __package__:
+                    from .pool_flow import delivery
+                else:
+                    from pool_flow import delivery
+                snapshot = delivery(self.repo, int(time.time()), lambda q, body: api(q, token, body)[0])
+                with self.lock:
+                    c["delivery"] = snapshot
+                    dump(self.public, c)
+            except Exception:
+                print("Delivery report unavailable", flush=True)
         if token and (self.root/"decision-rules.json").exists():
             try:
                 if __package__:

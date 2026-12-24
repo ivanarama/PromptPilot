@@ -169,6 +169,10 @@ def fleet_info(raw, now):
         disk = {"disk_mib": free, "disk_floor": floor}
     if raw.get("merge_git") in ("ok", "unsupported", "config"):
         disk["merge_git"] = raw["merge_git"]
+    usage = raw.get("tokens_day")
+    if (isinstance(usage, list) and len(usage) == 3
+            and all(type(n) is int and 0 <= n < 10**12 for n in usage) and usage[2] <= usage[1]):
+        disk["tokens_day"] = usage
     meter = raw.get("gh_calls")
     if isinstance(meter, dict):
         disk["gh_calls"] = {k: v for k, v in meter.items() if k in ("graphql", "quota", "rest", "other")

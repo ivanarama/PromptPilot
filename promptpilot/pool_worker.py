@@ -283,6 +283,7 @@ def announce(stop):
                 models = {s.get("model") for s in rows if s.get("model")}
                 ready = {}
                 filters = {}
+                reporting = []
                 idle_login = None
                 watch = None
                 schedule = {}
@@ -291,12 +292,16 @@ def announce(stop):
                 # Remain online for ordinary scheduled claims, without volunteering
                 # for early dispatch, refill or CI probes on a limited account.
                 for row in rows:
-                    if row["paused"] or row["ended"] or row["next_status"] != "pending":
+                    if row["paused"] or row["ended"] or (row["next_status"] != "pending" and
+                            not (client.config.get("report_usage") is True and row.get("next_task_id"))):
                         continue
                     task = db.get_task(row["next_task_id"])
                     match = pi._matching_queue(task) if task else None
                     if (match and match[1]["repository"].lower() == client.config["repository"]
                             and match[2]["id"] in STAGES):
+                        reporting.append(row["id"])
+                        if row["next_status"] != "pending":
+                            continue
                         if match[2]["id"] == "merge":
                             git_status = merge_git_status(match[2], task)
                             if git_status in ("config", "unsupported"):
@@ -318,6 +323,16 @@ def announce(stop):
                         if match[2]["id"] == "merge" and client.config.get("merge_watch") is True:
                             watch = match[2]
                 info = fleet_snapshot(client.config)
+                if reporting and client.config.get("report_usage") is True:
+                    try:
+                        with db._connect() as conn:
+                            row = conn.execute("""SELECT count(*),sum(u.input_tokens+u.output_tokens),
+                                sum(u.cached_input_tokens) FROM task_token_usage u JOIN tasks t ON t.id=u.task_id
+                                WHERE julianday(t.completed_at)>julianday('now','-1 day')
+                                AND t.series_id IN (""" + ",".join("?" for _ in reporting) + ")", reporting).fetchone()
+                            info["tokens_day"] = [int(x or 0) for x in row]
+                    except Exception:
+                        pass
                 info.update(disk)
                 if git_status:
                     info["merge_git"] = git_status

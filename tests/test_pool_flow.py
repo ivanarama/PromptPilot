@@ -32,3 +32,26 @@ def test_slice_drafts_require_ordered_steps():
     with pytest.raises(ValueError):
         split_plan(text.replace("Срез B","Срез C"))
     assert len(split_plan("| A | a | x | t |\n| B | b | y | t |")) == 2
+
+
+def test_delivery_outcomes_not_task_verdicts():
+    def fetch(path, body):
+        if path == "graphql":
+            return {"data": {**{k: {"issueCount": n} for n, k in enumerate(
+                ["issues_in", "issues_out", "prs_in", "prs_out"])},
+                "merged": {"issueCount": 1, "nodes": [
+                    dict(createdAt="2026-12-01T00:00:00Z", mergedAt="2026-12-01T02:30:00Z")]}}}
+        return dict(total_count=2, workflow_runs=[dict(status="completed", conclusion=c,
+                    created_at="2026-12-01T00:00:00Z") for c in ("success", "failure")])
+    result = flow.delivery("org/repo", 1796086800, fetch)
+    assert result["median_h"] == 2.5 and result["prs_out"] == 3
+    assert result["releases"] == 2 and result["successful"] == 1
+    with pytest.raises(ValueError):
+        flow.delivery("org/repo", 1796086800, lambda *_: {"errors": ["unavailable"]})
+
+
+def test_blocked_ship_is_not_ready():
+    base = dict(pr=True, draft=False, labels=["reviewed"], merge_state="CLEAN", ci="SUCCESS")
+    assert flow.bottlenecks({"rows": {"1": base, "2": dict(base, draft=True),
+        "3": dict(base, labels=["ship", "needs-decision"]), "4": dict(base, ci="FAILURE")}}) == {
+        "waiting": 2, "clean": 1, "blocked": 1}

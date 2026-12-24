@@ -237,7 +237,17 @@ function showFlow(s){
  const scope=$('scope').value
  const items=(s.throughput||[]).filter(x=>scope==='*'?s.nodes.some(n=>n.repo===x.repo)&&!x.repo.startsWith('example/'):x.repo===scope)
  $('flow').innerHTML=items.map(x=>{
-  const c=x.counts, latest=x.latest
+  const c=x.counts, latest=x.latest, d=x.delivery||{}, g=x.gates
+  const samples=s.nodes.filter(n=>n.repo===x.repo&&s.now-n.seen<180&&n.fleet?.tokens_day?.[0]).map(n=>n.fleet.tokens_day)
+  const sum=i=>samples.reduce((a,b)=>a+b[i],0)
+  const delta=(a,b)=>a>b?'+'+(a-b):String(a-b)
+  const fmt=n=>Math.round(n).toLocaleString('ru-RU')
+  const results=d.at?'<div class="flow-grid">'+
+    '<div><small>Открыто / закрыто PR</small><strong>'+d.prs_in+' / '+d.prs_out+'</strong>Баланс '+delta(d.prs_in,d.prs_out)+'</div>'+
+    '<div><small>Открыто / закрыто issues</small><strong>'+d.issues_in+' / '+d.issues_out+'</strong>Баланс '+delta(d.issues_in,d.issues_out)+'</div>'+
+    '<div><small>От открытия до слияния</small><strong>'+(d.median_h==null?'—':d.median_h+' ч')+'</strong>Медиана · '+d.merged+' в main</div>'+
+    '<div><small>Успешные запуски Release</small><strong>'+(d.releases==null?'—':d.successful+' / '+d.releases)+'</strong>По времени запуска</div></div>':''
+  const consumption=samples.length?'<div>Токены за сутки · '+fmt(sum(1))+' (кэш '+fmt(sum(2))+') · узлов '+samples.length+' · на одно слияние за период '+(d.merged?fmt(sum(1)/d.merged):'—')+'</div>':''
   const link=n=>'<a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(x.repo)+'/pull/'+Number(n)+'">#'+Number(n)+'</a>'
   const blocked=(s.fix_cooldowns||[]).filter(i=>i.repo===x.repo)
   const stamp=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
@@ -247,6 +257,8 @@ function showFlow(s){
    '<div><small>Все узлы свободны</small><strong>'+x.idle['24']+'%</strong>За 6 часов · '+x.idle['6']+'%</div>'+
    '<div><small>Отложено из-за GitHub API</small><strong>'+(c.budget||0)+'</strong>Из '+(c.total||0)+' завершённых запусков</div>'+
    '<div><small>Причины остановок</small>Пусто · '+(c.empty||0)+'<br>Ошибка · '+(c.failed||0)+'<br>Нет снимка · '+(c.snapshot||0)+'</div></div>'+
+   results+consumption+
+   (g?'<div>Ждут ship · '+(g.waiting||0)+' (из них CLEAN с зелёным CI · '+(g.clean||0)+') · ship со стоп-метками · '+(g.blocked||0)+'</div>':'')+
    '<div>Кандидаты MERGE по данным GitHub · '+(waiting||'—')+' &nbsp; Нужен человек · '+(c.human||0)+' запусков</div>'+
    (blocked.length?'<div>Временная пауза FIX · '+blocked.map(i=>'#'+i.number+' до '+stamp(i.until)).join(', ')+'</div>':'')+'</article>'
  }).join('')
