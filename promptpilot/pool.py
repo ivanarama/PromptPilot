@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS runs (
  id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, node TEXT, repo TEXT, stage TEXT,
  attempt TEXT, model TEXT, started INTEGER, seen INTEGER, phase TEXT, finished INTEGER,
  number INTEGER, revision TEXT, result TEXT, cost TEXT, exact INTEGER, status TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS pending_start(run INTEGER PRIMARY KEY, deadline INTEGER NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS owner ON runs(node) WHERE finished IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS target ON runs(repo,number) WHERE finished IS NULL;
 CREATE INDEX IF NOT EXISTS live ON runs(repo,stage) WHERE finished IS NULL;
@@ -229,6 +230,16 @@ class Coordinator:
             if not node or node["name"] != data.get("node") or node["repo"] != data.get("repository"):
                 raise PermissionError
             name = node["name"]
+            # Only opt-in claims that never received permission to execute can expire.
+            # Serialize expiry with activation. Ordinary disconnected runs remain quarantined.
+            for pending in db.execute("""SELECT r.id,r.repo,r.stage FROM pending_start p
+                    JOIN runs r ON r.id=p.run WHERE p.deadline<=? AND r.finished IS NULL""", (now,)).fetchall():
+                db.execute("""UPDATE runs SET finished=?,phase='resolved',status='stopped',
+                              result='Start not acknowledged' WHERE id=?""", (now, pending["id"]))
+                db.execute("UPDATE queue SET due=MIN(due,?) WHERE repo=? AND stage=?",
+                           (now, pending["repo"], pending["stage"]))
+                self.wake_stage(db, pending["repo"], pending["stage"], now)
+            db.execute("DELETE FROM pending_start WHERE deadline<=?", (now,))
             if action == "sample-core":
                 slot = db.execute("SELECT * FROM sample_slot WHERE repo=?", (node["repo"],)).fetchone()
                 require(slot and slot["node"] == name and slot["requested"] == data["requested"]
@@ -366,6 +377,13 @@ class Coordinator:
                     return self.finish_receipt(db, run, now)
                 raise PermissionError
             rid = run["id"]
+            if db.execute("SELECT 1 FROM pending_start WHERE run=?", (rid,)).fetchone():
+                if action == "beat" and data.get("activate") is True and data.get("attempt") == run["attempt"]:
+                    db.execute("DELETE FROM pending_start WHERE run=?", (rid,))
+                elif action == "finish":
+                    db.execute("DELETE FROM pending_start WHERE run=?", (rid,))
+                else:
+                    return {"ok": False, "reason": "start not acknowledged"}
             if action == "resize":
                 # Serialized with claims. Only the ticket owner can grow its reservation.
                 cost, remaining, reserve = (counts(data[k]) for k in ("cost", "remaining", "reserve"))
@@ -917,6 +935,9 @@ class Coordinator:
                 db.execute("INSERT OR REPLACE INTO idle_notice VALUES(?,?,?,?)",
                            (repo, stage, digest(json.dumps(sorted(items))), now))
         reply = {"ticket": token, "excluded": sorted(excluded), "exact": exact}
+        if data.get("confirm_start") is True:
+            db.execute("INSERT INTO pending_start VALUES(?,?)", (rid, now+STALE))
+            reply["confirm_start"] = True
         if stage == "merge":
             row = db.execute("""SELECT facts FROM merge_observations WHERE repo=? AND created>?
                 AND confirmed=0 ORDER BY created DESC,rowid DESC LIMIT 1""", (repo, now-86400)).fetchone()

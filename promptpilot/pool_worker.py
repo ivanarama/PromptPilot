@@ -278,6 +278,7 @@ def announce(stop):
     def loop():
         while not stop.is_set():
             try:
+                retry_receipts(client)
                 rows = db.list_series()
                 models = {s.get("model") for s in rows if s.get("model")}
                 ready = {}
@@ -464,12 +465,20 @@ def acquire(task):
         params["ceiling"] = max(row["core"] for row in costs.values())
         params["execution_core"] = costs.get("tool", params["cost"])["core"] if staged else params["cost"]["core"]
     attempt_id = f"{task.id}@{task.started_at.isoformat()}"
-    reply = client.call("claim", **params, attempt=attempt_id,
+    reply = client.call("claim", **params, attempt=attempt_id, confirm_start=True,
                         model=f"{task.model or task.provider} {task.effort or ''}".strip())
     if "ticket" not in reply:
         return None, reply.get("wait", "not admitted")
     if reply["exact"] and not (fix or review) or (fix and not reply["exact"]):
         raise RuntimeError("Unexpected pool assignment")
+    if reply.get("confirm_start") is True:
+        try:
+            if not client.call("beat", ticket=reply["ticket"], attempt=attempt_id, activate=True)["ok"]:
+                return None, "start not acknowledged"
+        except Exception:
+            # Activation may have committed despite the lost reply. No provider has started.
+            deliver_finish(client, reply["ticket"], "pending", "Start acknowledgement lost")
+            raise
     attempt = Attempt(client, reply, stage, fix, attempt_id)
     attempt.staged = staged
     if client.config.get("adaptive_budget") is True:
@@ -513,13 +522,18 @@ class Attempt:
             return False
         if self.review:
             preflight = route.get("preflight") or {}
-            if route.get("integration_review_provider") and "handoff" in preflight:
+            recovery = route.get("review_recovery_provider")
+            integration = route.get("integration_review_provider")
+            if recovery or integration and "handoff" in preflight:
+                if recovery and (integration or "handoff" not in preflight):
+                    return False
                 from .fallback_handoff import INTEGRATION_REVIEW_STAGES, validate
                 lease = validate(preflight, "review")
                 target = lease["target"]
                 if (route.get("mode") != "skill" or route.get("target") != target
                         or not route.get("gate_command") or not route.get("next_already_run")
-                        or target["stage"] not in INTEGRATION_REVIEW_STAGES
+                        or (recovery and (target["stage"] != "review" or not lease.get("review_recovery")))
+                        or (not recovery and target["stage"] not in INTEGRATION_REVIEW_STAGES)
                         or lease["repository"].lower() != self.client.config["repository"]
                         or target["number"] in self.excluded):
                     return False
@@ -580,14 +594,54 @@ class Attempt:
                 return cooldown["until"]
 
 
+def receipt_dir(client):
+    config = os.environ.get("PP_POOL_CONFIG")
+    if config and isinstance(client, Client):
+        return Path(config).resolve().parent / "pool-receipts"
+
+
+def retry_receipts(client):
+    """Replay only stopped attempts, with the original ticket, never another claim."""
+    directory = receipt_dir(client)
+    if directory is None or not directory.is_dir():
+        return
+    for path in directory.glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf8"))
+            if (record["node"], record["repo"]) != (client.config["node"], client.config["repository"]):
+                continue
+            if client.call("finish", **record["params"]).get("ok"):
+                path.unlink(missing_ok=True)
+        except (OSError, subprocess.SubprocessError, http.client.HTTPException,
+                RuntimeError, ValueError, KeyError, TypeError) as exc:
+            print(f"Pool receipt retry deferred ({type(exc).__name__})", flush=True)
+
+
 def deliver_finish(client, ticket, status, result, sample=None):
-    """Retry only a terminal receipt. A lost reply must not restart the stage."""
+    """Persist only after ownership cleanup. A lost reply must not restart the stage."""
+    import tempfile
+    import uuid
+    params = dict(ticket=ticket, status=status, result=result, **({"core_end": sample} if sample else {}))
+    directory = receipt_dir(client)
+    path = None
+    if directory is not None:
+        try:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf8", delete=False) as tmp:
+                json.dump(dict(node=client.config["node"], repo=client.config["repository"], params=params), tmp)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            path = Path(tmp.name).replace(directory / (uuid.uuid4().hex + ".json"))
+        except OSError as exc:
+            print(f"Pool receipt not persisted ({type(exc).__name__})", flush=True)
     for delay in (0, 3, 10, 30):
         if delay:
             time.sleep(delay)
         try:
-            return client.call("finish", ticket=ticket, status=status, result=result,
-                               **({"core_end": sample} if sample else {}))
+            reply = client.call("finish", **params)
+            if path is not None and reply.get("ok"):
+                path.unlink(missing_ok=True)
+            return reply
         except (OSError, subprocess.SubprocessError, http.client.HTTPException, json.JSONDecodeError):
             if delay == 30:
                 raise

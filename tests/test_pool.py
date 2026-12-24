@@ -1505,3 +1505,76 @@ def test_idle_probe_once_per_repo_no_work_or_exhausted_window(hub, monkeypatch):
     now += 301
     req(0, "claim", **offer())
     assert "sample_at" not in req(1, "hello", **options)
+
+
+def test_lost_claim_expires_only_before_ack(hub):
+    server, _, req = hub
+    first = req(0, "claim", **offer(), confirm_start=True)
+    ticket = first["ticket"]
+    assert first["confirm_start"]
+    assert not req(0, "beat", ticket=ticket, attempt="other", activate=True)["ok"]
+    assert not req(0, "bind", ticket=ticket, number=7, revision="b"*40)["ok"]
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE pending_start SET deadline=0")
+    second = req(1, "claim", **offer(), confirm_start=True)
+    with pytest.raises(PermissionError):
+        req(0, "beat", ticket=ticket, attempt="123@now", activate=True)
+    assert req(1, "beat", ticket=second["ticket"], attempt="123@now", activate=True)["ok"]
+    with sqlite3.connect(server.db) as db:
+        assert not db.execute("SELECT 1 FROM pending_start").fetchone()
+        db.execute("UPDATE runs SET seen=0")
+    assert "wait" in req(0, "claim", **offer())
+
+
+def test_receipt_after_restart_only_finishes_original(hub, monkeypatch, tmp_path):
+    _, nodes, req = hub
+    monkeypatch.setenv("PP_POOL_CONFIG", str(tmp_path / "node.json"))
+    monkeypatch.setattr(pool_worker.time, "sleep", lambda _: None)
+    first = req(0, "claim", **offer())["ticket"]
+    client = pool_worker.Client(nodes[0])
+
+    def offline(*args, **kw):
+        raise TimeoutError
+
+    client.call = offline
+    with pytest.raises(TimeoutError):
+        pool_worker.deliver_finish(client, first, "pending", "deferred")
+    assert len(list(pool_worker.receipt_dir(client).glob("*.json"))) == 1
+    req(0, "finish", ticket=first, status="pending", result="deferred")
+    second = req(0, "claim", **offer())["ticket"]
+    restarted = pool_worker.Client(nodes[0])
+    restarted.call = lambda action, **kw: req(0, action, **kw)
+    pool_worker.retry_receipts(restarted)
+    assert not list(pool_worker.receipt_dir(client).glob("*.json"))
+    assert req(0, "beat", ticket=second)["ok"]
+
+
+def test_signed_recovery_beside_fix_requires_different_target(hub, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from promptpilot import fallback_handoff as fh
+    _, clients, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    monkeypatch.setenv("PP_PIPELINE_LEASE_KEY_FILE", str(tmp_path / "key"))
+    fix = req(0, "claim", **offer())
+    req(0, "bind", ticket=fix["ticket"], number=41, revision="b"*40)
+    client = SimpleNamespace(config=clients[1], call=lambda action, **kw: req(1, action, **kw))
+    reply = req(1, "claim", **offer("review", False), signed_review=True)
+    attempt = pool_worker.Attempt(client, reply, "review", None)
+    try:
+        for number, evidence, allowed in [(41, True, False), (42, False, False), (42, True, True)]:
+            target = dict(stage="review", number=number, head="a"*40)
+            issued = int(time.time())
+            signed = dict(version=1, purpose=fh.PROTOCOL, stage="review", repository=REPO, target=target,
+                          config_sha256="b"*64, issued_at=issued, expires_at=issued+3600)
+            if evidence:
+                signed["review_recovery"] = dict(review=123, claim=124)
+            envelope = dict(protocol=fh.PROTOCOL, stage="review", repository=REPO,
+                            target=target, lease=pp.encode_signed_lease(signed))
+            preflight = dict(action="fallback", target=target, handoff=envelope)
+            route = dict(queue_id="review", mode="skill", preflight=preflight, target=target,
+                         next_already_run=True, review_recovery_provider="local", gate_command=["gate"])
+            assert attempt.confirm(None, route) is allowed
+    finally:
+        attempt.stop.set()
+        pool_worker.current.reset(attempt.context)
