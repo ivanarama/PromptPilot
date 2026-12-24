@@ -98,6 +98,46 @@ def worker_env():
     return env
 
 
+def check_lint_memory(parent, limit, psutil):
+    """Only police linter descendants of this task, never other user processes."""
+    try:
+        children = parent.children(recursive=True)
+    except psutil.Error:
+        return
+    for child in children:
+        try:
+            if child.name().lower() != "golangci-lint.exe":
+                continue
+            used = child.memory_info().private
+            if used <= limit or "run" not in child.cmdline()[1:3]:
+                continue
+            # psutil checks for PID reuse before terminating. The command must fail
+            # visibly so the executor cannot treat partial output as a clean lint.
+            child.terminate()
+            print(f"PromptPilot stopped golangci-lint pid={child.pid}: "
+                  f"{used // 2**20} MiB private exceeds {limit // 2**20} MiB",
+                  file=sys.stderr, flush=True)
+        except psutil.Error:
+            continue
+
+
+def run_agent(command, env):
+    # Opt in per Windows worker. Never change global Go settings.
+    mib = int(env.get("PP_LINT_PRIVATE_MIB") or 0)
+    if not mib:
+        return subprocess.call(command, env=env)
+    if os.name != "nt" or mib < 512:
+        raise SystemExit("PP_LINT_PRIVATE_MIB requires Windows and at least 512 MiB")
+    import psutil
+    parent = psutil.Process()
+    with subprocess.Popen(command, env=env) as agent:
+        while True:
+            try:
+                return agent.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                check_lint_memory(parent, mib * 2**20, psutil)
+
+
 def main():
     codex = (ROOT / "data/codex-path.txt").read_text(encoding="utf-8").strip()
     if not codex:
@@ -109,7 +149,7 @@ def main():
     else:
         permissions = sandbox_args()
     # Credentials go to the child through its environment only.
-    raise SystemExit(subprocess.call([codex, "exec", *permissions, *sys.argv[1:]], env=worker_env()))
+    raise SystemExit(run_agent([codex, "exec", *permissions, *sys.argv[1:]], worker_env()))
 
 
 if __name__ == "__main__":
