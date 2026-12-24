@@ -2042,6 +2042,13 @@ def _dispatch_review(gh, config, item, reservation, election_health, *,
         if parallel_selected:
             return {"action": "wait", "reason": str(exc), "target": item}
         if config.get("fallback_handoff") == "target-v1":
+            if (not typed and replica_count == 1 and config.get("recover_review_claim") is True
+                    and str(exc) == "content REVIEW target contains recovery/protocol state"):
+                from . import fallback_handoff as fh
+                recovery = fh.pending_completion(snapshot, config, item)
+                if recovery:
+                    return fh.create(config, election_health, "review", item, fh.REVIEW_RECOVERY,
+                                     target_reservation=reservation, recovery=recovery)
             return fallback_target(
                 config, election_health, "review", item, str(exc),
                 reservation=reservation,

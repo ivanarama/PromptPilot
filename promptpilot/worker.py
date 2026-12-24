@@ -1653,6 +1653,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     target_heartbeat = None
     prepared_review = None
     integration_provider = None
+    recovery_provider = None
     escalation_provider = None
     if task.series_id:
         try:
@@ -1745,6 +1746,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             agent_prompt += "\n\n" + readiness["prompt_constraint"]
         prepared_review = route.get("prepared_review")
         integration_provider = route.get("integration_review_provider")
+        recovery_provider = route.get("review_recovery_provider")
         escalation_provider = route.get("review_escalation_provider")
         if prompt_constraint and prompt_constraint not in agent_prompt:
             agent_prompt += "\n\n" + prompt_constraint
@@ -1817,10 +1819,10 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         elif route.get("mode") == "tool":
             print(f"  -> Pipeline tool route: {route['queue_id']}")
 
-    provider = integration_provider or escalation_provider or task.provider or DEFAULT_CLI
+    provider = integration_provider or escalation_provider or recovery_provider or task.provider or DEFAULT_CLI
 
     provider_cfg = load_providers().get(provider, {})
-    if integration_provider or escalation_provider:
+    if integration_provider or escalation_provider or recovery_provider:
         from .config import provider_is_codex
         if (workorder_check is not None or pipeline_replicas or prepared_review or task.session_id
                 or getattr(task, "machine", None) or task.detached or getattr(task, "worktree", False)
@@ -1830,6 +1832,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             _mark_failed(task, "Полный REVIEW требует отдельный локальный Codex со stdin", exit_code=-1)
             return
         kind = "Третий круг REVIEW" if escalation_provider else "Интеграционное REVIEW"
+        if recovery_provider:
+            kind = "Восстановление REVIEW"
         print(f"  -> {kind} через {provider}")
     if workorder_check is not None:
         provider_cfg = workorder_check.provider_snapshot(task, provider_cfg)
