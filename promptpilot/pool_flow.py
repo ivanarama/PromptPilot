@@ -1,0 +1,148 @@
+"""Pool throughput and dispatch hints. GitHub mutations stay in stage workers."""
+from collections import Counter
+from datetime import datetime
+import json
+
+
+def merged_history(data):
+    if not data:
+        return None
+    events = []
+    for pr in data["nodes"]:
+        at = int(datetime.fromisoformat(pr["mergedAt"].replace("Z", "+00:00")).timestamp())
+        events.append([at, pr["number"]])
+    oldest = data["nodes"][-1]["updatedAt"] if data["nodes"] else None
+    cutoff = int(datetime.fromisoformat(oldest.replace("Z", "+00:00")).timestamp()) if (
+        oldest and data["pageInfo"]["hasNextPage"]) else 0
+    return {"events": sorted(events, reverse=True), "cutoff": cutoff}
+
+
+def candidates(cache, now):
+    if (not cache or cache.get("mode") != "app" or cache["generation"] != cache["scanned"]
+            or not 0 <= now-cache["captured"] < 900):
+        return []
+    return sorted([r["number"], r["head"]] for r in cache["rows"].values()
+                  if r["pr"] and r.get("head") and r.get("ci") == "SUCCESS"
+                  and r.get("merge_state") == "CLEAN" and r.get("draft") is False
+                  and {"ship", "reviewed"} <= set(r["labels"])
+                  and not {"hold", "manual", "needs-decision", "changes-requested"} & set(r["labels"]))
+
+
+def delivery(repo, now, fetch):
+    """Optional outcome snapshot. Never used to grant admission or change a PR."""
+    from datetime import timezone
+    from statistics import median
+    import re
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        raise ValueError("invalid repository")
+    since = datetime.fromtimestamp(now-86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    counts = {"issues_in": "is:issue created:", "issues_out": "is:issue closed:",
+              "prs_in": "is:pr created:", "prs_out": "is:pr closed:"}
+    query = "query { " + " ".join(
+        f'{k}:search(type:ISSUE,first:1,query:"repo:{repo} {q}>={since}"){{issueCount}}'
+        for k, q in counts.items())
+    query += (' merged:search(type:ISSUE,first:100,query:"repo:' + repo +
+              ' is:pr base:main merged:>=' + since +
+              '"){issueCount nodes{... on PullRequest{createdAt mergedAt}}} }')
+    data = fetch("graphql", {"query": query})
+    if data.get("errors"):
+        raise ValueError("partial delivery data")
+    d = data["data"]
+    result = {key: d[key]["issueCount"] for key in counts}
+    result.update(at=now, merged=d["merged"]["issueCount"])
+    def stamp(value):
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    times = [(stamp(x["mergedAt"])-stamp(x["createdAt"]))/3600 for x in d["merged"]["nodes"]]
+    if times and len(times) == result["merged"]:
+        result["median_h"] = round(median(times), 1)
+    try:
+        runs = fetch(f"repos/{repo}/actions/workflows/release.yml/runs?branch=main&event=push&per_page=100", None)
+        if runs["total_count"] <= 100 or (runs["workflow_runs"] and stamp(runs["workflow_runs"][-1]["created_at"]) < now-86400):
+            completed = [r for r in runs["workflow_runs"] if r["status"] == "completed"
+                         and stamp(r["created_at"]) >= now-86400]
+            result.update(releases=len(completed), successful=sum(r["conclusion"] == "success" for r in completed))
+    except Exception:
+        pass  # Not every project has release.yml or Actions access.
+    return result
+
+
+def bottlenecks(source):
+    groups = Counter()
+    for row in source["rows"].values():
+        if not row["pr"] or row.get("draft") is not False:
+            continue
+        labels = set(row["labels"])
+        blocked = labels.intersection({"needs-decision", "hold", "changes-requested", "manual"})
+        if "ship" in labels and blocked:
+            groups["blocked"] += 1
+        elif not blocked and "reviewed" in labels and "ship" not in labels:
+            groups["waiting"] += 1
+            if row.get("ci") == "SUCCESS" and row.get("merge_state") == "CLEAN":
+                groups["clean"] += 1
+    return dict(groups)
+
+
+def report(db, now, mirror, stale):
+    results = []
+    for repo, in db.execute("SELECT DISTINCT repo FROM queue"):
+        source = mirror if mirror and mirror["repo"] == repo else None
+        history = (source or {}).get("merged_main")
+        runs = list(db.execute("""SELECT started,finished,seen,status,result,phase FROM runs
+            WHERE repo=? AND (finished>? OR finished IS NULL) ORDER BY started""", (repo, now-86400)))
+        counts = Counter()
+        windows = {}
+        for hours in (6, 24):
+            cursor = now-3600*hours
+            busy = 0
+            for r in runs:
+                end = r["finished"] or now
+                if r["phase"] == "resolved" or (not r["finished"] and r["seen"] < now-stale):
+                    end = r["seen"]
+                busy += max(0, min(now, end)-max(cursor, r["started"]))
+                cursor = max(cursor, end)
+            windows[str(hours)] = round(100*(1-busy/(3600*hours)))
+        for r in runs:
+            if not r["finished"]:
+                continue
+            result = r["result"] or ""
+            if result.startswith(("Бюджет GitHub API", "shared GitHub budget")):
+                counts["budget"] += 1
+            elif result.startswith("Нет свежего снимка"):
+                counts["snapshot"] += 1
+            elif result == "ПУСТО":
+                counts["empty"] += 1
+            elif result == "НУЖЕН ЧЕЛОВЕК":
+                counts["human"] += 1
+            elif result == "НЕ СМОГ" or r["status"] == "failed":
+                counts["failed"] += 1
+            elif result == "ГОТОВО":
+                counts["done"] += 1
+            counts["total"] += 1
+        fresh = source and source["generation"] == source["scanned"]
+        complete = history and fresh and history["cutoff"] <= now-86400
+        events = history["events"] if history and fresh else []
+        outcome = (source or {}).get("delivery") or {}
+        if not 0 <= now-outcome.get("at", -2000) <= 1800:
+            outcome = {}
+        results.append(dict(repo=repo, delivery=outcome, gates=bottlenecks(source) if fresh else None, idle=windows, counts=dict(counts),
+                            merged=sum(at > now-86400 for at, _ in events) if complete else None,
+                            latest=events[0] if events and events[0][0] >= history["cutoff"] else None,
+                            ready=[n for n, _ in candidates(source, now)],
+                            captured=source["captured"] if source else None))
+    return results
+
+
+def excluded(rules, repo, node):
+    return {int(n) for n, names in rules.get(repo, {}).items() if node not in names}
+
+
+def load_routes(path):
+    if not path.exists():
+        return {}
+    routes = json.loads(path.read_text(encoding="utf8"))
+    for items in routes.values():
+        for n, names in items.items():
+            if (not n.isdecimal() or int(n) <= 0 or not isinstance(names, list)
+                    or not all(isinstance(name, str) and name for name in names)):
+                raise ValueError("invalid FIX route")
+    return routes

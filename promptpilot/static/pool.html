@@ -55,6 +55,22 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 #sim button:disabled{opacity:.45;cursor:default}#sim a{color:#116b80;font-weight:650}
 #sim .blocked{background:#fff0df;color:#8a4919;border-radius:6px;padding:3px 9px}
 @media(max-width:720px){#simStats{grid-template-columns:1fr 1fr}#sim thead{display:none}#sim tr{display:flex;gap:10px;align-items:center;flex-wrap:wrap;border-bottom:1px solid #dce4ed;padding:12px 0}#sim td{padding:0;border:0}#sim td:last-child{width:100%}#sim td:nth-child(4){margin-left:auto}#sim table,#sim tbody{display:block}#sim{padding:12px}}
+#decisionRows{display:grid;gap:12px;margin-top:16px;overflow-wrap:anywhere}
+#decisionRows article{min-width:0;background:#f8fafd}
+#decisionRows a{color:#125797}
+.decisionMeta{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
+.decisionMeta span{padding:4px 10px;border-radius:6px;background:#e5eef8;color:#274d70}
+#decisionFilters>*{max-width:100%;margin:4px 8px 4px 0}
+.flow-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));gap:16px;margin:14px 0}
+.flow-grid strong{display:block;font-size:26px;color:#193149}
+.flow-grid small{display:block;margin-bottom:4px}
+#flow article{margin:0 0 18px;overflow-wrap:anywhere}#flow a{color:#145398}
+.meterPlot{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));align-items:end;gap:3px;height:56px;border-bottom:1px solid #c8d7e7;margin:8px 0 3px}
+.meterPlot span{display:flex;align-items:end;height:100%;background:#eef3fa;border-radius:3px 3px 0 0}
+.meterPlot i{display:block;width:100%;border-radius:3px 3px 0 0}
+.meterPlot span:hover,.meterPlot span:focus{outline:2px solid #2563eb}
+.meterScale{display:flex;justify-content:space-between;color:#50617a;font-size:11px;margin-bottom:10px}
+.meterBox{margin:12px 0;padding:12px;border:1px solid #dce5f1;border-radius:10px}
 </style>
 <header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
 
@@ -64,9 +80,14 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 <main hidden id="panel">
 <div class="line"><h1 id="title">Обзор конвейера</h1><div class="line"><select id="scope" aria-label="Проект"></select> <select aria-label="Период" id="period"><option value="1">24 часа</option><option value="7">7 дней</option></select> <button class="subtle" id="refresh">Обновить</button> <button class="subtle" id="logout">Выйти</button></div></div>
 <div id="resources"></div><div id="alerts" role="alert" aria-live="polite"></div>
-<nav id="nav"></nav><div id="metrics"></div>
+<nav id="nav"></nav><div id="metrics"></div><div id="flow"></div>
 <div class="line"><h2 id="devices">Устройства</h2></div>
 <div id="cards"></div><div id="observations"></div>
+<section id="decisions">
+<p id="decisionNote" role="status">Сверяем данные GitHub…</p>
+<div id="decisionFilters" hidden><select id="lane" aria-label="Группа решений"></select>
+<input id="findDecision" aria-label="Поиск в группе" placeholder="Номер или название в группе"></div>
+<div id="decisionRows"></div></section>
 <section id="api" hidden>
  <div class="line"><h2>GitHub API</h2><b id="apiMode"></b></div>
  <p id="apiStatus"></p>
@@ -74,6 +95,7 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
  <table><thead><tr><th>PR</th><th>HEAD</th><th>CI</th><th>Ревью</th><th>Комментариев</th></tr></thead><tbody id="prRows"></tbody></table></details>
  <h3>Расход REST за последние 24 часа</h3>
  <p id="lastBalance"></p>
+ <div id="economy"></div>
  <table><thead><tr><th>Компьютер</th><th>Этап</th><th>Замеры</th><th>Расход за интервалы</th><th>Прогноз</th><th>Резерв P1</th></tr></thead><tbody id="apiRows"></tbody></table>
  <details><summary>Отдельные запуски</summary><table><thead><tr><th>Старт</th><th>Узел</th><th>Этап</th><th>Остаток до</th><th>После</th><th>Расход</th></tr></thead><tbody id="apiHistory"></tbody></table></details>
  <small>Расход по изменению общего остатка за время запуска. В него могут входить сторонние запросы. Пересечения и сбросы квоты исключены. Показаны последние 100 запусков.</small>
@@ -131,12 +153,76 @@ if(remote){
 }
 $('logout').onclick=()=>location.reload()
 const tabs=[
- ['Обзор конвейера',['metrics','devices','cards','observations']],
- ['Задачи',['catalogs','observations']],['Симулятор',['sim']],['Этапы',['queues','recoveryPanel']],
+ ['Обзор конвейера',['metrics','flow','devices','cards','observations']],
+ ['Задачи',['catalogs','observations']],['Решения владельца',['decisions']],['Симулятор',['sim']],['Этапы',['queues','recoveryPanel']],
  ['Команда',['team']],['GitHub API',['api']],['Запуски',['runs']]
 ]
 $('nav').innerHTML=tabs.map(([name],i)=>'<button type="button" data-tab="'+i+'">'+name+'</button>').join('')
+const lanes={
+ choice:'Нужен выбор владельца',policy:'Уточнить политику',blocked:'Зависимости',
+ deferred:'Отложено',plan:'Многоэтапные планы',fix:'Доработка',technical:'Технические и поставка',
+ paused:'Пауза без запроса выбора',check:'Проверить вручную',recorded:'Решение зафиксировано'
+}
+const phases={
+ 'changes-requested':'нужна доработка','in-work':'в работе','plan-in-review':'план на ревью',
+ 'plan-needed':'нужен план',manual:'ручной шаг',reviewed:'ревью пройдено',review:'открытый PR',
+ waiting:'ожидает',approved:'согласовано',hold:'пауза',absent:'нет в открытых, проверить итог'
+}
+let decisionRequest=0, decisionData=null
+function renderDecisions(){
+ const d=decisionData
+ if(!d)return
+ const lane=$('lane').value, items=d.items.filter(x=>lane==='policy'?d.policy[x.number]:x.lane===lane)
+ const base='https://github.com/'+d.repo+'/issues/'
+ const link=(n,label,ref)=>'<a target="_blank" rel="noopener noreferrer" href="'+esc(base+n+(ref?'#issuecomment-'+ref:''))+'">'+esc(label)+'</a>'
+ const related=rows=>rows.map(r=>link(r.number,'#'+r.number)+' · '+phases[r.phase]).join(' &nbsp; ')
+ const query=$('findDecision').value.toLowerCase().replace(/^#/,'').trim()
+ $('decisionRows').innerHTML=items.filter(x=>!query||String(x.number)===query||x.title.toLowerCase().includes(query)).map(x=>{
+  const choice=x.selected.length?'Вариант '+esc(x.selected.join(', ')):
+    ({recorded:x.approved&&x.recommend?'Принято по рекомендации '+esc(x.recommend):'Принято',choice:'Вариант не выбран',deferred:'Отложено',check:'Сверить решение',unknown:'Нет подтверждения'})[x.state]
+  const access=x.pr?(x.ship?'Есть ship':'Без ship'):(x.approved?'Есть approved':'Без approved')
+  const action=x.hold?'На паузе · '+access:access
+  const info=lane==='policy'?'<p><b>'+esc(d.policy[x.number])+'</b> · вопрос из ревью</p>':''
+  return '<article><div class="line"><strong>'+link(x.number,'#'+x.number)+' '+esc(x.title)+'</strong>'+
+    (x.source?link(x.number,'Комментарий',x.source):'')+'</div>'+info+
+    '<div class="decisionMeta"><span>'+(x.pr?'PR':choice)+'</span><span>'+action+'</span><span>'+phases[x.phase]+'</span></div>'+
+    (x.lane==='choice'?(x.choices||[]).map(c=>'<p>'+esc(c)+'</p>').join('')+'<b>Рекомендация триажа · '+esc(x.recommend)+'</b>':'')+
+    (x.dependencies.length?'<p>Зависит от '+related(x.dependencies)+'</p>':'')+
+    (x.slices.length?'<p>Срезы · '+related(x.slices)+'</p><small>В промежуточном PR укажите Fixes для дочерней задачи и Refs #'+x.number+'. Закрытие родителя — после итоговой приёмки.'+(x.hold?'':' Проверьте защиту родителя от повторного FIX.')+'</small>':'')+
+    (x.incomplete?'<small>Видны последние 20 комментариев. Проверьте историю.</small>':'')+'</article>'
+ }).join('')||'<p>В этой группе совпадений нет.</p>'
+}
+$('lane').onchange=$('findDecision').oninput=renderDecisions
+$('decisions').oninput=e=>e.stopPropagation()
+async function loadDecisions(){
+ const id=++decisionRequest,scope=$('scope').value
+ const msg=$('decisionNote')
+ try{
+  const d=await ask('decisions')
+  if(id!==decisionRequest)return
+  if(d.status!=='ok'||(scope!=='*'&&scope!==d.repo)){
+   msg.textContent=({pending:'Ждём синхронизации отчёта с GitHub.',offline:'Нет свежих данных GitHub.',disabled:'Отчёт не настроен.'})[d.status]||'Нет отчёта для этого проекта.'
+   decisionData=null
+  }else{
+   const old=$('lane').value
+   decisionData=d
+   msg.textContent=d.repo+' · '+new Date(d.captured*1000).toLocaleString('ru-RU')+' · Только чтение. Выбор варианта сам по себе не разрешает запуск.'
+   if(document.activeElement!==$('lane')){
+    $('lane').innerHTML=Object.entries(lanes).map(([k,v])=>'<option value="'+k+'">'+v+' · '+(k==='policy'?Object.keys(d.policy).length:d.items.filter(x=>x.lane===k).length)+'</option>').join('')
+    $('lane').value=old||'choice'
+   }
+  }
+ }catch{
+  if(id!==decisionRequest)return
+  decisionData=null
+  msg.textContent='Отчёт недоступен. Проверьте соединение и версию координатора.'
+ }
+ $('decisionFilters').hidden=!decisionData
+ if(decisionData)renderDecisions()
+ else $('decisionRows').replaceChildren()
+}
 function tab(i){
+ if(tabs[i][1].includes('decisions'))loadDecisions()
  $('title').textContent=tabs[i][0]
  for(const el of $('nav').children)el.classList.toggle('active',+el.dataset.tab===i)
  for(const id of new Set(tabs.flatMap(t=>t[1]))){
@@ -147,13 +233,44 @@ function tab(i){
 }
 $('nav').onclick=e=>{if(e.target.dataset.tab)tab(+e.target.dataset.tab)}
 tab(0)
+function showFlow(s){
+ const scope=$('scope').value
+ const items=(s.throughput||[]).filter(x=>scope==='*'?s.nodes.some(n=>n.repo===x.repo)&&!x.repo.startsWith('example/'):x.repo===scope)
+ $('flow').innerHTML=items.map(x=>{
+  const c=x.counts, latest=x.latest, d=x.delivery||{}, g=x.gates
+  const samples=s.nodes.filter(n=>n.repo===x.repo&&s.now-n.seen<180&&n.fleet?.tokens_day?.[0]).map(n=>n.fleet.tokens_day)
+  const sum=i=>samples.reduce((a,b)=>a+b[i],0)
+  const delta=(a,b)=>a>b?'+'+(a-b):String(a-b)
+  const fmt=n=>Math.round(n).toLocaleString('ru-RU')
+  const results=d.at?'<div class="flow-grid">'+
+    '<div><small>Открыто / закрыто PR</small><strong>'+d.prs_in+' / '+d.prs_out+'</strong>Баланс '+delta(d.prs_in,d.prs_out)+'</div>'+
+    '<div><small>Открыто / закрыто issues</small><strong>'+d.issues_in+' / '+d.issues_out+'</strong>Баланс '+delta(d.issues_in,d.issues_out)+'</div>'+
+    '<div><small>От открытия до слияния</small><strong>'+(d.median_h==null?'—':d.median_h+' ч')+'</strong>Медиана · '+d.merged+' в main</div>'+
+    '<div><small>Успешные запуски Release</small><strong>'+(d.releases==null?'—':d.successful+' / '+d.releases)+'</strong>По времени запуска</div></div>':''
+  const consumption=samples.length?'<div>Токены за сутки · '+fmt(sum(1))+' (кэш '+fmt(sum(2))+') · узлов '+samples.length+' · на одно слияние за период '+(d.merged?fmt(sum(1)/d.merged):'—')+'</div>':''
+  const link=n=>'<a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(x.repo)+'/pull/'+Number(n)+'">#'+Number(n)+'</a>'
+  const blocked=(s.fix_cooldowns||[]).filter(i=>i.repo===x.repo)
+  const stamp=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
+  const waiting=x.ready.map(link).join(', ')
+  return '<article><div class="line"><b>'+esc(x.repo)+' · последние 24 часа</b><small>'+(x.merged==null?'Нет полной истории GitHub':'Снимок GitHub · '+stamp(x.captured))+'</small></div>'+
+   '<div class="flow-grid"><div><small>Влито в main</small><strong>'+(x.merged??'—')+'</strong>'+(latest?link(latest[1])+' · '+stamp(latest[0]):'')+'</div>'+
+   '<div><small>Все узлы свободны</small><strong>'+x.idle['24']+'%</strong>За 6 часов · '+x.idle['6']+'%</div>'+
+   '<div><small>Отложено из-за GitHub API</small><strong>'+(c.budget||0)+'</strong>Из '+(c.total||0)+' завершённых запусков</div>'+
+   '<div><small>Причины остановок</small>Пусто · '+(c.empty||0)+'<br>Ошибка · '+(c.failed||0)+'<br>Нет снимка · '+(c.snapshot||0)+'</div></div>'+
+   results+consumption+
+   (g?'<div>Ждут ship · '+(g.waiting||0)+' (из них CLEAN с зелёным CI · '+(g.clean||0)+') · ship со стоп-метками · '+(g.blocked||0)+'</div>':'')+
+   '<div>Кандидаты MERGE по данным GitHub · '+(waiting||'—')+' &nbsp; Нужен человек · '+(c.human||0)+' запусков</div>'+
+   (blocked.length?'<div>Временная пауза FIX · '+blocked.map(i=>'#'+i.number+' до '+stamp(i.until)).join(', ')+'</div>':'')+'</article>'
+ }).join('')
+}
 function overview(s){
+ showFlow(s)
  const days=+$('period').value
  const sum=(n,k)=>n.history?.filter(h=>h.age<days).reduce((a,h)=>a+h[k],0)||0
  const total=k=>s.nodes.reduce((a,n)=>a+sum(n,k),0)
  const live=s.nodes.filter(n=>s.now-n.seen<=s.stale)
  const active=s.runs.filter(r=>!r.finished&&s.now-r.seen<=s.stale)
- $('metrics').innerHTML=[['На связи',live.length+' / '+s.nodes.length,'Устройства'],['В работе',active.length,'Сейчас'],['Готово',total('done'),'Из '+total('total')+' попыток'],['Ошибки',total('errors'),'Лимит достигнут · '+total('limited')]].map(([title,x,hint])=>'<article><small>'+title+'</small><strong>'+x+'</strong><small>'+hint+'</small></article>').join('')
+ $('metrics').innerHTML=[['На связи',live.length+' / '+s.nodes.length,'Устройства'],['В работе',active.length,'Сейчас'],['Запуски с вердиктом «Готово»',total('done'),'Из '+total('total')+' попыток'],['Ошибки',total('errors'),'Лимит достигнут · '+total('limited')]].map(([title,x,hint])=>'<article><small>'+title+'</small><strong>'+x+'</strong><small>'+hint+'</small></article>').join('')
  for(const [i,n] of s.nodes.entries()){
   const box=$('extra'+i), f=n.fleet||{}, r=active.find(a=>a.node===n.name)
   const bars=Array.from({length:7},(_,j)=>n.history?.find(h=>h.age===6-j)||{total:0,done:0})
@@ -167,6 +284,8 @@ function overview(s){
   const profiles=Object.keys(f.profiles||{})
   box.innerHTML=(r?'<p>В работе '+Math.floor((s.now-r.started)/60)+' мин · '+esc(r.model)+'</p>':'')+
    '<p><small>'+esc(n.repo)+' · '+(n.seen?Math.max(0,Math.floor((s.now-n.seen)/60))+' мин назад':'нет связи')+'</small></p>'+
+   (f.merge_git==='unsupported'?'<p class="bad">MERGE недоступен · нужен Git 2.38+ с merge-tree --write-tree. Проверьте PP_GIT_BIN.</p>':'')+
+   (f.merge_git==='config'?'<p class="bad">MERGE недоступен · проверьте файл конфигурации этапа.</p>':'')+
    (f.disk_floor?'<p class="'+(f.disk_mib<f.disk_floor?'bad':'')+'"><b>Диск · '+
     (f.disk_mib<0?'нет замера':(f.disk_mib/1024).toFixed(1)+' ГиБ свободно')+'</b>'+
     (f.disk_mib<f.disk_floor?' · FIX, REVIEW и MERGE ждут '+f.disk_floor/1024+' ГиБ':'')+'</p>':'')+
@@ -392,6 +511,35 @@ async function update(action,data){
  $('apiStatus').textContent=gh?'Обновлено '+time(gh.captured)+' · осталось '+(gh.remaining??'—')+' · PR '+gh.pulls.length+' · задач '+gh.issues+' · событий '+gh.events+' · ответов 304 '+gh.hits+(gh.generation!==gh.scanned?' · ожидает обновления':''):''
  $('prCache').hidden=!gh
  $('prRows').innerHTML=(gh?.pulls||[]).map(p=>'<tr><td><a href="https://github.com/'+esc(gh.repo)+'/pull/'+p.number+'">#'+p.number+'</a></td><td>'+esc((p.head||'—').slice(0,8))+'</td><td>'+esc(p.ci||'—')+'</td><td>'+esc(p.review||'—')+'</td><td>'+p.comments+'</td></tr>').join('')
+ function meterHistory(h){
+  if(!h)return ''
+  const hour=i=>new Date((h.start+i*3600)*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})
+  function chart(name,values,color,unit,max){
+   const bars=values.map((v,i)=>{
+    const title=hour(i)+' · '+(v==null?'Нет замера':v+unit)
+    return '<span tabindex="0" title="'+esc(title)+'" aria-label="'+esc(title)+'"><i style="height:'+(v==null?0:Math.min(100,Math.max(v?3:0,100*v/max)))+'%;background:'+color+'"></i></span>'
+   }).join('')
+   return '<b>'+esc(name)+'</b><div class="meterPlot">'+bars+'</div><div class="meterScale">'+[0,6,12,18,23].map(hour).map(t=>'<span>'+esc(t)+'</span>').join('')+'</div>'
+  }
+  let html=chart('Снижение общего остатка REST по часам',h.spend,'#c16328',' запросов',Math.max(1,...h.spend))
+  for(const [name,seconds] of Object.entries(h.busy)){
+   const calls=h.calls[name]||{}
+   const load=seconds.map((v,i)=>Math.round(100*v/Math.min(3600,Math.max(1,s.now-h.start-i*3600))))
+   html+=chart(name+' · занятость',load,'#087f82','%',100)
+   html+='<p>Вызовы gh · '+(Object.keys(calls).length?Object.entries(calls).map(([k,v])=>esc(k)+' '+Number(v)).join(' · '):'нет данных')+'</p>'
+  }
+  html+='<b>Между запусками · '+Number(h.idle_delta)+' запросов</b><p>'+h.gaps.slice().reverse().map(g=>time(g.begin)+' — '+time(g.end)+' · '+Number(g.delta)+' · замеры '+esc(g.before)+' → '+esc(g.after)).join('<br>')+'</p>'
+  return '<div class="meterBox">'+html+'<small>Текущий час и 23 предыдущих. Разница замеров /user отнесена к часу последнего замера. Пропуски и смена окна квоты не суммируются. Узел замера не обязательно источник расхода. Вызовы gh из Python могут включать несколько запросов.</small></div>'
+ }
+ const reasons={merge:'резерв MERGE',peer:'занято другим запуском',unchanged:'очередь без изменений',core:'лимит REST',search:'лимит поиска',graphql:'лимит GraphQL'}
+ $('economy').innerHTML=(s.economy||[]).filter(x=>visible(x)&&(Object.keys(x.stages).length||x.skips.length)).map(x=>{
+  const rows=Object.entries(x.stages), total=rows.reduce((a,[,v])=>a+v.total,0), denied=rows.reduce((a,[,v])=>a+v.budget,0)
+  return '<h3>'+esc(x.repo)+' · отложено из-за API '+(total?(100*denied/total).toFixed(1)+'%':'—')+'</h3>'+
+   meterHistory(x.history)+'<table><thead><tr><th>Этап</th><th>Готово / всего</th><th>Отложено</th><th>Расход REST</th><th>Замеры</th></tr></thead><tbody>'+
+   rows.map(([k,v])=>'<tr><td>'+esc(k.toUpperCase())+'</td><td>'+v.done+' / '+v.total+'</td><td>'+v.budget+'</td><td>'+(v.delta??'—')+'</td><td>'+v.samples+'</td></tr>').join('')+'</tbody></table>'+
+   '<p>До запуска · '+(x.skips.map(v=>esc(v.stage.toUpperCase())+' — '+esc(reasons[v.reason]||v.reason)+' × '+v.n+' ('+time(v.last)+')').join(' · ')||'пропусков нет')+'</p>'+
+   '<small>Готово учитывает вердикт ГОТОВО. Расход отражает изменение общего остатка без пересечений и сбросов. В скобках время последнего пропуска.</small>'
+ }).join('')
  const groupsByStage=new Map(), probe=s.quota?.[0]
  let last=usage.find(u=>u.reset>s.now)
  if(probe&&(!last||probe.checked>(last.finished||last.started)))last={started:probe.checked,initial:probe.remaining,reset:probe.reset}
@@ -404,7 +552,9 @@ async function update(action,data){
  }
  $('apiHistory').innerHTML=usage.map(u=>'<tr><td>#'+u.run+' · '+time(u.started)+'</td><td>'+esc(u.node)+'</td><td>'+esc(u.stage.toUpperCase())+'</td><td>'+u.initial+'</td><td>'+(u.final??'—')+'</td><td>'+(u.overlapping?'Пересечение':u.spent??(u.finished?'Нет замера':'В работе'))+'</td></tr>').join('')
  $('apiRows').innerHTML=Array.from(groupsByStage.values(),g=>'<tr><td>'+esc(g.u.node)+'</td><td>'+esc(g.u.stage.toUpperCase())+'</td><td>'+g.count+'</td><td>'+(g.count?g.total:'—')+'</td><td>'+(g.u.estimate??'—')+'</td><td>'+g.u.retention+'%</td></tr>').join('')
- $('observations').innerHTML=(s.observations||[]).map(o=>{
+ const appRows=(s.app_observations||[]).filter(o=>visible(o)&&o.repo===gh?.repo&&gh.generation===gh.scanned&&o.generation===gh.generation&&s.now-o.captured<900)
+ $('observations').innerHTML=appRows.map(o=>'<section><h2>Предварительный отбор GitHub App · '+esc(o.repo)+'</h2><b>'+
+  Object.entries(JSON.parse(o.queues)).map(([k,v])=>esc(k.toUpperCase())+' '+Number(v)).join(' · ')+'</b><p>Открытые задачи и PR · '+time(o.captured)+'</p></section>').join('')+(s.observations||[]).filter(visible).map(o=>{
  const age=s.now-o.captured, counts=Object.entries(JSON.parse(o.queues)).map(([k,v])=>esc(k.toUpperCase())+' '+esc(v)).join(' · ')
  const stamp=o.captured?esc(o.producer)+' · '+time(o.captured)+(age>=300?' · устарело':''):'Ожидание первого снимка'
  return '<section><h2>Общая очередь · '+esc(o.repo)+'</h2><b>'+counts+'</b><p>'+stamp+'</p><small>Снимков '+o.scans+' · пропущено фоновых опросов '+o.skips+(o.expires>s.now?' · обновляет '+esc(o.owner):'')+'</small></section>'
@@ -425,6 +575,7 @@ async function update(action,data){
  return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live&&!n.central_paused?'good':'wait')+'">'+state+'</span></div>'+nodeNow(s,n,live)+'<div id="extra'+i+'"></div><div class="node-actions"><small>'+esc(n.stages.toUpperCase().split(',').join(' · ')||'Нет этапов')+'</small><button class="subtle" id="pause'+i+'">'+(n.central_paused?'Возобновить':'Пауза узла')+'</button></div><details data-node="'+esc(n.name)+'" '+(expanded.has(n.name)?'open':'')+'><summary>Этапы и загрузка</summary><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p>'+ghCalls(n.fleet?.gh_calls)+'<small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></details></article>'
  }).join('')||'Добавьте первый компьютер командой pool add.'
  overview(s)
+ if($('decisions').style.display!=='none')loadDecisions()
  s.nodes.forEach((n,i)=>$('pause'+i).onclick=()=>{
   if(n.central_paused||confirm('Приостановить '+n.name+' до ручного возобновления? Текущая задача завершится.'))update('node-pause',{node:n.name,paused:!n.central_paused})
  })

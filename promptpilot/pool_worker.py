@@ -241,6 +241,35 @@ def configure_scratch(config):
     tempfile.tempdir = directory
 
 
+def sample_idle(client, login, requested):
+    try:
+        from .pipeline_insights import _live_rest_core
+        live = _live_rest_core(login)
+        client.call("sample-core", requested=requested,
+                    sample={k: live[k] for k in ("remaining", "reset")})
+    except Exception as exc:
+        print(f"Pool idle measurement unavailable ({type(exc).__name__})", flush=True)
+
+
+def merge_git_status(queue, task):
+    """Probe the same binary as merge_done_proof, without touching GitHub."""
+    execution = queue.get("execution") or {}
+    if queue["id"] != "merge" or execution.get("merge_confirmation") != "bounded-v1":
+        return None
+    from . import base_sync_carry as carry, pipeline_insights as pi, project_pipeline as pp
+    try:
+        command = pi._tool_command(execution, "merge") or []
+        path = Path(getattr(task, "working_dir", None) or ".") / command[command.index("--config")+1]
+        config = pp.load_config(str(path))
+    except (OSError, ValueError, IndexError, TypeError, pp.PipelineError):
+        return "config"
+    try:
+        carry.ensure_tree_proof_possible(dict(config, base_sync_timeout_seconds=5))
+    except (carry._Refused, pp.PipelineError):
+        return "unsupported"
+    return "ok"
+
+
 def announce(stop):
     from . import db, pipeline_insights as pi
     client = Client.local()
@@ -249,21 +278,34 @@ def announce(stop):
     def loop():
         while not stop.is_set():
             try:
+                retry_receipts(client)
                 rows = db.list_series()
                 models = {s.get("model") for s in rows if s.get("model")}
                 ready = {}
+                filters = {}
+                reporting = []
+                idle_login = None
                 watch = None
                 schedule = {}
+                git_status = None
                 disk = disk_snapshot()
                 # Remain online for ordinary scheduled claims, without volunteering
                 # for early dispatch, refill or CI probes on a limited account.
                 for row in rows:
-                    if row["paused"] or row["ended"] or row["next_status"] != "pending":
+                    if row["paused"] or row["ended"] or (row["next_status"] != "pending" and
+                            not (client.config.get("report_usage") is True and row.get("next_task_id"))):
                         continue
                     task = db.get_task(row["next_task_id"])
                     match = pi._matching_queue(task) if task else None
                     if (match and match[1]["repository"].lower() == client.config["repository"]
                             and match[2]["id"] in STAGES):
+                        reporting.append(row["id"])
+                        if row["next_status"] != "pending":
+                            continue
+                        if match[2]["id"] == "merge":
+                            git_status = merge_git_status(match[2], task)
+                            if git_status in ("config", "unsupported"):
+                                continue
                         deadlines = [int(t.timestamp()) for t in (getattr(task, "scheduled_at", None),
                                                                    getattr(task, "next_run_at", None)) if t]
                         if deadlines:
@@ -274,11 +316,27 @@ def announce(stop):
                             sample = disk_snapshot(task.working_dir)
                             disk["disk_mib"] = min(disk["disk_mib"], sample["disk_mib"])
                         ready[match[2]["id"]] = row["id"]
+                        if client.config.get("adaptive_budget") is True and not filters:
+                            idle_login = (match[1].get("priority_control") or {}).get("trusted_account")
+                            filters = {q["id"]: q.get("queries", []) for q in match[1].get("queues", [])
+                                       if q["id"] in STAGES}
                         if match[2]["id"] == "merge" and client.config.get("merge_watch") is True:
                             watch = match[2]
                 info = fleet_snapshot(client.config)
+                if reporting and client.config.get("report_usage") is True:
+                    try:
+                        with db._connect() as conn:
+                            row = conn.execute("""SELECT count(*),sum(u.input_tokens+u.output_tokens),
+                                sum(u.cached_input_tokens) FROM task_token_usage u JOIN tasks t ON t.id=u.task_id
+                                WHERE julianday(t.completed_at)>julianday('now','-1 day')
+                                AND t.series_id IN (""" + ",".join("?" for _ in reporting) + ")", reporting).fetchone()
+                            info["tokens_day"] = [int(x or 0) for x in row]
+                    except Exception:
+                        pass
                 info.update(disk)
-                from .gh_meter import recent
+                if git_status:
+                    info["merge_git"] = git_status
+                from .gh_meter import recent, window
                 info["gh_calls"] = recent()
                 info["schedule"] = schedule
                 if disk["disk_mib"] < disk["disk_floor"]:
@@ -289,8 +347,12 @@ def announce(stop):
                         info.get("balance") and any(info.get(k, [0])[0] >= 90 for k in ("300", "10080"))):
                     ready.clear()
                     watch = None
-                reply = client.call("hello", fleet=info, models=", ".join(sorted(models))[:500],
-                                    available=list(ready), paused=db.is_paused(), merge_watch=bool(watch))
+                reply = client.call("hello", filters=filters, fleet=info, activity=window(), models=", ".join(sorted(models))[:500],
+                                    available=list(ready), paused=db.is_paused(), merge_watch=bool(watch),
+                                    idle_meter=bool(idle_login))
+                if idle_login and reply.get("sample_at"):
+                    threading.Thread(target=sample_idle, args=(client, idle_login, reply["sample_at"]),
+                                     daemon=True, name="pp-idle-meter").start()
                 target = reply.get("profile")
                 if target and target != info.get("active") and target in info.get("profiles", {}):
                     from . import pipeline_execution_profiles as profiles
@@ -375,6 +437,11 @@ def acquire(task):
         if disk["disk_mib"] < disk["disk_floor"]:
             space = str(disk["disk_mib"])+" MiB" if disk["disk_mib"] >= 0 else "unknown"
             return None, f"disk space {space}, need {disk['disk_floor']} MiB"
+    git_status = merge_git_status(queue, task)
+    if git_status == "config":
+        return None, "MERGE configuration unavailable"
+    if git_status == "unsupported":
+        return None, "MERGE requires git merge-tree --write-tree (Git 2.38+ or PP_GIT_BIN)"
     provider = load_providers().get(task.provider or DEFAULT_CLI, {})
     if (stage not in STAGES or task.machine or task.detached or task.worktree or task.herdr_target
             or provider.get("executor") == "herdr"
@@ -387,6 +454,8 @@ def acquire(task):
     review = stage == "review" and client.config.get("signed_review") is True and review_tool(queue)
     if review:
         params["signed_review"] = True
+    if client.config.get("adaptive_budget") is True:
+        params["filters"] = queue.get("queries", [])
     check = client.call("check", **params)
     if not check.get("ok"):
         return None, check.get("wait", "not admitted")
@@ -404,13 +473,28 @@ def acquire(task):
         staged = "tool_preflight" in costs
         if staged:
             params["cost"] = dict(costs["tool_preflight"])
-    reply = client.call("claim", **params, attempt=f"{task.id}@{task.started_at.isoformat()}",
+    if "filters" in params:
+        policy = pi._github_budget_policy(profile)
+        costs = policy["costs"]
+        params["merge_core"] = (policy.get("priority_one_headroom") or {}).get("core", 0)
+        params["ceiling"] = max(row["core"] for row in costs.values())
+        params["execution_core"] = costs.get("tool", params["cost"])["core"] if staged else params["cost"]["core"]
+    attempt_id = f"{task.id}@{task.started_at.isoformat()}"
+    reply = client.call("claim", **params, attempt=attempt_id, confirm_start=True,
                         model=f"{task.model or task.provider} {task.effort or ''}".strip())
     if "ticket" not in reply:
         return None, reply.get("wait", "not admitted")
     if reply["exact"] and not (fix or review) or (fix and not reply["exact"]):
         raise RuntimeError("Unexpected pool assignment")
-    attempt = Attempt(client, reply, stage, fix)
+    if reply.get("confirm_start") is True:
+        try:
+            if not client.call("beat", ticket=reply["ticket"], attempt=attempt_id, activate=True)["ok"]:
+                return None, "start not acknowledged"
+        except Exception:
+            # Activation may have committed despite the lost reply. No provider has started.
+            deliver_finish(client, reply["ticket"], "pending", "Start acknowledgement lost")
+            raise
+    attempt = Attempt(client, reply, stage, fix, attempt_id)
     attempt.staged = staged
     if client.config.get("adaptive_budget") is True:
         attempt.login = (profile.get("priority_control") or {}).get("trusted_account")
@@ -418,7 +502,8 @@ def acquire(task):
 
 
 class Attempt:
-    def __init__(self, client, reply, stage, fix):
+    def __init__(self, client, reply, stage, fix, attempt_id=None):
+        self.attempt_id = attempt_id
         self.client, self.stage, self.fix = client, stage, fix
         self.ticket = reply["ticket"]
         self.sharing = stage == "merge" and client.config.get("merge_watch") is True
@@ -432,19 +517,43 @@ class Attempt:
         threading.Thread(target=self.beat, daemon=True, name="pp-pool-lease").start()
 
     def beat(self):
-        while not self.stop.wait(30):
+        delay = 30
+        while not self.stop.wait(delay):
             try:
-                if not self.client.call("beat", ticket=self.ticket)["ok"]:
+                if not self.client.call("beat", ticket=self.ticket, attempt=self.attempt_id)["ok"]:
+                    print(f"Pool lease rejected ({self.stage})", flush=True)
                     return
-            except Exception:
-                # Keep retrying. A missed heartbeat cannot transfer ownership.
-                pass
+            except Exception as exc:
+                if delay == 30:
+                    print(f"Pool lease unavailable ({self.stage}, {type(exc).__name__})", flush=True)
+                delay = 5 if delay == 30 else min(20, delay * 2)
+            else:
+                if delay != 30:
+                    print(f"Pool lease restored ({self.stage})", flush=True)
+                delay = 30
 
     def confirm(self, task, route):
         if route.get("queue_id") != self.stage:
             return False
         if self.review:
             preflight = route.get("preflight") or {}
+            recovery = route.get("review_recovery_provider")
+            integration = route.get("integration_review_provider")
+            if recovery or integration and "handoff" in preflight:
+                if recovery and (integration or "handoff" not in preflight):
+                    return False
+                from .fallback_handoff import INTEGRATION_REVIEW_STAGES, validate
+                lease = validate(preflight, "review")
+                target = lease["target"]
+                if (route.get("mode") != "skill" or route.get("target") != target
+                        or not route.get("gate_command") or not route.get("next_already_run")
+                        or (recovery and (target["stage"] != "review" or not lease.get("review_recovery")))
+                        or (not recovery and target["stage"] not in INTEGRATION_REVIEW_STAGES)
+                        or lease["repository"].lower() != self.client.config["repository"]
+                        or target["number"] in self.excluded):
+                    return False
+                return self.client.call("bind", ticket=self.ticket, number=target["number"],
+                                        revision=target["head"], integration=True)["ok"]
             if preflight.get("action") != "audit":
                 # Escalation and integration skills may re-elect. Require sole ownership.
                 return self.client.call("bind", ticket=self.ticket, exclusive=True)["ok"]
@@ -460,7 +569,7 @@ class Attempt:
                 return False
             return self.client.call("bind", ticket=self.ticket, number=number, revision=head)["ok"]
         if not self.fix:
-            return self.client.call("beat", ticket=self.ticket)["ok"]
+            return self.client.call("beat", ticket=self.ticket, attempt=self.attempt_id)["ok"]
         reservation = route.get("pipeline_target_reservation") or {}
         if (reservation.get("repository") != self.client.config["repository"]
                 or reservation.get("stage") not in ("fix-pr", "fix-issue")
@@ -493,17 +602,61 @@ class Attempt:
                     sample = {key: live[key] for key in ("remaining", "reset")}
                 except Exception:
                     pass
-            deliver_finish(self.client, self.ticket, latest.status.value, result_summary(latest), sample)
+            receipt = deliver_finish(self.client, self.ticket, latest.status.value, result_summary(latest), sample)
+            cooldown = (receipt or {}).get("fix_cooldown")
+            if (self.fix and cooldown and cooldown["repo"] == self.client.config["repository"]
+                    and cooldown["until"] > time.time() and latest.series_id):
+                return cooldown["until"]
+
+
+def receipt_dir(client):
+    config = os.environ.get("PP_POOL_CONFIG")
+    if config and isinstance(client, Client):
+        return Path(config).resolve().parent / "pool-receipts"
+
+
+def retry_receipts(client):
+    """Replay only stopped attempts, with the original ticket, never another claim."""
+    directory = receipt_dir(client)
+    if directory is None or not directory.is_dir():
+        return
+    for path in directory.glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf8"))
+            if (record["node"], record["repo"]) != (client.config["node"], client.config["repository"]):
+                continue
+            if client.call("finish", **record["params"]).get("ok"):
+                path.unlink(missing_ok=True)
+        except (OSError, subprocess.SubprocessError, http.client.HTTPException,
+                RuntimeError, ValueError, KeyError, TypeError) as exc:
+            print(f"Pool receipt retry deferred ({type(exc).__name__})", flush=True)
 
 
 def deliver_finish(client, ticket, status, result, sample=None):
-    """Retry only a terminal receipt. A lost reply must not restart the stage."""
+    """Persist only after ownership cleanup. A lost reply must not restart the stage."""
+    import tempfile
+    import uuid
+    params = dict(ticket=ticket, status=status, result=result, **({"core_end": sample} if sample else {}))
+    directory = receipt_dir(client)
+    path = None
+    if directory is not None:
+        try:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf8", delete=False) as tmp:
+                json.dump(dict(node=client.config["node"], repo=client.config["repository"], params=params), tmp)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            path = Path(tmp.name).replace(directory / (uuid.uuid4().hex + ".json"))
+        except OSError as exc:
+            print(f"Pool receipt not persisted ({type(exc).__name__})", flush=True)
     for delay in (0, 3, 10, 30):
         if delay:
             time.sleep(delay)
         try:
-            return client.call("finish", ticket=ticket, status=status, result=result,
-                               **({"core_end": sample} if sample else {}))
+            reply = client.call("finish", **params)
+            if path is not None and reply.get("ok"):
+                path.unlink(missing_ok=True)
+            return reply
         except (OSError, subprocess.SubprocessError, http.client.HTTPException, json.JSONDecodeError):
             if delay == 30:
                 raise

@@ -804,3 +804,99 @@ def test_repeated_merge_target_with_stale_snapshot_keeps_series_guard(
     guard = isolated_db.pause_pipeline_series_on_repeated_blocker(second.series_id, second.id)
     assert guard["suppress_recurrence"] and guard["previous_task_id"] == first.id
     assert isolated_db.list_series()[0]["paused"]
+
+
+def pending_review(config):
+    config.update(integration_only_handoff=True, recover_review_claim=True)
+    snap = dict(headRefOid=HEAD, baseRefName="main", state="OPEN", labels=["reviewed"],
+                isDraft=False, labelsComplete=True, edges=[dict(cursor="c", node={
+                    "__typename": "PullRequestCommit", "id": "anchor", "commit": {"oid": HEAD}})])
+    epoch = pp.epoch(snap, config["trusted_account"])["hash"]
+    bodies = [f"Reviewed-SHA: {HEAD}\nOutcome-Label: reviewed\n<!-- pp:review pp:tail=0 -->",
+              f"<!-- pp:review-claim {HEAD} review-comment=11 epoch-sha256={epoch} -->"]
+    for i, body in enumerate(bodies, 11):
+        snap["edges"].append(dict(cursor=str(i), node={"__typename": "IssueComment", "id": str(i),
+            "fullDatabaseId": str(i), "author": {"login": "ivanarama"}, "lastEditedAt": None, "body": body}))
+    return snap
+
+
+def test_recover_claim_dispatch_and_fresh_gate(config, monkeypatch):
+    snap = pending_review(config)
+    h = health("review")
+    target = h["review_candidates"][0]
+    target["review_depth"] = 0
+    monkeypatch.setattr(pp, "stable_timeline", lambda *a: snap)
+    preflight = pp._dispatch_review(None, config, target, None, h, config_path=None,
+                                    typed=False, parallel_selected=False)
+    signed = handoff.validate(preflight, "review")
+    assert signed["review_recovery"]["claim"] == 12
+    command = [sys.executable, "-m", "promptpilot.project_pipeline", "--config", "p.json", "next", "review"]
+    queue = {"id": "review", "execution": {"mode": "tool", "stage": "review", "command": command,
+              "standard_integration_review": True, "integration_review_provider": "local-codex"}}
+    monkeypatch.setattr(pipeline_insights, "_matching_queue", lambda _: ("onebase", config, queue))
+    monkeypatch.setattr(pipeline_insights, "_tool_available", lambda *_: (True, ""))
+    monkeypatch.setattr(pipeline_insights, "_tool_preflight", lambda *a, **kw: preflight)
+    route = pipeline_insights.execution_route(SimpleNamespace(), "/the-skill")
+    assert route["review_recovery_provider"] == "local-codex" and route["next_already_run"]
+    assert "gate-fallback" in route["gate_command"] and "claim=12" in route["prompt"]
+    monkeypatch.setattr(pp, "run_health", lambda *a, **kw: h)
+    monkeypatch.setattr(pp, "ensure_identity", lambda *a: None)
+    from promptpilot import review_routing_policy
+    monkeypatch.setattr(review_routing_policy, "require_legacy", lambda *a: None)
+    lease = preflight["handoff"]["lease"]
+    assert handoff.gate(None, config, "review", lease)["mutation_authorized"] is False
+    snap["edges"][1]["node"]["body"] += "\nchanged"
+    with pytest.raises(pp.PipelineError, match="evidence changed"):
+        handoff.gate(None, config, "review", lease)
+    preflight["handoff"]["lease"] = "invalid"
+    assert pipeline_insights.execution_route(SimpleNamespace(), "/the-skill")["action"] == "block"
+
+
+@pytest.mark.parametrize("change", ["disabled", "edit", "duplicate", "complete", "label", "head", "author"])
+def test_no_ambiguous_review_recovery(config, change):
+    snap = pending_review(config)
+    claim = snap["edges"][-1]["node"]
+    if change == "disabled":
+        config.pop("recover_review_claim")
+    elif change == "edit":
+        claim["lastEditedAt"] = "2026-12-01"
+    elif change == "duplicate":
+        snap["edges"].append(copy.deepcopy(snap["edges"][-1]))
+    elif change == "complete":
+        epoch = pp.epoch(snap, "ivanarama")["hash"]
+        body = f"<!-- pp:head-reviewed {HEAD} review-comment=11 claim=12 epoch-sha256={epoch} -->"
+        snap["edges"].append(dict(cursor="13", node=dict(claim, body=body, id="13", fullDatabaseId="13")))
+    elif change == "label":
+        snap["labels"] = []
+    elif change == "author":
+        claim["author"]["login"] = "stranger"
+    else:
+        snap["headRefOid"] = "b"*40
+    target = dict(stage="review", head=HEAD, number=42)
+    if change in {"head", "edit"}:
+        with pytest.raises(pp.PipelineError):
+            handoff.pending_completion(snap, config, target)
+    else:
+        assert handoff.pending_completion(snap, config, target) is None
+
+
+def test_integration_only_signed_provider(config, monkeypatch):
+    config["integration_only_handoff"] = True
+    h = health()
+    preflight = pp.fallback_target(config, h, "review", h["integration_owner"],
+                                    "integration/base-sync state requires the full skill")
+    command = [sys.executable, "-m", "promptpilot.project_pipeline", "--config", "p.json", "next", "review"]
+    queue = {"id": "review", "execution": {"mode": "tool", "stage": "review", "command": command,
+              "standard_integration_review": True, "integration_review_provider": "local-codex"}}
+    monkeypatch.setattr(pipeline_insights, "_matching_queue", lambda _: ("onebase", config, queue))
+    monkeypatch.setattr(pipeline_insights, "_tool_available", lambda *_: (True, ""))
+    monkeypatch.setattr(pipeline_insights, "_tool_preflight", lambda *a, **kw: preflight)
+    route = pipeline_insights.execution_route(SimpleNamespace(), "/the-skill")
+    assert route["action"] == "prompt" and route["next_already_run"]
+    assert route["integration_review_provider"] == "local-codex"
+    assert route["target"]["number"] == 42
+    assert "gate-fallback" in route["gate_command"]
+    preflight["handoff"]["lease"] = "invalid"
+    assert pipeline_insights.execution_route(SimpleNamespace(), "/the-skill")["action"] == "block"
+    assert "handoff" not in pp.fallback_target(config, health("review"), "review",
+                                              dict(stage="review", number=42, head=HEAD), "other")

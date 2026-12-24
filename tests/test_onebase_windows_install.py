@@ -120,6 +120,23 @@ def test_worker_permissions(tmp_path, monkeypatch, series, stage, enabled, prepa
             launch_codex.main()
 
 
+@pytest.mark.parametrize("name,verb,mib,stopped", [
+    ("golangci-lint.exe", "run", 4097, True),
+    ("golangci-lint.exe", "run", 4096, False),
+    ("golangci-lint.exe", "version", 4097, False),
+    ("go.exe", "run", 4097, False),
+])
+def test_worker_scopes_lint_memory(name, verb, mib, stopped):
+    from types import SimpleNamespace
+    exits = []
+    child = SimpleNamespace(name=lambda: name, cmdline=lambda: [name, verb],
+                            memory_info=lambda: SimpleNamespace(private=mib * 2**20),
+                            terminate=lambda: exits.append(1), pid=9)
+    root = SimpleNamespace(children=lambda recursive: [child] if recursive else [])
+    launch_codex.check_lint_memory(root, 4096 * 2**20, SimpleNamespace(Error=OSError))
+    assert bool(exits) == stopped
+
+
 def test_waiting_for_ship_is_not_active_work():
     path = Path(install.__file__).with_name("profile.json")
     queues = {q["id"]: q for q in json.loads(path.read_text(encoding="utf8"))["queues"]}

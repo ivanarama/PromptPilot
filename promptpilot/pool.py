@@ -15,9 +15,10 @@ import sys
 import time
 
 if __package__:
-    from . import pool_meter, pool_intake
+    from . import pool_meter, pool_intake, pool_flow
 else:
     import pool_meter
+    import pool_flow
     import pool_intake
 
 STAGES = ("triage", "plan", "fix", "review", "merge", "tail")
@@ -31,12 +32,15 @@ CREATE TABLE IF NOT EXISTS node_pauses (name TEXT PRIMARY KEY REFERENCES nodes(n
 CREATE TABLE IF NOT EXISTS queue (
  repo TEXT, stage TEXT, enabled INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
  cooldown INTEGER DEFAULT 900, PRIMARY KEY(repo,stage));
+CREATE TABLE IF NOT EXISTS merge_priority (
+ repo TEXT PRIMARY KEY, signature TEXT NOT NULL, sent INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS requests (
  repo TEXT, stage TEXT, queued INTEGER, notified_until INTEGER DEFAULT 0, PRIMARY KEY(repo,stage));
 CREATE TABLE IF NOT EXISTS runs (
  id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, node TEXT, repo TEXT, stage TEXT,
  attempt TEXT, model TEXT, started INTEGER, seen INTEGER, phase TEXT, finished INTEGER,
  number INTEGER, revision TEXT, result TEXT, cost TEXT, exact INTEGER, status TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS pending_start(run INTEGER PRIMARY KEY, deadline INTEGER NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS owner ON runs(node) WHERE finished IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS target ON runs(repo,number) WHERE finished IS NULL;
 CREATE INDEX IF NOT EXISTS live ON runs(repo,stage) WHERE finished IS NULL;
@@ -163,6 +167,12 @@ def fleet_info(raw, now):
     free, floor = raw.get("disk_mib"), raw.get("disk_floor")
     if type(free) is int and -1 <= free < 2**50 and type(floor) is int and 0 < floor < 2**40:
         disk = {"disk_mib": free, "disk_floor": floor}
+    if raw.get("merge_git") in ("ok", "unsupported", "config"):
+        disk["merge_git"] = raw["merge_git"]
+    usage = raw.get("tokens_day")
+    if (isinstance(usage, list) and len(usage) == 3
+            and all(type(n) is int and 0 <= n < 10**12 for n in usage) and usage[2] <= usage[1]):
+        disk["tokens_day"] = usage
     meter = raw.get("gh_calls")
     if isinstance(meter, dict):
         disk["gh_calls"] = {k: v for k, v in meter.items() if k in ("graphql", "quota", "rest", "other")
@@ -180,6 +190,7 @@ class Coordinator:
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = directory / "pool.sqlite"
+        self.fix_routes = pool_flow.load_routes(directory/"fix-routes.json")
         hours = directory / "hours.json"
         self.hours = json.loads(hours.read_text(encoding="utf-8-sig")) if hours.exists() else {}
         for window in self.hours.values():
@@ -223,6 +234,23 @@ class Coordinator:
             if not node or node["name"] != data.get("node") or node["repo"] != data.get("repository"):
                 raise PermissionError
             name = node["name"]
+            # Only opt-in claims that never received permission to execute can expire.
+            # Serialize expiry with activation. Ordinary disconnected runs remain quarantined.
+            for pending in db.execute("""SELECT r.id,r.repo,r.stage FROM pending_start p
+                    JOIN runs r ON r.id=p.run WHERE p.deadline<=? AND r.finished IS NULL""", (now,)).fetchall():
+                db.execute("""UPDATE runs SET finished=?,phase='resolved',status='stopped',
+                              result='Start not acknowledged' WHERE id=?""", (now, pending["id"]))
+                db.execute("UPDATE queue SET due=MIN(due,?) WHERE repo=? AND stage=?",
+                           (now, pending["repo"], pending["stage"]))
+                self.wake_stage(db, pending["repo"], pending["stage"], now)
+            db.execute("DELETE FROM pending_start WHERE deadline<=?", (now,))
+            if action == "sample-core":
+                slot = db.execute("SELECT * FROM sample_slot WHERE repo=?", (node["repo"],)).fetchone()
+                require(slot and slot["node"] == name and slot["requested"] == data["requested"]
+                        and 0 <= now-slot["requested"] < 90)
+                if not db.execute("SELECT 1 FROM runs WHERE finished IS NULL").fetchone():
+                    pool_meter.balance(db, node["repo"], name, now, "idle", data["sample"])
+                return {"ok": True}
             if action == "cached-pr":
                 number = data["number"]
                 require(type(number) is int and number > 0)
@@ -230,6 +258,17 @@ class Coordinator:
                 row = cached and cached["rows"].get(str(number))
                 if not row or not row["pr"] or cached["generation"] != cached["scanned"]:
                     return {"item": None}
+                if "pending_head" in data:
+                    # A rollup can include optional checks. Allow one negative
+                    # hint per head per ten minutes. Never infer success.
+                    if (cached.get("mode") != "app" or not 0 <= now-cached["captured"] <= 120
+                            or row.get("ci") not in ("PENDING", "EXPECTED")
+                            or not row.get("head") or row["head"] != data["pending_head"]):
+                        return {"wait": False}
+                    db.execute("DELETE FROM ci_delay WHERE at<=?", (now-600,))
+                    inserted = db.execute("INSERT OR IGNORE INTO ci_delay VALUES(?,?,?,?)",
+                                          (node["repo"], number, row["head"], now)).rowcount
+                    return {"wait": bool(inserted)}
                 return {"captured": cached["captured"], "item": {
                     k: row.get(k) for k in ("number", "head", "comments", "ci", "review", "updated")}}
             if action == "intake":
@@ -266,12 +305,16 @@ class Coordinator:
                 require(isinstance(models, str) and len(models) <= 500)
                 db.execute("UPDATE nodes SET seen=?,models=?,state=? WHERE name=?",
                            (now, models, "paused" if data.get("paused") else "online", name))
+                pool_meter.activity(db, name, now, data.get("activity"))
                 info = fleet_info(data.get("fleet", {}), now)
                 db.execute("INSERT INTO fleet(name,info) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET info=excluded.info",
                            (name, json.dumps(info)))
                 db.execute("UPDATE fleet SET target=NULL WHERE name=? AND (expires<=? OR target=?)",
                            (name, now, info["active"]))
                 target = db.execute("SELECT target FROM fleet WHERE name=?", (name,)).fetchone()[0]
+                filters = data.get("filters")
+                if isinstance(filters, dict) and filters and set(filters) <= set(STAGES):
+                    self.app_observe(db, node["repo"], filters, now)
                 enabled = stages(data.get("available", [])).split(",")
                 if self.node_paused(db, name) or not in_hours(self.hours.get(name), now):
                     enabled = []
@@ -280,11 +323,13 @@ class Coordinator:
                 wake = []
                 if not data.get("paused") and not db.execute(
                         "SELECT 1 FROM runs WHERE node=? AND finished IS NULL", (name,)).fetchone():
+                    if "merge" in assigned and "merge" in enabled:
+                        self.prioritize_merge(db, node, now)
                     for row in db.execute("""SELECT r.stage FROM requests r JOIN queue q USING(repo,stage)
                         WHERE r.repo=? AND q.enabled AND r.notified_until<=? AND q.due<=?
                         AND (r.stage='fix' OR NOT EXISTS
                              (SELECT 1 FROM runs WHERE repo=r.repo AND finished IS NULL))
-                        ORDER BY r.queued""", (node["repo"], now, now)):
+                        ORDER BY (r.stage='merge') DESC,r.queued""", (node["repo"], now, now)):
                         stage = row["stage"]
                         if stage in assigned and stage in enabled:
                             db.execute("UPDATE requests SET notified_until=? WHERE repo=? AND stage=?",
@@ -292,12 +337,20 @@ class Coordinator:
                             wake.append(stage)
                             break
                     if not wake and db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (node["repo"],)).fetchone():
-                        self.dispatch_idle(db, node, now, set(assigned) & set(enabled), wake)
+                        self.dispatch_idle(db, node, now, set(assigned) & set(enabled), wake, data.get("filters"))
                     # Only wake a pending local FIX. Admission, budgets and binding remain mandatory.
                     if (not wake and "fix" in assigned and "fix" in enabled
                             and db.execute("SELECT 1 FROM refill WHERE repo=?", (node["repo"],)).fetchone()):
                         self.refill(db, node, now, wake)
                 reply = {"stages": assigned, "wake": wake}
+                if (data.get("idle_meter") is True and enabled and not data.get("paused") and not wake
+                        and not db.execute("SELECT 1 FROM runs WHERE finished IS NULL").fetchone()
+                        and not db.execute("""SELECT 1 FROM core_observation WHERE repo=? AND
+                            (at>? OR (remaining=0 AND reset>?))""", (node["repo"], now-300, now)).fetchone()
+                        and not db.execute("SELECT 1 FROM sample_slot WHERE repo=? AND requested>?",
+                                           (node["repo"], now-300)).fetchone()):
+                    db.execute("INSERT OR REPLACE INTO sample_slot VALUES(?,?,?)", (node["repo"], name, now))
+                    reply["sample_at"] = now
                 if target in info["profiles"] and not db.execute(
                         "SELECT 1 FROM runs WHERE node=? AND finished IS NULL", (name,)).fetchone():
                     reply["profile"] = target
@@ -325,12 +378,22 @@ class Coordinator:
             if run["finished"] is not None:
                 if (action == "finish" and run["phase"] == "done"
                         and run["status"] == data.get("status") and run["result"] == data.get("result", "")):
-                    return {"ok": True}
+                    return self.finish_receipt(db, run, now)
                 raise PermissionError
             rid = run["id"]
+            if db.execute("SELECT 1 FROM pending_start WHERE run=?", (rid,)).fetchone():
+                if action == "beat" and data.get("activate") is True and data.get("attempt") == run["attempt"]:
+                    db.execute("DELETE FROM pending_start WHERE run=?", (rid,))
+                elif action == "finish":
+                    db.execute("DELETE FROM pending_start WHERE run=?", (rid,))
+                else:
+                    return {"ok": False, "reason": "start not acknowledged"}
             if action == "resize":
                 # Serialized with claims. Only the ticket owner can grow its reservation.
                 cost, remaining, reserve = (counts(data[k]) for k in ("cost", "remaining", "reserve"))
+                floor = db.execute("SELECT amount FROM merge_floor WHERE run=?", (rid,)).fetchone()
+                if floor:
+                    reserve["core"] = max(reserve["core"], floor[0])
                 old = json.loads(run["cost"])
                 others = [json.loads(r[0]) for r in db.execute(
                     "SELECT cost FROM runs WHERE finished IS NULL AND id<>?", (rid,))]
@@ -358,6 +421,7 @@ class Coordinator:
                 return pool_meter.recommendation(db, run, now)
             if action == "finish":
                 pool_meter.finish(db, run, now, data.get("core_end"))
+                pool_meter.balance(db, run["repo"], name, now, "finish", data.get("core_end"))
                 status, result = data["status"], data.get("result", "")
                 require(status in ("completed", "failed", "cancelled", "pending", "rate_limited")
                         and isinstance(result, str) and len(result) <= 160)
@@ -372,8 +436,27 @@ class Coordinator:
                         db.execute("""INSERT OR IGNORE INTO requests(repo,stage,queued)
                                       SELECT repo,stage,? FROM queue JOIN review_wake USING(repo)
                                       WHERE repo=? AND stage='review' AND enabled""", (now, run["repo"]))
-                return {"ok": True}
-            if run["seen"] < now - STALE:
+                if (run["stage"] == "review" and status == "completed" and result == "ГОТОВО"
+                        and db.execute("SELECT 1 FROM bound_integration WHERE run=?", (rid,)).fetchone()
+                        and db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (run["repo"],)).fetchone()):
+                    # Remember the handoff even while another node is finishing FIX.
+                    # A wake requests normal MERGE election, never approval of a PR.
+                    self.wake_stage(db, run["repo"], "merge", now)
+                if status == "pending" and result.startswith("Бюджет GitHub API"):
+                    # Avoid repeating a full scan on this node after the execution
+                    # gate declined. Keep other nodes and all hard reserves intact.
+                    sample = db.execute("SELECT reset FROM quota_samples WHERE name=? AND stage=? ORDER BY checked DESC LIMIT 1",
+                                        (name, run["stage"])).fetchone()
+                    if sample and sample[0] and now < sample[0] <= now+3660:
+                        db.execute("""INSERT OR REPLACE INTO quota_retry(name,stage,retry)
+                                      VALUES(?,?,?)""", (name, run["stage"], min(now+600, sample[0])))
+                return self.finish_receipt(db, run, now)
+            # A disconnected run still owns its reservation. Only its authenticated
+            # heartbeat may refresh it, never a bind or a new claim.
+            if run["seen"] < now - STALE and not (
+                action == "beat" and data.get("attempt") == run["attempt"]
+                and run["phase"] in ("selecting", "running")
+            ):
                 return {"ok": False, "reason": "quarantine"}
             if action in ("merge-share", "merge-send", "merge-confirmed"):
                 require(run["stage"] == "merge" and run["phase"] == "running")
@@ -402,11 +485,21 @@ class Coordinator:
                         return {"ok": False}
                     db.execute("UPDATE runs SET phase='running',exact=0,seen=? WHERE id=?", (now, rid))
                     return {"ok": True}
+                if data.get("integration") is True:
+                    require(run["stage"] == "review")
+                    if db.execute("""SELECT 1 FROM runs WHERE repo=? AND id<>? AND finished IS NULL
+                                     AND stage<>'fix'""", (run["repo"], rid)).fetchone():
+                        return {"ok": False}
+                    db.execute("INSERT INTO bound_integration VALUES(?)", (rid,))
                 number, revision = data["number"], data["revision"]
                 require(type(number) is int and 0 < number < 2**63 and
                         re.fullmatch(r"[a-f0-9]{40}([a-f0-9]{24})?", revision))
                 require(not db.execute("SELECT 1 FROM fix_recovery WHERE repo=? AND number=? AND node<>?",
                                        (run["repo"], number, name)).fetchone())
+                if run["stage"] == "fix":
+                    require(number not in pool_flow.excluded(self.fix_routes, run["repo"], name))
+                    require(not any(item["repo"] == run["repo"] and item["number"] == number
+                                    for item in self.fix_cooldowns(db, now)))
                 # A different PR can be admitted only after the first election is durable.
                 db.execute("UPDATE runs SET phase='running',number=?,revision=? WHERE id=?",
                            (number, revision, rid))
@@ -414,6 +507,33 @@ class Coordinator:
                 raise ValueError
             db.execute("UPDATE runs SET seen=? WHERE id=?", (now, rid))
             return {"ok": True}
+
+    @staticmethod
+    def fix_cooldowns(db, now):
+        """Two consecutive terminal blockers on a bound target, across all nodes."""
+        return [dict(row) for row in db.execute("""
+            WITH recent AS (
+                SELECT repo,number,revision,finished,result,id,
+                       row_number() OVER (PARTITION BY repo,number ORDER BY id DESC) AS seq
+                FROM runs WHERE stage='fix' AND exact=1 AND number IS NOT NULL
+                  AND finished>? AND phase='done' AND status='completed'
+            )
+            SELECT a.repo,a.number,a.finished+14400 AS until,a.id AS run_id
+            FROM recent a JOIN recent b USING(repo,number,revision)
+            WHERE a.seq=1 AND b.seq=2 AND a.finished+14400>?
+              AND a.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
+              AND b.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
+              AND NOT EXISTS (SELECT 1 FROM fix_recovery f
+                              WHERE f.repo=a.repo AND f.number=a.number)
+            ORDER BY a.repo,a.number
+        """, (now-86400, now))]
+
+    def finish_receipt(self, db, run, now):
+        if run["stage"] == "fix" and run["exact"] and run["number"]:
+            for item in self.fix_cooldowns(db, now):
+                if item["run_id"] == run["id"]:
+                    return {"ok": True, "fix_cooldown": item}
+        return {"ok": True}
 
     @staticmethod
     def retry_selection(db, node, queue, now):
@@ -468,6 +588,30 @@ class Coordinator:
         return {"catalog": {**dict(row), "entries": json.loads(row["entries"])}}
 
     @staticmethod
+    def app_observe(db, repo, filters, now):
+        mirror = pool_meter.cache(now, repo)
+        if not mirror:
+            return
+        queues = {}
+        for stage, queries in filters.items():
+            # A count of recent merges is not the TAIL backlog.
+            if stage == "tail" and not queries:
+                continue
+            items = pool_meter.preview(mirror, stage, queries, now)
+            if items is None:
+                return
+            queues[stage] = len(items)
+        if queues:
+            # Nodes may run only part of the pipeline. Combine counters from
+            # the same App scan without carrying a queue across snapshots.
+            prior = db.execute("""SELECT queues FROM app_observation WHERE repo=?
+                AND generation=? AND captured=?""", (repo, mirror["generation"], mirror["captured"])).fetchone()
+            if prior:
+                queues = {**json.loads(prior["queues"]), **queues}
+            db.execute("INSERT OR REPLACE INTO app_observation VALUES(?,?,?,?,?)",
+                       (repo, mirror["generation"], mirror["captured"], now, json.dumps(queues)))
+
+    @staticmethod
     def observe(db, action, node, data, now):
         # Advisory counters can defer idle scans, never authorize a write.
         repo, name = node["repo"], node["name"]
@@ -486,6 +630,17 @@ class Coordinator:
             if pool_meter.upcoming(db, repo, now):
                 db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
                 return {"wait": 60}
+            # Use the App for bulk dashboard reads between periodic audits.
+            # Never publish these hints as a local execution snapshot.
+            app = db.execute("SELECT * FROM app_observation WHERE repo=? AND checked>?",
+                             (repo, now-90)).fetchone()
+            if app and 0 <= now-row["captured"] < pool_meter.QUIET_REFRESH:
+                mirror = pool_meter.cache(now, repo)
+                if (mirror and mirror["generation"] == mirror["scanned"] == app["generation"]
+                        and 0 <= now-app["captured"] < 900
+                        and set(json.loads(row["queues"])) - {"tail"} <= set(json.loads(app["queues"]))):
+                    db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
+                    return {"wait": 60}
             event_delay = pool_meter.observer_delay(db, row, now)
             if event_delay is not None:
                 if event_delay > 0:
@@ -518,33 +673,68 @@ class Coordinator:
         db.execute("UPDATE observations SET owner=NULL,ticket=NULL,expires=0,due=? WHERE repo=?", (due, repo))
         return {"wait": max(1, due-now)}
 
-    def dispatch_idle(self, db, node, now, available, wake):
+    def prioritize_merge(self, db, node, now):
+        repo = node["repo"]
+        if (not db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (repo,)).fetchone()
+                or db.execute("SELECT 1 FROM runs WHERE repo=? AND finished IS NULL", (repo,)).fetchone()
+                or db.execute("SELECT 1 FROM requests WHERE repo=? AND stage='merge'", (repo,)).fetchone()):
+            return
+        ready = pool_flow.candidates(pool_meter.cache(now, repo), now)
+        if not ready:
+            return
+        prior = db.execute("SELECT signature,sent FROM merge_priority WHERE repo=?", (repo,)).fetchone()
+        signature = digest(json.dumps(ready))
+        if prior and now-prior["sent"] < (3600 if signature == prior["signature"] else STALE):
+            return
+        if self.claim(db, node, {"stage": "merge"}, now, True).get("ok"):
+            # Hint only. The worker still elects and verifies the actual PR.
+            self.wake_stage(db, repo, "merge", now)
+            db.execute("INSERT OR REPLACE INTO merge_priority VALUES(?,?,?)", (repo, signature, now))
+
+    def dispatch_idle(self, db, node, now, available, wake, filters=None):
         """Notify one idle worker. The usual live election and admission still run."""
         repo = node["repo"]
         if db.execute("SELECT 1 FROM runs WHERE repo=? AND finished IS NULL", (repo,)).fetchone():
             return
         row = db.execute("SELECT * FROM catalog WHERE repo=? AND captured BETWEEN ? AND ?",
                          (repo, now - 299, now + 15)).fetchone()
-        if not row:
-            return
         if db.execute("SELECT 1 FROM idle_notice WHERE repo=? AND sent>?", (repo, now-STALE)).fetchone():
             return
-        catalog = json.loads(row["entries"])
-        for stage in ("merge", "review"):
-            items = catalog.get(stage)
-            if stage not in available or not items or not all(n > 0 for n in items):
+        catalog = json.loads(row["entries"]) if row else {}
+        mirror = pool_meter.cache(now, repo) if isinstance(filters, dict) and filters else None
+        for stage in ("merge", "review", "fix", "plan", "triage", "tail"):
+            if stage not in available:
+                continue
+            preview = pool_meter.preview(mirror, stage, filters.get(stage), now) if mirror and stage in filters else None
+            if preview is not None:
+                items = sorted(preview)
+                captured = mirror["captured"]
+                signature = digest(json.dumps(preview, sort_keys=True))
+            elif stage in ("merge", "review") and catalog.get(stage) and all(n > 0 for n in catalog[stage]):
+                items = sorted(catalog[stage])
+                captured = row["captured"]
+                signature = digest(json.dumps(items))
+            else:
+                continue
+            if not items:
                 continue
             if db.execute("SELECT 1 FROM requests WHERE repo=? AND stage=?", (repo, stage)).fetchone():
                 continue
             last = db.execute("SELECT finished FROM runs WHERE repo=? AND stage=? ORDER BY id DESC LIMIT 1",
                               (repo, stage)).fetchone()
-            if last and row["captured"] <= last["finished"]:
+            if last and captured <= last["finished"]:
                 continue
-            signature = digest(json.dumps(sorted(items)))
+            if preview is not None and stage not in ("merge", "review"):
+                # Heavy queues already have a schedule. Only accelerate a new
+                # webhook after their last run, never a periodic mirror refresh.
+                if not last or mirror["last_event"] <= last["finished"]:
+                    continue
             notice = db.execute("SELECT * FROM idle_notice WHERE repo=? AND stage=?", (repo, stage)).fetchone()
-            if notice and (notice["signature"] == signature or now - notice["sent"] < STALE):
+            if notice and ((notice["signature"] == signature and
+                            (preview is None or now-notice["sent"] < pool_meter.QUIET_REFRESH))
+                           or now - notice["sent"] < STALE):
                 continue
-            if not self.claim(db, node, {"stage": stage}, now, True).get("ok"):
+            if not self.claim(db, node, {"stage": stage, "exact": stage == "fix"}, now, True).get("ok"):
                 continue
             db.execute("INSERT OR REPLACE INTO idle_notice VALUES(?,?,?,?)", (repo, stage, signature, now))
             wake.append(stage)
@@ -594,16 +784,26 @@ class Coordinator:
                  or (stage == "review" and data.get("signed_review") is True))
         recovery = (db.execute("SELECT number,node FROM fix_recovery WHERE repo=?", (repo,)).fetchall()
                     if stage == "fix" else [])
+        cooldowns = ([item["number"] for item in self.fix_cooldowns(db, now)
+                      if item["repo"] == repo] if stage == "fix" else [])
+        if stage == "fix":
+            cooldowns.extend(pool_flow.excluded(self.fix_routes, repo, node["name"]))
+        if cooldowns and not exact:
+            return {"wait": "FIX cooldown requires exact selection"}
         if recovery and not exact:
             return {"wait": "FIX recovery requires exact selection"}
         busy = db.execute("SELECT * FROM runs WHERE finished IS NULL").fetchall()
         peers = [r for r in busy if r["repo"] == repo]
         if any(r["node"] == node["name"] for r in busy):
             return {"wait": "node busy"}
+        integration = bool(peers and db.execute("SELECT 1 FROM bound_integration WHERE run=?",
+                                                (peers[0]["id"],)).fetchone())
+        if integration and stage != "fix":
+            return {"wait": "repository busy"}
         # A scheduled FIX can race a queued MERGE even without a refill
         # notification. Preserve one parallel slot only for FIX work that
         # already started before the request. Never preempt a running task.
-        if (stage == "fix" or (stage == "review" and exact and peers)) and not recovery:
+        if stage in ("fix", "review", "plan", "triage", "tail") and not recovery:
             waiting = db.execute("""SELECT r.queued FROM requests r JOIN queue q USING(repo,stage)
                 WHERE r.repo=? AND r.stage='merge' AND q.enabled AND q.due<=?
                 AND EXISTS (SELECT 1 FROM nodes n JOIN availability a USING(name)
@@ -615,7 +815,11 @@ class Coordinator:
                 AND NOT EXISTS (SELECT 1 FROM requests f WHERE f.repo=r.repo
                                 AND f.stage='fix' AND f.queued<r.queued)""",
                 (repo, now, now-STALE, now)).fetchone()
-            if waiting and (not peers or waiting["queued"] <= peers[0]["started"]):
+            # Do not let a new REVIEW/PLAN take an idle repository while an
+            # available MERGE has already waited through a heartbeat window.
+            if (waiting and not integration and
+                    (stage == "fix" or peers or now-waiting["queued"] >= STALE) and
+                    (not peers or waiting["queued"] <= peers[0]["started"])):
                 return {"wait": "queued MERGE has priority"}
         if peers:
             # A whole-stage skill can touch any item. Only bound FIX and signed REVIEW work may overlap.
@@ -624,7 +828,23 @@ class Coordinator:
                 return {"wait": "repository busy"}
         elif queue["due"] > now and not (stage == "fix" and exact and self.retry_selection(db, node, queue, now)):
             return {"wait": "cooldown"}
+        mirror = pool_meter.cache(now, repo) if "filters" in data else None
+        preview = pool_meter.preview(mirror, stage, data.get("filters"), now)
+        signature = digest(json.dumps(preview, sort_keys=True)) if preview is not None else None
         if check:
+            if signature and not recovery and not peers and stage != "tail":
+                previous = db.execute("""SELECT p.signature,r.result,r.finished,r.status FROM pool_preview p
+                    JOIN runs r USING(repo,stage) WHERE p.repo=? AND p.stage=? ORDER BY r.id DESC LIMIT 1""",
+                    (repo, stage)).fetchone()
+                if (previous and previous["signature"] == signature and previous["status"] == "completed"
+                        and previous["result"] == "ПУСТО" and now-previous["finished"] < pool_meter.QUIET_REFRESH
+                        and not db.execute("SELECT 1 FROM requests WHERE repo=? AND stage=?", (repo, stage)).fetchone()
+                        and not db.execute("""SELECT 1 FROM merge_observations WHERE repo=? AND confirmed=0
+                            AND created>?""", (repo, now-86400)).fetchone()
+                        and mirror["last_event"] < previous["finished"]-5):
+                    db.execute("INSERT INTO admission_events VALUES(?,?,?,?,?,?,?)",
+                               (now, repo, node["name"], stage, "unchanged", None, None))
+                    return {"wait": "recent empty queue"}
             if stage in ("review", "merge") and pool_meter.idle_stage(db, repo, stage, now):
                 return {"wait": "recent empty queue"}
             if stage == "fix" and exact:
@@ -656,11 +876,32 @@ class Coordinator:
         # unexpired denials. A fresh claim replaces only its own hint.
         db.execute("DELETE FROM quota_retry WHERE retry<=? OR (name=? AND stage=?)",
                    (now, node["name"], stage))
+        pool_meter.balance(db, repo, node["name"], now, "claim", data.get("core_start"))
+        margin = 0
+        if "filters" in data:
+            db.execute("DELETE FROM admission_events WHERE at<?", (now-86400,))
+            require(all(type(data.get(key)) is int and 0 <= data[key] <= 10**9
+                        for key in ("ceiling", "execution_core", "merge_core")))
+            if stage != "merge" and not recovery:
+                protected = db.execute("""SELECT 1 FROM queue WHERE repo=? AND stage='merge' AND enabled""",
+                                       (repo,)).fetchone()
+                if protected:
+                    margin = data["merge_core"]
+                # Reserve the predicted execution cost across peers, not just the
+                # cheaper search. A later resize and live worker gate remain mandatory.
+                cost["core"] = pool_meter.scan_cost(db, repo, stage, now,
+                    max(cost["core"], data["execution_core"]), data["ceiling"])
+                reserve["core"] += margin
         for k in RESOURCES:
             total = sum(json.loads(r["cost"])[k] for r in busy)
             if remaining[k] < total + cost[k] + reserve[k]:
                 db.execute("INSERT OR REPLACE INTO budget_wait VALUES(?,?,?,?,?,?)",
                            (node["name"], stage, k, remaining[k], total + cost[k] + reserve[k], now))
+                if "filters" in data:
+                    reason = "peer" if remaining[k] >= cost[k]+reserve[k] else (
+                        "merge" if k == "core" and remaining[k] >= cost[k]+reserve[k]-margin else k)
+                    db.execute("INSERT INTO admission_events VALUES(?,?,?,?,?,?,?)",
+                               (now, repo, node["name"], stage, reason, remaining[k], total+cost[k]+reserve[k]))
                 # Never cache a denial caused solely by another run's temporary reservation.
                 if k == "core" and remaining[k] < cost[k] + reserve[k] and reset:
                     db.execute("INSERT INTO quota_retry(name,stage,retry) VALUES(?,?,?)",
@@ -675,6 +916,9 @@ class Coordinator:
                     "selecting" if exact else "running", json.dumps(cost), exact))
         db.execute("DELETE FROM budget_wait WHERE name=?", (node["name"],))
         rid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        if margin:
+            db.execute("DELETE FROM merge_floor WHERE run IN (SELECT id FROM runs WHERE finished IS NOT NULL)")
+            db.execute("INSERT INTO merge_floor VALUES(?,?)", (rid, reserve["core"]))
         measured = data.get("core_start")
         if (isinstance(measured, dict) and type(measured.get("remaining")) is int
                 and type(measured.get("reset")) is int and now < measured["reset"] <= now+3660
@@ -684,9 +928,14 @@ class Coordinator:
             pool_meter.record(db, rid, remaining["core"], reset)
         db.execute("UPDATE queue SET due=?+cooldown WHERE repo=? AND stage=?", (now, repo, stage))
         db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
-        excluded = {row["number"] for row in peers}
+        excluded = {row["number"] for row in peers} | set(cooldowns)
         excluded.update(row["number"] for row in recovery if row["node"] != node["name"])
-        if stage in ("review", "merge") and db.execute(
+        db.execute("DELETE FROM pool_preview WHERE repo=? AND stage=?", (repo, stage))
+        if signature:
+            db.execute("INSERT INTO pool_preview(repo,stage,signature,captured,items) VALUES(?,?,?,?,?)",
+                       (repo, stage, signature, mirror["captured"], len(preview)))
+            db.execute("INSERT OR REPLACE INTO idle_notice VALUES(?,?,?,?)", (repo, stage, signature, now))
+        elif stage in ("review", "merge") and db.execute(
                 "SELECT 1 FROM idle_dispatch WHERE repo=?", (repo,)).fetchone():
             cat = db.execute("SELECT entries FROM catalog WHERE repo=? AND captured>?", (repo, now-300)).fetchone()
             items = json.loads(cat["entries"]).get(stage) if cat else None
@@ -694,6 +943,9 @@ class Coordinator:
                 db.execute("INSERT OR REPLACE INTO idle_notice VALUES(?,?,?,?)",
                            (repo, stage, digest(json.dumps(sorted(items))), now))
         reply = {"ticket": token, "excluded": sorted(excluded), "exact": exact}
+        if data.get("confirm_start") is True:
+            db.execute("INSERT INTO pending_start VALUES(?,?)", (rid, now+STALE))
+            reply["confirm_start"] = True
         if stage == "merge":
             row = db.execute("""SELECT facts FROM merge_observations WHERE repo=? AND created>?
                 AND confirmed=0 ORDER BY created DESC,rowid DESC LIMIT 1""", (repo, now-86400)).fetchone()
@@ -719,6 +971,12 @@ class Coordinator:
                 require(re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?", url))
                 return {"url": url + self.team.call(name, data)["path"]}
             return self.team.call(name, data)
+        if action == "decisions":
+            if __package__:
+                from . import pool_decisions
+            else:
+                import pool_decisions
+            return pool_decisions.report(os.environ.get("PP_GITHUB_CACHE"), pool_meter.cache(now))
         if action == "profile":
             row = db.execute("SELECT info,seen FROM fleet JOIN nodes USING(name) WHERE name=?",
                              (data["node"],)).fetchone()
@@ -772,14 +1030,18 @@ class Coordinator:
             return {"now": now, "stale": STALE, "resources": coordinator_resources(self.db.parent),
                     "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
                     "team_enabled": self.team is not None,
+                    "economy": pool_meter.metrics(db, now),
                     "github": pool_meter.overview(now),
+                    "throughput": pool_flow.report(db, now, pool_meter.cache(now), STALE),
                     "quota": rows("""SELECT name,stage,remaining,checked,reset FROM quota_samples
                                      WHERE reset>%d ORDER BY checked DESC LIMIT 1""" % now),
                     "usage": rows("""SELECT m.*,r.repo,r.node,r.stage,r.started,r.finished FROM rest_meter m
                                       JOIN runs r ON m.run=r.id ORDER BY r.id DESC LIMIT 100"""),
                     "idle_dispatch": [r[0] for r in db.execute("SELECT repo FROM idle_dispatch")],
+                    "fix_cooldowns": self.fix_cooldowns(db, now),
                     "recovery": rows("SELECT repo,number,node,run_id FROM fix_recovery ORDER BY repo,number"),
                     "catalogs": rows("SELECT * FROM catalog WHERE captured>%d" % (now-900)),
+                    "app_observations": rows("SELECT * FROM app_observation WHERE checked>%d" % (now-90)),
                     "observations": rows("""SELECT repo,producer,captured,queues,scans,skips,owner,expires
                                             FROM observations ORDER BY repo"""),
                     "nodes": nodes,
@@ -892,7 +1154,7 @@ class Handler(BaseHTTPRequestHandler):
             require(isinstance(data, dict))
             action, token = self.path[4:], auth[7:]
             if getattr(self.server, "control", False):
-                if action not in {"status", "team-status", "profile", "assign", "node-pause", "schedule", "enqueue", "withdraw"}:
+                if action not in {"status", "decisions", "team-status", "profile", "assign", "node-pause", "schedule", "enqueue", "withdraw"}:
                     raise PermissionError
                 key = self.server.pool.key.with_name("control.key").read_text(encoding="ascii").strip()
                 if len(key) < 40 or not secrets.compare_digest(digest(token), digest(key)):
@@ -916,7 +1178,7 @@ def exchange():
     """One node message on SSH stdin. No administrative actions or arbitrary destinations."""
     request = json.loads(sys.stdin.buffer.readline(16385))
     action = request["action"]
-    require(action in ("intake", "resize", "cached-pr", "forecast", "catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
+    require(action in ("sample-core", "intake", "resize", "cached-pr", "forecast", "catalog", "hello", "check", "claim", "beat", "bind", "finish", "observe", "publish", "release",
                        "merge-ci", "merge-share", "merge-send", "merge-confirmed"))
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}", request["token"]))
     with closing(http.client.HTTPConnection("127.0.0.1", 8741, timeout=8)) as connection:

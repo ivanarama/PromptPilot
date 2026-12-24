@@ -209,11 +209,16 @@ class Gateway:
                         rows[n]["head"] = sha
                 if len(heads) < 100:
                     break
+        history = None
         if token:
+            if __package__:
+                from .pool_flow import merged_history
+            else:
+                from pool_flow import merged_history
             query = """query($owner:String!, $name:String!, $cursor:String) {
               repository(owner:$owner,name:$name) {
                 pullRequests(first:50,states:OPEN,after:$cursor) {
-                  nodes {number headRefOid reviewDecision commits(last:1) {
+                  nodes {number headRefOid reviewDecision isDraft mergeStateStatus commits(last:1) {
                     nodes {commit {statusCheckRollup {state}}}}}
                   pageInfo {hasNextPage endCursor}
                 }
@@ -221,12 +226,21 @@ class Gateway:
             }"""
             owner, name = self.repo.split("/")
             cursor = None
+            history_query = query.replace("pullRequests(first:50", """
+                history:pullRequests(first:50,states:MERGED,baseRefName:"main",
+                                      orderBy:{field:UPDATED_AT,direction:DESC}) {
+                  nodes {number mergedAt updatedAt}
+                  pageInfo {hasNextPage}
+                }
+                pullRequests(first:50""")
             for _ in range(40):
-                obj, _headers = api("graphql", token, dict(query=query, variables=dict(
+                obj, _headers = api("graphql", token, dict(query=query if cursor else history_query, variables=dict(
                     owner=owner, name=name, cursor=cursor)))
                 calls += 1
                 if obj.get("errors"):
                     raise ValueError
+                if cursor is None:
+                    history = merged_history(obj["data"]["repository"].get("history"))
                 prs = obj["data"]["repository"]["pullRequests"]
                 for pr in prs["nodes"]:
                     row = rows.get(str(pr["number"]))
@@ -234,6 +248,7 @@ class Gateway:
                         commits = pr["commits"]["nodes"]
                         roll = commits[0]["commit"]["statusCheckRollup"] if commits else None
                         row.update(head=pr["headRefOid"], review=pr["reviewDecision"],
+                                   draft=pr.get("isDraft"), merge_state=pr.get("mergeStateStatus"),
                                    ci=roll["state"] if roll else None)
                 if not prs["pageInfo"]["hasNextPage"]:
                     break
@@ -246,8 +261,32 @@ class Gateway:
                 c["changed"] = []
             c.update(captured=int(time.time()), rows=rows, scanned=generation, hits=c["hits"]+hits,
                      requests=c["requests"]+calls, remaining=remaining,
-                     mode="app" if token else "public", failure=None)
+                     mode="app" if token else "public", failure=None, merged_main=history)
             dump(self.public, c)
+
+        if token and time.time() - (c.get("delivery") or {}).get("at", 0) > 900:
+            try:
+                if __package__:
+                    from .pool_flow import delivery
+                else:
+                    from pool_flow import delivery
+                snapshot = delivery(self.repo, int(time.time()), lambda q, body: api(q, token, body)[0])
+                with self.lock:
+                    c["delivery"] = snapshot
+                    dump(self.public, c)
+            except Exception:
+                print("Delivery report unavailable", flush=True)
+        if token and (self.root/"decision-rules.json").exists():
+            try:
+                if __package__:
+                    from . import pool_decisions
+                else:
+                    import pool_decisions
+                pool_decisions.refresh(self.root, dict(c, scanned=generation, rows=rows),
+                                       lambda q: api("graphql", token, {"query": q})[0])
+            except Exception:
+                # A failed optional report must not invalidate the scheduling cache.
+                print("Decision report unavailable", flush=True)
 
     def loop(self):
         due = 0

@@ -1086,7 +1086,7 @@ def _effective_timeout(task):
     return None if TASK_TIMEOUT == 0 else TASK_TIMEOUT
 
 
-def _recur_after_run(task):
+def _recur_after_run(task, *, fix_cooldown_until=None):
     """Продлить расписание после завершившегося прогона — успешного или нет.
 
     Раньше следующее вхождение создавалось только на успешном пути, и первое же
@@ -1112,6 +1112,10 @@ def _recur_after_run(task):
         return
     _maybe_recur(fresh, failed=fresh.status.value == "failed")
     if fresh.series_id:
+        # The repeat guard inside _maybe_recur can create a pause for this very
+        # occurrence. Only acknowledge a still-live exact FIX exclusion afterwards.
+        if fix_cooldown_until and fix_cooldown_until > time.time():
+            db.resume_resolved_pipeline_blocker(fresh.series_id, fresh.id)
         db.consume_pipeline_series_wake(fresh.series_id)
 
 
@@ -1649,6 +1653,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     target_heartbeat = None
     prepared_review = None
     integration_provider = None
+    recovery_provider = None
     escalation_provider = None
     if task.series_id:
         try:
@@ -1741,6 +1746,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             agent_prompt += "\n\n" + readiness["prompt_constraint"]
         prepared_review = route.get("prepared_review")
         integration_provider = route.get("integration_review_provider")
+        recovery_provider = route.get("review_recovery_provider")
         escalation_provider = route.get("review_escalation_provider")
         if prompt_constraint and prompt_constraint not in agent_prompt:
             agent_prompt += "\n\n" + prompt_constraint
@@ -1813,10 +1819,10 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         elif route.get("mode") == "tool":
             print(f"  -> Pipeline tool route: {route['queue_id']}")
 
-    provider = integration_provider or escalation_provider or task.provider or DEFAULT_CLI
+    provider = integration_provider or escalation_provider or recovery_provider or task.provider or DEFAULT_CLI
 
     provider_cfg = load_providers().get(provider, {})
-    if integration_provider or escalation_provider:
+    if integration_provider or escalation_provider or recovery_provider:
         from .config import provider_is_codex
         if (workorder_check is not None or pipeline_replicas or prepared_review or task.session_id
                 or getattr(task, "machine", None) or task.detached or getattr(task, "worktree", False)
@@ -1826,6 +1832,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             _mark_failed(task, "Полный REVIEW требует отдельный локальный Codex со stdin", exit_code=-1)
             return
         kind = "Третий круг REVIEW" if escalation_provider else "Интеграционное REVIEW"
+        if recovery_provider:
+            kind = "Восстановление REVIEW"
         print(f"  -> {kind} через {provider}")
     if workorder_check is not None:
         provider_cfg = workorder_check.provider_snapshot(task, provider_cfg)
@@ -2453,9 +2461,10 @@ def execute_task(task, admission_complete=None):
         # task's reservation; a hard process crash is recovered by the lease
         # TTL in the database.
         provider_stopped = _close_registered_provider_tree(task.id)
+        fix_cooldown_until = None
         if pool_attempt is not None:
             try:
-                pool_attempt.close(task, provider_stopped)
+                fix_cooldown_until = pool_attempt.close(task, provider_stopped)
             except Exception as exc:
                 print(f"Pool completion needs reconciliation ({type(exc).__name__})", flush=True)
         if not provider_stopped:
@@ -2471,7 +2480,10 @@ def execute_task(task, admission_complete=None):
                 flush=True,
             )
         try:
-            _recur_after_run(task)
+            if fix_cooldown_until:
+                _recur_after_run(task, fix_cooldown_until=fix_cooldown_until)
+            else:
+                _recur_after_run(task)
         except Exception as exc:
             print(f"  !! не смог продлить расписание #{task.id}: {exc}", flush=True)
         try:

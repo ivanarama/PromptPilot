@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 from .pool_team import LOGIN, STAGES, digest, require
+from . import team_limits
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -195,7 +196,7 @@ def execute(config, job, model, drafts, fence):
         return dict(revision=obj["head"]["sha"] if stage == "review" else base, report=answer[:6000])
 
 
-def once(config, stages, model, drafts):
+def once(config, stages, model, drafts, charge=None):
     job = call(config, "claim", stages=stages)
     if "wait" in job:
         return job["wait"]
@@ -220,6 +221,8 @@ def once(config, stages, model, drafts):
     thread.start()
     try:
         try:
+            if charge is not None:
+                charge()
             result = execute(config, job, model, drafts, fence)
         except Exception as exc:
             call(config, "fail", lease=lease, report="Execution stopped: " + type(exc).__name__)
@@ -282,11 +285,30 @@ def main():
     parser.add_argument("--repo")
     parser.add_argument("--model")
     parser.add_argument("--publish-drafts", action="store_true")
-    parser.add_argument("--once", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="Poll once for at most one task")
+    mode.add_argument("--auto", action="store_true", help="Keep polling within local limits")
+    mode.add_argument("--limits", action="store_true", help="Check local rules without requesting work")
     parser.add_argument("--stages", nargs="+", choices=STAGES)
     args = parser.parse_args()
     if os.name == "posix":
         os.umask(0o077)
+    root = Path.home()/".promptpilot-team"
+    policy = team_limits.settings(root)
+    print("Local settings:", root/"limits.json", policy, flush=True)
+    if args.limits:
+        print("Schedule:", "open" if team_limits.in_hours(policy["hours"], team_limits.datetime.now())
+              else "outside local hours")
+        try:
+            limits = team_limits.read_quota()
+        except (OSError, subprocess.SubprocessError):
+            limits = {}
+        for key in ("primary", "secondary"):
+            slot = limits.get(key)
+            if isinstance(slot, dict) and type(slot.get("usedPercent")) is int:
+                print(slot.get("windowDurationMins"), "minutes:", 100-slot["usedPercent"], "% remaining")
+        print("Quota:", team_limits.quota_reason(policy, limits) or "ok")
+        return
     if not shutil.which("codex") or not shutil.which("git") or not shutil.which("gh"):
         parser.error("git, gh and codex are required")
     if args.connect:
@@ -298,6 +320,9 @@ def main():
         if not args.repo:
             parser.error("--join requires --repo owner/name")
         join(args.config, args.join, args.repo.lower())
+    if not (args.once or args.auto):
+        print("No tasks requested. Use --config", args.config, "with --once or --auto.")
+        return
     config = json.loads(args.config.read_text(encoding="utf-8"))
     require(login() == config["login"])
     stages = [s for s in config["stages"].split(",") if s in STAGES
@@ -306,7 +331,8 @@ def main():
         parser.error("no permitted stages; FIX requires --publish-drafts")
     while True:
         try:
-            state = once(config, stages, args.model, args.publish_drafts)
+            state = team_limits.guarded(root, lambda charge: once(config, stages, args.model,
+                                                                  args.publish_drafts, charge))
         except HTTPError as exc:
             if exc.code < 500:
                 raise SystemExit(f"Access denied or job no longer valid ({exc.code})") from None
@@ -316,7 +342,7 @@ def main():
         print(state, flush=True)
         if args.once or state in ("limit", "unresolved"):
             break
-        time.sleep(60 if state != "submitted" else 10)
+        time.sleep(10 if state == "submitted" else 60 if state in ("empty", "offline") else 300)
 
 
 if __name__ == "__main__":
