@@ -1578,3 +1578,16 @@ def test_signed_recovery_beside_fix_requires_different_target(hub, tmp_path, mon
     finally:
         attempt.stop.set()
         pool_worker.current.reset(attempt.context)
+
+
+def test_waiting_merge_gets_first_idle_slot_before_review(hub, monkeypatch):
+    _, _, req = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    req(None, "enqueue", repo=REPO, stage="merge")
+    monkeypatch.setattr(pool.time, "time", lambda: 100000 + pool.STALE)
+    req(0, "hello", available=["merge"])
+    assert req(1, "check", **offer("review", False), signed_review=True)["wait"] == "queued MERGE has priority"
+    req(0, "hello", available=[])
+    assert req(1, "check", **offer("review", False), signed_review=True)["ok"]

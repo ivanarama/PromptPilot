@@ -803,7 +803,7 @@ class Coordinator:
         # A scheduled FIX can race a queued MERGE even without a refill
         # notification. Preserve one parallel slot only for FIX work that
         # already started before the request. Never preempt a running task.
-        if (stage == "fix" or (stage == "review" and exact and peers)) and not recovery:
+        if stage in ("fix", "review", "plan", "triage", "tail") and not recovery:
             waiting = db.execute("""SELECT r.queued FROM requests r JOIN queue q USING(repo,stage)
                 WHERE r.repo=? AND r.stage='merge' AND q.enabled AND q.due<=?
                 AND EXISTS (SELECT 1 FROM nodes n JOIN availability a USING(name)
@@ -815,7 +815,11 @@ class Coordinator:
                 AND NOT EXISTS (SELECT 1 FROM requests f WHERE f.repo=r.repo
                                 AND f.stage='fix' AND f.queued<r.queued)""",
                 (repo, now, now-STALE, now)).fetchone()
-            if waiting and not integration and (not peers or waiting["queued"] <= peers[0]["started"]):
+            # Do not let a new REVIEW/PLAN take an idle repository while an
+            # available MERGE has already waited through a heartbeat window.
+            if (waiting and not integration and
+                    (stage == "fix" or peers or now-waiting["queued"] >= STALE) and
+                    (not peers or waiting["queued"] <= peers[0]["started"])):
                 return {"wait": "queued MERGE has priority"}
         if peers:
             # A whole-stage skill can touch any item. Only bound FIX and signed REVIEW work may overlap.
