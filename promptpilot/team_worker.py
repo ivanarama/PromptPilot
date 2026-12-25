@@ -258,6 +258,7 @@ REASONS = {
     "empty": "Подходящих заданий пока нет. Лимит не расходуется.",
     "outside local hours": "Сейчас вне локального расписания в limits.json.",
     "daily limit": "Достигнут суточный лимит на этом ПК или приём выключен в limits.json.",
+    "weekly only": "Codex передал только недельный лимит. Нажмите «Проверить остаток». Если у вас нет лимита на 5 ч, очистите резерв 5 ч и сохраните настройки.",
     "quota unknown": "Нет полных актуальных данных Codex. Проверьте --limits и настройки резервов.",
     "quota exhausted": "Codex сообщил об исчерпании лимита.",
     "reserve_week": "Остаток Codex не превышает недельный резерв.",
@@ -534,7 +535,7 @@ def main():
             slot = limits.get(key)
             if isinstance(slot, dict) and type(slot.get("usedPercent")) is int:
                 print(slot.get("windowDurationMins"), "minutes:", 100-slot["usedPercent"], "% remaining")
-        reason = (team_limits.quota_reason(policy, limits) if args.provider == "codex"
+        reason = (team_limits.quota_status(policy, limits) if args.provider == "codex"
                   else team_providers.check_reserves(root,args.provider,policy,False))
         if reason == "quota unknown" and args.provider != "codex":
             print("Нет свежих данных провайдера. Только ручной запуск --once --confirm-single.")

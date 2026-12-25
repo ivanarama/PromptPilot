@@ -99,3 +99,31 @@ def test_timeout_report_is_sanitized(monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         w.once({}, ["review"], None, False)
     assert events == ["Execution stopped: TimeoutExpired (git clone, 600s)"]
+
+
+@pytest.mark.parametrize("window", ["primary", "secondary"])
+def test_weekly_only_needs_explicit_save(panel, monkeypatch, window):
+    limits = dash.limits
+    original = limits.settings(panel.root)
+    week = dict(windowDurationMins=10080, resetsAt=int(time.time())+600, usedPercent=21)
+    slots = {window:week}
+    monkeypatch.setattr(limits, "read_quota", lambda: slots)
+    panel.run(1, outside=True)
+    assert panel.message == w.REASONS["weekly only"]
+    info = panel.action("quota", {})
+    assert info["weeklyOnly"] and info["windows"] == [[10080,79]]
+    assert limits.settings(panel.root) == original
+    panel.action("settings", dict(previous=original, policy=dict(original,reserve_5h=None)))
+    assert not panel.action("quota", {})["weeklyOnly"]
+    assert limits.guarded(panel.root, lambda charge:"ready", outside_once=True) == "ready"
+    week["usedPercent"] = 30
+    assert limits.guarded(panel.root, lambda charge:pytest.fail(), outside_once=True) == "reserve_week"
+
+
+def test_no_weekly_suggestion_for_bad_data(panel, monkeypatch):
+    week = dict(windowDurationMins=10080, resetsAt=int(time.time())+600, usedPercent=21)
+    for slots in ({}, dict(primary=dict(week,resetsAt=1)), dict(primary=dict(week,usedPercent=-1)),
+                  dict(primary=week,limitId="other"), dict(primary=week,secondary={}),
+                  dict(primary=week,secondary=dict(week,windowDurationMins=300))):
+        monkeypatch.setattr(dash.limits, "read_quota", lambda: slots)
+        assert not panel.action("quota", {})["weeklyOnly"]

@@ -83,6 +83,16 @@ def read_quota():
     return result
 
 
+def quota_status(policy, limits):
+    reason = quota_reason(policy, limits)
+    # Suggest a change only when a single valid weekly window explains the block.
+    # Never use the hypothetical policy to authorize a claim.
+    if (reason == "quota unknown" and policy["reserve_5h"] is not None
+            and quota_reason(dict(policy, reserve_5h=None), limits) in ("", "reserve_week")):
+        return "weekly only"
+    return reason
+
+
 def quota_reason(policy, limits):
     if not isinstance(limits, dict) or limits.get("limitId") not in (None, "codex"):
         return "quota unknown"
@@ -171,6 +181,6 @@ def guarded(root, poll, provider="codex", confirmed=False, outside_once=False):
                 limits = read_quota()
             except (OSError, subprocess.SubprocessError):
                 return "quota unknown"
-            return quota_reason(policy, limits) or check() or poll(charge)
+            return quota_status(policy, limits) or check() or poll(charge)
         finally:
             db.close()

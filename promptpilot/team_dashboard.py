@@ -149,17 +149,19 @@ class Panel:
             policy = limits.settings(self.root)
             if provider == "codex":
                 slots = limits.read_quota()
-                reason = limits.quota_reason(policy, slots)
+                reason = limits.quota_status(policy, slots)
             else:
                 slots = providers.claude_quota(self.root) if provider == "claude" else {}
                 reason = providers.check_reserves(self.root,provider,policy,False)
                 if reason == "quota unknown":
                     reason = "Нет свежих данных этого провайдера"
-            return dict(reason=worker.REASONS.get(reason, reason), windows=[
+            weekly = provider == "codex" and reason == "weekly only"
+            return dict(weeklyOnly=weekly, reason=("Codex передал только недельный лимит."
+                        if weekly else worker.REASONS.get(reason, reason)), windows=[
                 [s["windowDurationMins"], 100-s["usedPercent"]] for s in
                 (slots.get("primary"), slots.get("secondary")) if isinstance(s,dict)
                 and type(s.get("usedPercent")) is int and s.get("windowDurationMins") in (300,10080)
-                and (s.get("resetsAt") or 0) > time.time()])
+                and type(s.get("resetsAt")) is int and s["resetsAt"] > time.time()])
         if name == "telegram":
             bot = (data["token"], data["chat"])
             telegram(bot, "Уведомления подключены до закрытия кабинета")
@@ -288,6 +290,10 @@ th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#
 <p>Без автозапуска. Пустая очередь завершает запуск. Закрытие вкладки не останавливает уже запрошенную серию.</p></section>
 <div class="grid"><section><h2>Мои ограничения</h2><div id="limits"></div><p id="reserve"></p>
 <button id="check">Проверить остаток</button><p id="quota"></p>
+<div id="weeklyHint" hidden>
+<p>Если в вашем аккаунте Codex нет лимита на 5 часов, оставьте только недельный резерв. Изменение затронет все профили на этом ПК после сохранения.</p>
+<button id="weeklyOnly">Очистить поле «Резерв 5 ч»</button>
+</div>
 <small>Проверка перед каждым заданием. Начатая работа может затронуть резерв.</small>
 <details id="prefs"><summary>Настроить часы и лимиты</summary>
 <p>Для всех профилей этого ПК, включая уже настроенный автозапуск. Время местное. Конец суток — 24:00.</p>
@@ -337,13 +343,13 @@ function fill(p){
  previous=p;el('hours').value=p.hours;el('daily').value=p.daily;
  el('short').value=p.reserve_5h??'';el('week').value=p.reserve_week
 }
-el('provider').onchange=()=>{el('model').value='';el('confirmSingle').checked=false;put('quota','');gate()};
+el('provider').onchange=()=>{el('weeklyHint').hidden=true;el('model').value='';el('confirmSingle').checked=false;put('quota','');gate()};
 el('model').oninput=el('outsideOnce').onchange=el('confirmSingle').onchange=gate;
 el('allDay').onclick=()=>el('hours').value='00:00-24:00';
 el('save').onclick=async()=>{
  const policy={daily:el('daily').valueAsNumber,hours:el('hours').value.trim(),
  reserve_5h:el('short').value===''?null:el('short').valueAsNumber,reserve_week:el('week').valueAsNumber};
- try{await api('settings',{policy,previous});put('error','');fill(policy);el('prefs').open=false;el('outsideOnce').checked=false}
+ try{await api('settings',{policy,previous});put('error','');fill(policy);el('weeklyHint').hidden=true;put('quota','Настройки сохранены. Проверьте остаток ещё раз.');el('prefs').open=false;el('outsideOnce').checked=false}
  catch{put('error','Проверьте часы, лимиты и отсутствие активной работы. Если файл менялся, обновите страницу.')}
  await status()
 };
@@ -390,7 +396,16 @@ el('start').onclick=()=>{
 el('stop').onclick=()=>action('stop');el('reload').onclick=refresh;
 el('off').onclick=()=>action('disconnect');
 el('test').onclick=()=>{const token=el('token').value.trim();el('token').value='';action('telegram',{token,chat:el('chat').value.trim()})};
-el('check').onclick=async()=>{el('check').disabled=true;try{const q=await api('quota',{provider:el('provider').value});
+el('weeklyOnly').onclick=()=>{
+ el('prefs').open=true;el('short').value='';el('weeklyHint').hidden=true;
+ put('quota','Проверьте недельный резерв и нажмите «Сохранить настройки».');el('save').focus()
+};
+el('check').onclick=async()=>{
+ const provider=el('provider').value;
+ el('check').disabled=true;el('weeklyHint').hidden=true;put('quota','Проверяю остаток…');
+ try{const q=await api('quota',{provider});
+ if(provider!==el('provider').value)return;
+ el('weeklyHint').hidden=!q.weeklyOnly;
  put('quota',q.windows.map(w=>(w[0]===300?'5 ч':'Неделя')+' — '+w[1]+'%').concat(q.reason).filter(Boolean).join(' · '))}
  catch{put('quota','Данные провайдера недоступны')}finally{el('check').disabled=false}};
 status();setInterval(status,3000);setInterval(refresh,60000)
