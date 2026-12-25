@@ -354,3 +354,70 @@ def test_invalid_batch_rejected(args, monkeypatch):
     with pytest.raises(SystemExit) as error:
         worker.main()
     assert error.value.code == 2
+
+
+def test_public_requests_are_scoped_and_independent(tmp_path, monkeypatch):
+    from http.server import ThreadingHTTPServer
+    from urllib.request import urlopen
+    b = team.Team(tmp_path / "requests.db", public_repo=REPO)
+    monkeypatch.setattr(worker, "login", lambda: "helper")
+    with ThreadingHTTPServer(("127.0.0.1", 0), team.Gateway) as server:
+        server.team = b
+        server.public_url = "https://worker.example.com"
+        server.bundle = team.client_bundle()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            with urlopen(base + "/join/project") as page:
+                assert b"--connect https://worker.example.com/join/example/project" in page.read()
+            assert not b.call("status", {})["members"]
+            with pytest.raises(HTTPError):
+                urlopen(base + "/join/other")
+
+            def approve(_):
+                m = b.call("status", {})["members"][0]
+                assert not m["joined"] and m["capacity"] == 1
+                cfg = json.loads(path.read_text())
+                with pytest.raises(HTTPError) as exc:
+                    worker.call(cfg, "claim", stages=["review"])
+                assert exc.value.code == 403
+                b.call("approve", dict(id=m["id"], fingerprint=m["fingerprint"]))
+
+            monkeypatch.setattr(worker.time, "sleep", approve)
+            configs = []
+            for i in range(2):
+                path = tmp_path / f"device{i}.json"
+                worker.connect(path, base + "/join/" + REPO)
+                configs.append(json.loads(path.read_text()))
+            members = b.call("status", {})["members"]
+            assert len(members) == 2 and all(m["stages"] == "review" for m in members)
+            b.call("revoke", {"id": members[0]["id"]})
+            with pytest.raises(HTTPError):
+                worker.call(configs[1], "history")
+            offer(b)
+            assert worker.call(configs[0], "claim", stages=["review"])["number"] == 2
+        finally:
+            server.shutdown()
+
+
+def test_public_applications_opt_in_expiry_and_cap(broker, monkeypatch):
+    request = dict(code=None, repo=REPO, login="helper", stages=["fix"], capacity=100)
+    token = team.secrets.token_urlsafe(32)
+    with pytest.raises(PermissionError):
+        broker.call("pair", request, bearer=token)
+    broker.public_repo = REPO
+    with pytest.raises(PermissionError):
+        broker.call("pair", dict(request, repo="other/repo"), bearer=token)
+    for _ in range(2):
+        assert broker.call("pair", request, bearer=token) == dict(approved=False, stages="review")
+    assert len(broker.call("status", {})["members"]) == 1
+    for _ in range(31):
+        broker.call("pair", request, bearer=team.secrets.token_urlsafe(32))
+    with pytest.raises(PermissionError):
+        broker.call("pair", request, bearer=team.secrets.token_urlsafe(32))
+    now = team.time.time()
+    monkeypatch.setattr(team.time, "time", lambda: now+86401)
+    with pytest.raises(PermissionError):
+        broker.call("pair", request, bearer=token)
+    broker.call("pair", request, bearer=team.secrets.token_urlsafe(32))
+    assert len(broker.call("status", {})["members"]) == 1

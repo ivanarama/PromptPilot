@@ -293,11 +293,13 @@ def once(config, stages, model, drafts, charge=None):
 def connect(path, url):
     import secrets
     match = re.fullmatch(r"(https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?|http://127\.0\.0\.1:[0-9]{1,5})"
-                         r"/join/(" + LOGIN + r"/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99})/([A-Za-z0-9_-]{43})", url)
+                         r"/join/(" + LOGIN + r"/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99})(?:/([A-Za-z0-9_-]{43}))?", url)
     if not match:
         raise SystemExit("Invalid invitation URL")
     endpoint, repo, code = match.groups()
-    path = path or Path.home()/".promptpilot-team"/(digest(code)[:20] + ".json")
+    import hashlib
+    profile = digest(code) if code else hashlib.sha256(url.encode()).hexdigest()
+    path = path or Path.home()/".promptpilot-team"/(profile[:20] + ".json")
     if path.exists():
         cfg = json.loads(path.read_text(encoding="utf-8"))
         require(cfg["url"] == endpoint and cfg["repo"] == repo and cfg["login"] == login())
@@ -321,7 +323,7 @@ def connect(path, url):
             print("Connected. Config:", path, flush=True)
             return path
         time.sleep(10)
-    raise SystemExit("Invitation expired")
+    raise SystemExit("Approval pending. Repeat --connect with the same link and profile.")
 
 
 def main():

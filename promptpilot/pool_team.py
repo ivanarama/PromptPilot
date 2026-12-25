@@ -44,7 +44,10 @@ def digest(value):
 
 
 class Team:
-    def __init__(self, path):
+    def __init__(self, path, *, public_repo=None):
+        if public_repo is not None:
+            require(re.fullmatch(LOGIN + "/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", public_repo))
+        self.public_repo = public_repo
         self.path = Path(path)
         self.path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
         with closing(sqlite3.connect(self.path)) as db:
@@ -66,6 +69,10 @@ class Team:
             if action == "pair":
                 code, login = data.get("code"), data.get("login")
                 require(isinstance(login, str) and re.fullmatch(LOGIN, login))
+                if "code" in data and code is None:
+                    if not self.public_repo or data.get("repo") != self.public_repo:
+                        raise PermissionError
+                    return self._apply(db, now, key, login.lower())
                 row = db.execute("""SELECT m.*,p.device FROM members m JOIN pairing p ON m.id=p.member
                     WHERE p.link=? AND m.revoked=0 AND m.repo=?""",
                     (digest(code), data["repo"])).fetchone()
@@ -152,6 +159,32 @@ class Team:
             db.execute("UPDATE jobs SET state=?,finished=?,report=?,revision=?,pr=? WHERE id=?",
                        ("submitted" if action == "submit" else "quarantine", now, report, rev, pr, job["id"]))
             return {"ok": True}
+
+    def _apply(self, db, now, key, login):
+        # BEGIN IMMEDIATE serializes registration. NULL links mark public applications.
+        row = db.execute("""SELECT m.*, p.link FROM pairing p JOIN members m
+            ON m.id=p.member WHERE p.device=?""", (key,)).fetchone()
+        if row:
+            if (row["link"] is not None or row["repo"] != self.public_repo
+                    or row["login"] != login or row["revoked"] or row["expires"] <= now
+                    or (not row["credential"] and row["until"] <= now)):
+                raise PermissionError
+            return dict(approved=row["credential"] == key, stages=row["stages"])
+        if db.execute("SELECT 1 FROM members WHERE credential=?", (key,)).fetchone():
+            raise PermissionError
+        pending = db.execute("""SELECT m.id,m.until FROM members m JOIN pairing p
+            ON m.id=p.member WHERE p.link IS NULL AND m.credential IS NULL
+            AND m.revoked=0 AND m.repo=?""", (self.public_repo,)).fetchall()
+        expired = [(r["id"],) for r in pending if r["until"] <= now]
+        if len(pending) - len(expired) >= 32:
+            raise PermissionError
+        member = db.execute("""INSERT INTO members(repo,login,stages,until,expires,seen,capacity)
+            VALUES(?,?,'review',?,?,?,1)""",
+            (self.public_repo, login, now+86400, now+30*86400, now)).lastrowid
+        db.execute("INSERT INTO pairing(member,device) VALUES(?,?)", (member,key))
+        db.executemany("DELETE FROM pairing WHERE member=?", expired)
+        db.executemany("DELETE FROM members WHERE id=?", expired)
+        return dict(approved=False, stages="review")
 
     def control(self, db, action, data, now):
         if action == "status":
@@ -270,6 +303,13 @@ def landing(url, path, bundle):
     require(re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?", url))
     link = html.escape(url + path)
     checksum = hashlib.sha256(bundle).hexdigest()
+    intro = ""
+    if path.count("/") == 3:
+        intro = (f"<h2>{html.escape(path[6:])} · REVIEW</h2>"
+                 "<p>Общую ссылку можно пересылать. Каждый компьютер требует отдельного одобрения. "
+                 "Сверьте 12 символов кода устройства с владельцем в личной переписке. "
+                 "Заявка действует 24 часа. После одобрения доступно одно ревью. "
+                 "Задания запускаете вы сами.</p>")
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PromptPilot · Подключение к команде</title>
@@ -277,7 +317,7 @@ def landing(url, path, bundle):
 b,a{{color:#08665c}}pre,code{{overflow-wrap:anywhere;white-space:pre-wrap}}
 pre{{padding:18px;background:#edf6f4;border-radius:12px}}</style>
 <b>PromptPilot / Команда</b>
-<h1>Подключение исполнителя</h1>
+<h1>Подключение исполнителя</h1>{intro}
 <p>Передайте ссылку на эту страницу своему агенту с просьбой подключить компьютер.
 Она не даёт доступа до подтверждения владельцем. Открытие страницы не расходует приглашение.</p>
 <h2>Инструкция для агента</h2>
@@ -327,6 +367,11 @@ class Gateway(BaseHTTPRequestHandler):
             return
         if self.path == "/download/pp-team.pyz":
             mime, body = "application/octet-stream", self.server.bundle
+        elif self.server.team.public_repo and self.path in (
+                "/join/" + self.server.team.public_repo,
+                "/join/" + self.server.team.public_repo.split("/")[1]):
+            path = "/join/" + self.server.team.public_repo
+            mime, body = "text/html; charset=utf-8", landing(url, path, self.server.bundle)
         elif re.fullmatch("/join/" + LOGIN + r"/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_-]{43}", self.path):
             mime, body = "text/html; charset=utf-8", landing(url, self.path, self.server.bundle)
         else:
@@ -388,7 +433,7 @@ def main():
             server.public_url = args.public_url.rstrip("/")
             require(re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?", server.public_url))
             server.bundle = client_bundle()
-        server.team = Team(args.data)
+        server.team = Team(args.data, public_repo=os.environ.get("PP_TEAM_PUBLIC_REPO") or None)
         server.serve_forever()
 
 
