@@ -66,8 +66,7 @@ def test_expiry_revoke_and_limits(broker, monkeypatch):
     now += 190
     with pytest.raises(PermissionError):
         b.call("beat", job, bearer=key)
-    assert b.call("status", {})["jobs"][0]["state"] == "quarantine"
-    b.call("decision", dict(id=job["id"], state="cancelled"))
+    assert b.call("status", {})["jobs"][0]["state"] == "cancelled"
     assert b.call("claim", dict(stages=["review"]), bearer=key)["wait"] == "limit"
     b.call("revoke", dict(id=2))
     with pytest.raises(PermissionError):

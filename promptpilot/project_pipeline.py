@@ -1902,6 +1902,25 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
     parallel = parallel_content_candidates(config, health)
     excluded = admission_exclusions()
     owner = health.get("integration_owner") or {}
+    if (config.get("integration_ci_preflight") is True and candidates
+            and owner.get("stage") in ("integration-review", "legacy-integration-review")
+            and _target_key(candidates[0]) == _target_key(owner) and owner["number"] not in excluded):
+        from .integration_ci import wait_for_ci
+        try:
+            delay = wait_for_ci(gh, config, owner)
+        except (PipelineError, ValueError, KeyError, TypeError, OSError):
+            delay = "integration CI unavailable"
+        if delay:
+            # Pool workers use signed target leases and central exclusion, not local replicas.
+            if (not parallel and os.getenv("PP_POOL_CONFIG") and config.get("parallel_content_review")
+                    and config.get("fallback_handoff") == "target-v1"
+                    and config.get("review_completion_gate") == "target-v1"):
+                parallel = [p for p in health.get("parallel_review_candidates", [])
+                            if p.get("stage") == "review" and p.get("number") != owner["number"]]
+            # Only independent targets authorized by the checker can proceed.
+            if not any(p.get("number") not in excluded for p in parallel):
+                return {"action": "wait", "reason": delay, "number": owner["number"]}
+            candidates = []
     if candidates and candidates[0].get("stage") != "review" and candidates[0].get("number") in excluded:
         if not parallel:
             return {"action": "wait", "reason": "integration target has a local admission hold",

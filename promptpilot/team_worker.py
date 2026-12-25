@@ -1,6 +1,7 @@
 """External worker. No access to the operator's GitHub credentials, queue or shell."""
 import argparse
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -71,6 +72,8 @@ def run(argv, cwd=None, stdin=None, timeout=120, agent=False):
     cmd = [shutil.which(argv[0]) or argv[0], *argv[1:]]
     operation = {("git","clone"): "git clone", ("gh","api"): "gh api",
                  ("codex","exec"): "codex exec"}.get(tuple(argv[:2]), "local command")
+    if argv[0] == "git" and "fetch" in argv:
+        operation = "git fetch"
     progress(operation)
     try:
         p = subprocess.run(cmd, cwd=cwd, env=env, input=stdin or b"", capture_output=True, timeout=timeout)
@@ -143,9 +146,32 @@ def target(repo, n, stage):
     return obj
 
 
+def cached_checkout(folder, url, base, cache):
+    """Keep public objects only. Always use a clean, independent worktree."""
+    if os.environ.get("PP_TEAM_NO_CACHE") == "1":
+        run(["git", "clone", "--depth=1", "--single-branch", "--branch=main", "--no-tags", url, "."], folder, timeout=600)
+        return
+    # The local single_worker lock serializes updates. No participant repo is opened.
+    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not (cache / "HEAD").is_file():
+        run(["git", "init", "--bare", "--initial-branch=main", "--template=", str(cache)])
+    git = ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(cache)]
+    ref = cache / "refs" / "heads" / "main"
+    if not ref.is_file() or ref.read_text().strip() != base:
+        progress("Обновляю кэш main")
+        run([*git, "fetch", "--no-tags", "--depth=1", url, "+refs/heads/main:refs/heads/main"], timeout=600)
+        if len(list((cache / "objects" / "pack").glob("*.pack"))) > 12:
+            run([*git, "gc", "--prune=now"], timeout=600)
+    require(run([*git, "rev-parse", "refs/heads/main"]).strip() == base)
+    # file transport avoids hardlinks, alternates and sharing .git/config.
+    run(["git", "clone", "--depth=1", "--single-branch", "--branch=main", "--no-tags",
+         "--template=", cache.resolve().as_uri(), "."], folder, timeout=600)
+    run(["git", "remote", "set-url", "origin", url], folder)
+
+
 def read_context(folder, repo, obj, stage, base):
     url = f"https://github.com/{repo}.git"
-    run(["git", "clone", "--depth=1", "--single-branch", "--branch=main", "--no-tags", url, "."], folder, timeout=600)
+    cached_checkout(folder, url, base, Path.home()/".promptpilot-team"/"cache"/hashlib.sha256(url.encode()).hexdigest())
     require(run(["git", "rev-parse", "HEAD"], folder).strip() == base)
     if stage == "review":
         diff = run(["gh", "api", f"repos/{repo}/pulls/{obj['number']}", "-H", "Accept: application/vnd.github.diff"])

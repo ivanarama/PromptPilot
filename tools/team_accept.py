@@ -27,6 +27,8 @@ def queue(db, repo, decision=None):
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS assessments(
             job INTEGER PRIMARY KEY, reason TEXT NOT NULL, checked INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS assessment_retries(
+            job INTEGER PRIMARY KEY, attempts INTEGER NOT NULL)""")
         row = db.execute("""SELECT j.id,j.stage,j.number,j.revision,j.report,j.pr,j.repo,j.member,j.started,
             (SELECT count(*) FROM jobs h WHERE h.member=j.member AND h.repo=j.repo AND h.stage=j.stage
               AND h.state='accepted') AS accepted,
@@ -34,7 +36,9 @@ def queue(db, repo, decision=None):
               AND h.state='rejected') AS rejected
             FROM jobs j JOIN members m ON m.id=j.member AND m.repo=j.repo
             WHERE j.repo=? AND j.state='submitted' AND NOT m.revoked
-            AND NOT EXISTS(SELECT 1 FROM assessments a WHERE a.job=j.id)
+            AND NOT EXISTS(SELECT 1 FROM assessments a WHERE a.job=j.id
+              AND (a.reason!='error' OR a.checked>CAST(strftime('%s','now') AS INTEGER)-900 OR
+                COALESCE((SELECT attempts FROM assessment_retries WHERE job=j.id),3)>=3))
             ORDER BY j.id LIMIT 1""", (repo,)).fetchone()
         if not decision:
             return dict(row) if row else None
@@ -49,7 +53,10 @@ def queue(db, repo, decision=None):
             if row["stage"] not in {"review","plan","triage"} or row["pr"] is not None:
                 raise ValueError
             db.execute("UPDATE jobs SET state='accepted' WHERE id=? AND state='submitted'", (row["id"],))
-        db.execute("INSERT INTO assessments VALUES(?,?,?)", (row["id"], reason, int(time.time())))
+        if reason == "error":
+            db.execute("""INSERT INTO assessment_retries VALUES(?,1)
+                ON CONFLICT(job) DO UPDATE SET attempts=attempts+1""",(row["id"],))
+        db.execute("INSERT OR REPLACE INTO assessments VALUES(?,?,?)", (row["id"], reason, int(time.time())))
         return True
 
 
@@ -101,16 +108,24 @@ def context(job):
     comments = github(prefix+"/issues/"+str(job["number"])+"/comments?per_page=30")
     refs = re.findall(r"\b((?:internal|cmd|docs|examples)/[a-zA-Z0-9_./-]+\.(?:go|js|md|yaml)):(\d{1,6})", job["report"])
     snippets = []
-    for path, line in refs[:3]:
+    # Reuse blobs for nearby citations and give both judges broader evidence.
+    files = {}
+    for path, line in list(dict.fromkeys(refs))[:10]:
         if ".." in path or "//" in path:
             continue
-        blob = github(prefix+"/contents/"+path+"?ref="+job["revision"])
-        if blob.get("encoding") != "base64" or blob.get("type") != "file":
-            continue
-        import base64
-        lines = base64.b64decode(blob["content"]).decode().splitlines()
+        if path not in files:
+            if len(files) >= 6:
+                continue
+            blob = github(prefix+"/contents/"+path+"?ref="+job["revision"])
+            if blob.get("encoding") != "base64" or blob.get("type") != "file":
+                continue
+            import base64
+            files[path] = base64.b64decode(blob["content"]).decode().splitlines()
+        lines = files[path]
         if 0 < int(line) <= len(lines):
-            snippets.append([path,line,lines[max(0,int(line)-11):int(line)+10]])
+            snippet = [path,line,lines[max(0,int(line)-11):int(line)+10]]
+            if len(json.dumps(snippets+[snippet],ensure_ascii=False)) <= 28000:
+                snippets.append(snippet)
     return dict(comments=[(c["user"]["login"],c["body"][:3000]) for c in comments[:5]],
                 snippets=snippets)
 

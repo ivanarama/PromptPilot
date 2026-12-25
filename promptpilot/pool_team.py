@@ -62,7 +62,7 @@ def reputation(db, member):
 
 
 def command_failure(report):
-    match = re.fullmatch(r"Execution stopped: (command:(?:git clone|gh api|codex exec|local command):-?[0-9]{1,10}:(?:rate|auth|network|disk|version|exit))", report or "")
+    match = re.fullmatch(r"Execution stopped: (command:(?:git clone|git fetch|gh api|codex exec|local command):-?[0-9]{1,10}:(?:rate|auth|network|disk|version|exit))", report or "")
     return match[1] if match else ""
 
 
@@ -85,9 +85,11 @@ class Team:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
             now = int(time.time())
-            db.execute("""UPDATE jobs SET state='quarantine',finished=? WHERE state='running'
+            db.execute("""UPDATE jobs SET state=CASE WHEN stage IN ('review','plan','triage')
+                AND until<=? AND member IN (SELECT id FROM members WHERE revoked=0 AND expires>?)
+                THEN 'cancelled' ELSE 'quarantine' END,finished=? WHERE state='running'
                 AND (until<=? OR member IN (SELECT id FROM members WHERE expires<=? OR revoked))""",
-                       (now, now, now))
+                       (now, now, now, now, now))
             if bearer is None:
                 return self.control(db, action, data, now)
             key = digest(bearer)
@@ -146,7 +148,7 @@ class Team:
                         if not reason and job["state"] in ("quarantine","cancelled"):
                             reason = "timeout" if (report or "").startswith("Execution stopped: TimeoutExpired") else (
                                 "outdated" if report == "Execution stopped: Outdated" else "interrupted")
-                            match = re.fullmatch(r"Execution stopped: TimeoutExpired [(](git clone|gh api|codex exec|local command|claude|opencode), ([0-9]{1,5})s[)]", report or "")
+                            match = re.fullmatch(r"Execution stopped: TimeoutExpired [(](git clone|git fetch|gh api|codex exec|local command|claude|opencode), ([0-9]{1,5})s[)]", report or "")
                             if match:
                                 reason += ":" + match[1] + ":" + match[2]
                             if report == "Execution stopped: RuntimeError":
@@ -205,7 +207,7 @@ class Team:
             db.execute("UPDATE jobs SET state=?,finished=?,report=?,revision=?,pr=? WHERE id=?",
                        ("submitted" if action == "submit" else
                         "cancelled" if job["stage"] != "fix" and (report in ("Execution stopped: Outdated", "Execution stopped: RuntimeError")
-                        or command_failure(report))
+                        or report.startswith("Execution stopped: TimeoutExpired") or command_failure(report))
                         else "quarantine", now, report, rev, pr, job["id"]))
             return {"ok": True}
 
@@ -349,6 +351,12 @@ def client_bundle():
         add("promptpilot/__init__.py", "")
         for module in ("team_worker.py", "pool_team.py", "team_limits.py", "team_dashboard.py", "team_providers.py"):
             add("promptpilot/" + module, (folder/module).read_bytes().replace(b"\r\n", b"\n"))
+        kit = folder.parent / "tools" / "team-isolated"
+        if not kit.is_dir():
+            kit = folder / "team-isolated"
+        if kit.is_dir():
+            for name in ("Dockerfile","team","README.md"):
+                add("isolated/"+name,(kit/name).read_text(encoding="utf8"))
     return stream.getvalue()
 
 
@@ -357,6 +365,17 @@ def landing(url, path, bundle, *, unlimited=False, stages="review"):
     require(re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?", url))
     link = html.escape(url + path)
     checksum = hashlib.sha256(bundle).hexdigest()
+    isolated = ""
+    if path == "/join/ivanarama/onebase" and b"isolated/Dockerfile" in bundle:
+        isolated = """<details><summary>Отдельный VPS или Docker · Codex</summary>
+<p>Для ручного участия без рабочих папок используйте отдельный Linux VPS с Docker.
+Скачайте и проверьте файл по SHA-256 ниже. В новой папке извлеките инструкции из клиента.</p>
+<pre>unzip pp-team.pyz 'isolated/*'
+cat isolated/README.md
+sh isolated/team build
+sh isolated/team check</pre>
+<p>Вход и запуск заданий выполняются отдельно. На сервере остаются данные авторизации.
+Не используйте общий VPS с чужими администраторами.</p></details>"""
     intro = ""
     if path.count("/") == 3:
         terms = ("После одобрения вы сами выбираете число заданий. Общего лимита нет. "
@@ -376,6 +395,7 @@ pre{{padding:18px;background:#edf6f4;border-radius:12px}}</style>
 <h1>Подключение исполнителя</h1>{intro}
 <p>Передайте ссылку на эту страницу своему агенту с просьбой подключить компьютер.
 Она не даёт доступа до подтверждения владельцем. Открытие страницы не расходует приглашение.</p>
+{isolated}
 <h2>Инструкция для агента</h2>
 <p>Подключите устройство без запуска задач. Не включайте автозапуск. Используйте отдельную
 рабочую среду с Python 3.10+, Git, GitHub CLI и одним из клиентов Codex, Claude Code или OpenCode. Проверьте gh auth status и вход в выбранный клиент.

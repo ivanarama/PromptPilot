@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "${1:-}" in
+ build)
+   work=$(mktemp -d)
+   trap 'rm -f "$work/pp-team.pyz" "$work/Dockerfile"; rmdir "$work"' EXIT
+   cp Dockerfile "$work/"
+   if [ -f ../pp-team.pyz ]; then
+     cp ../pp-team.pyz "$work/pp-team.pyz"
+   else
+     (cd ../.. && python3 -B -c 'from promptpilot.pool_team import client_bundle; import sys; sys.stdout.buffer.write(client_bundle())') > "$work/pp-team.pyz"
+   fi
+   docker build -t pp-team:local "$work"
+   exit ;;
+ login) set -- codex login --device-auth ;;
+ github) set -- gh auth login --hostname github.com --git-protocol https --web ;;
+ connect) set -- python3 /opt/pp-team.pyz --config /home/node/.promptpilot-team/onebase.json --connect https://team.ivantitov.tech/join/onebase ;;
+ limits) set -- python3 /opt/pp-team.pyz --limits ;;
+ history|once) set -- python3 /opt/pp-team.pyz --config /home/node/.promptpilot-team/onebase.json "--$1" ;;
+ check) set -- sh -ec 'test "$(id -u)" = 1000; test ! -S /var/run/docker.sock; test -w "$HOME"; python3 /opt/pp-team.pyz --help >/dev/null; git --version; gh --version; codex --version' ;;
+ *) echo "Usage: sh team build|check|login|github|connect|limits|history|once"; exit 2 ;;
+esac
+tty=
+if [ -t 0 ]; then tty=-it; fi
+entry=$1
+shift
+exec docker run --rm $tty --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+ --pids-limit=256 --memory=2g --cpus=2 --tmpfs /tmp:rw,nosuid,nodev,size=1g,mode=1777 \
+ --mount type=volume,src=pp-team-onebase,dst=/home/node --entrypoint "$entry" pp-team:local "$@"

@@ -86,6 +86,7 @@ def test_telegram_session(panel, monkeypatch):
 
 
 def test_timeout_report_is_sanitized(monkeypatch):
+    monkeypatch.setenv("PP_TEAM_NO_CACHE", "1")
     events = []
     def call(cfg, route, **params):
         if route == "claim":
