@@ -71,8 +71,65 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 .meterPlot span:hover,.meterPlot span:focus{outline:2px solid #2563eb}
 .meterScale{display:flex;justify-content:space-between;color:#50617a;font-size:11px;margin-bottom:10px}
 .meterBox{margin:12px 0;padding:12px;border:1px solid #dce5f1;border-radius:10px}
+#privacy:not([hidden]){display:flex;align-items:center;gap:7px;font-weight:600}
+#privacy[aria-pressed=true]{background:#d6f4ec;color:#075e50;border-color:#85cbbd}
+body.sharing #panel>:not(#workFeed),body.sharing #error,body.sharing #login{display:none!important}
+body.sharing #workFeed{display:block!important}
+#workFeed{--line:#dee6ef;--ink:#1a324c;--mint:#007c70;--indigo:#5b51b6}
+#workFeed .summary{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:6px 0 18px}
+#workFeed .summary article{padding:16px 20px;display:grid;gap:4px}
+#workFeed .summary b{font-size:32px;letter-spacing:-1px;font-weight:650;line-height:1.15}
+#workFeed .summary article:first-child{background:linear-gradient(115deg,#122d43,#1c4959);color:white}
+#workFeed .summary article:first-child small{color:#d3ebf2}
+#workFeed .summary small{font-size:12px}
+#workFeed article.external b{color:var(--indigo)}
+#workFeed article.own b{color:var(--mint)}
+#workFeed .bar{display:flex;height:5px;overflow:hidden;border-radius:6px;background:#e7eef3;margin-top:6px}
+#workFeed .bar i{background:var(--mint)}#workFeed .external .bar i{background:var(--indigo)}
+#workFeed .feedBox{background:white;border:1px solid var(--line);border-radius:15px;overflow:hidden}
+#workFeed .toolbar{padding:15px 19px}
+#workFeed button{font-size:13px}
+#workFeed .switch{background:#eef3f8;border-radius:10px;padding:4px;display:flex;gap:3px}
+#workFeed .switch button{background:none;color:#435d77;border:0;font-weight:600}
+#workFeed .switch button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #15335926;color:#103f54}
+#workFeed .workRow{display:grid;align-items:center;gap:12px;grid-template-columns:1.1fr 1fr 1.5fr 1.5fr .75fr .8fr;padding:13px 20px;border-top:1px solid #eaf0f5;font-size:14px;font-variant-numeric:tabular-nums}
+#workFeed .workRow>*{min-width:0;overflow-wrap:anywhere}
+#workFeed .workRow small{display:block;font-size:12px}
+#workFeed .workHead{background:#f6f8fb;color:#566d84;font-size:12px;font-weight:600;padding-block:9px}
+#workFeed .workRow a{color:#146893;text-decoration:none;font-weight:650}
+#workFeed .stage{font-weight:700;font-size:12px;letter-spacing:.5px}
+#workFeed .person{display:flex;align-items:center;gap:10px}
+#workFeed .person b{font-weight:600}
+#workFeed .avatar{width:33px;height:33px;flex:none;display:grid;place-items:center;border-radius:11px;background:#e1f5f1;color:var(--mint)}
+#workFeed .external .avatar{color:var(--indigo);background:#eeecff}
+#workFeed .external small.kind{color:var(--indigo)}
+#workFeed .status{display:inline-flex;align-items:center;gap:7px;border-radius:20px;padding:4px 10px;font-size:12px;font-weight:600;color:#55667d;background:#edf2f7}
+#workFeed .status:before{content:"";width:6px;height:6px;background:currentColor;border-radius:50%;flex:none}
+#workFeed .ok{color:#086450;background:#dcf5ed}
+#workFeed .activeJob{color:#1c60ab;background:#e6f1ff}
+#workFeed .pendingJob{color:#8c5109;background:#fff0d6}
+#workFeed .issueJob{color:#a43d3d;background:#ffebeb}
+#workFeed .note{padding:14px 20px;border-top:1px solid var(--line);font-size:12px;color:#526782}
+#workFeed .timeCol{text-align:right}
+#workFeed .shareLine{display:none}
+.sharing #workFeed .shareLine{display:flex}
+#workFeed .emptyFeed{padding:36px 20px;text-align:center;color:#536980}
+@media(max-width:850px){
+ #workFeed .summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ #workFeed .summary article{padding:12px}
+ #workFeed .workHead{display:none}
+ #workFeed .workRow:not(.workHead){grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:9px;padding:14px}
+ #workFeed .workRow .person{grid-area:2/1}
+ #workFeed .workRow .stateBox{grid-area:2/2;text-align:right}
+ #workFeed .workRow .stage{text-align:right}
+ #workFeed .toolbar{padding:12px}
+ #workFeed .switch button{font-size:12px;padding:7px}
+ #workFeed .workRow .timeCol:nth-child(5){text-align:left;color:#526782}
+ #workFeed .avatar{display:none}
+ header{gap:12px}
+}
 </style>
-<header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
+<header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><div class="line"><span id="stamp"></span><button id="privacy" class="subtle" hidden aria-pressed="false">Скрыть имена</button></div></header>
 
 <form id="login"><h1>Control Center</h1><p id="hint">Введите ключ администратора из файла <code>admin.key</code> на сервере. Он действует в этой вкладке до перезагрузки страницы.</p>
 <input type="password" id="key" autocomplete="off" aria-label="Ключ администратора" required> <button>Подключиться</button></form>
@@ -80,7 +137,24 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 <main hidden id="panel">
 <div class="line"><h1 id="title">Обзор конвейера</h1><div class="line"><select id="scope" aria-label="Проект"></select> <select aria-label="Период" id="period"><option value="1">24 часа</option><option value="7">7 дней</option></select> <button class="subtle" id="refresh">Обновить</button> <button class="subtle" id="logout">Выйти</button></div></div>
 <div id="resources"></div><div id="alerts" role="alert" aria-live="polite"></div>
-<nav id="nav"></nav><div id="metrics"></div><div id="flow"></div>
+<nav id="nav"></nav><div id="workFeed">
+<div class="line shareLine"><h1>Работа команды</h1><small id="sharePeriod"></small></div>
+<div id="workSummary" class="summary"></div>
+<div class="feedBox">
+<div class="line toolbar">
+<div id="workSource" class="switch" role="group" aria-label="Источник заданий">
+<button data-source="all" aria-pressed="true">Все</button><button data-source="own" aria-pressed="false">Свои</button><button data-source="external" aria-pressed="false">Внешние</button>
+</div>
+<div class="line">
+<select id="workStage" aria-label="Этап"><option value="">Все этапы</option></select>
+<select id="workStatus" aria-label="Состояние"><option value="">Все состояния</option><option value="activeJob">В работе</option><option value="queueJob">В очереди</option><option value="pendingJob">Ждут приёмки</option><option value="ok">Завершены</option><option value="issueJob">Требуют внимания</option></select>
+<label><input type="checkbox" id="includePolls"> Служебные запуски</label>
+</div>
+</div>
+<div class="workRow workHead"><span>Задание</span><span>Этап</span><span>Исполнитель</span><span>Состояние</span><span class="timeCol">Длительность</span><span class="timeCol">Начало</span></div>
+<div id="workRows"></div>
+<div class="note line"><span id="workNote"></span><button class="subtle" id="moreWork">Показать ещё</button></div>
+</div></div><div id="metrics"></div><div id="flow"></div>
 <div class="line"><h2 id="devices">Устройства</h2></div>
 <div id="cards"></div><div id="observations"></div>
 <section id="decisions">
@@ -155,9 +229,10 @@ $('logout').onclick=()=>location.reload()
 const tabs=[
  ['Обзор конвейера',['metrics','flow','devices','cards','observations']],
  ['Задачи',['catalogs','observations']],['Решения владельца',['decisions']],['Симулятор',['sim']],['Этапы',['queues','recoveryPanel']],
- ['Команда',['team']],['GitHub API',['api']],['Запуски',['runs']]
+ ['Команда',['team']],['GitHub API',['api']],['Запуски',['runs']],['Общая лента',['workFeed']]
 ]
 $('nav').innerHTML=tabs.map(([name],i)=>'<button type="button" data-tab="'+i+'">'+name+'</button>').join('')
+$('nav').insertBefore($('nav').lastElementChild,$('nav').children[1])
 const lanes={
  choice:'Нужен выбор владельца',policy:'Уточнить политику',blocked:'Зависимости',
  deferred:'Отложено',plan:'Многоэтапные планы',fix:'Доработка',technical:'Технические и поставка',
@@ -232,7 +307,7 @@ function tab(i){
  }
 }
 $('nav').onclick=e=>{if(e.target.dataset.tab)tab(+e.target.dataset.tab)}
-tab(0)
+tab(remote?8:0)
 function showFlow(s){
  const scope=$('scope').value
  const items=(s.throughput||[]).filter(x=>scope==='*'?s.nodes.some(n=>n.repo===x.repo)&&!x.repo.startsWith('example/'):x.repo===scope)
@@ -311,10 +386,97 @@ const stages=['triage','plan','review','fix']
 $('rights').innerHTML=stages.map(k=>'<label><input type="checkbox" value="'+k+'" '+(k==='review'?'checked':'')+'>'+k.toUpperCase()+'</label>').join('')
 $('tstage').innerHTML=stages.map(k=>'<option>'+k+'</option>').join('')
 const states={queued:'Ожидает',running:'В работе',quarantine:'Проверить сбой',submitted:'Ждёт приёмки',accepted:'Принято',rejected:'Отклонено',cancelled:'Отменено'}
+let workData=null,workFilter='all',workCount=15,sharing=false,previousTab=0
+const testProject=repo=>repo?.startsWith('example/')
+function teamRows(t){
+ const hidden=new Set(t.members.filter(m=>testProject(m.repo)||m.revoked&&/^(probe|historyprobe)\d+$/i.test(m.login)).map(m=>m.id))
+ return {...t,members:t.members.filter(m=>!hidden.has(m.id)),jobs:t.jobs.filter(j=>!testProject(j.repo)&&!hidden.has(j.member))}
+}
+function workItems(s,t){
+ const names=new Map(t.members.map(m=>[m.id,m.login]))
+ const now=s.now, start=now-86400*Number($('period').value)
+ const items=[]
+ for(const r of s.runs){
+  const live=!r.finished&&now-r.seen<=s.stale
+  if(r.finished&&r.started<start)continue
+  const result=r.result||''
+  const ok=result==='ГОТОВО'||result==='УЖЕ СДЕЛАНО'
+  const failed=!!r.finished&&(/НЕ СМОГ|НУЖЕН ЧЕЛОВЕК/.test(result)||r.status==='failed')
+  const status=live?'activeJob':!r.finished||failed?'issueJob':ok?'ok':'idleJob'
+  if(status==='idleJob'&&!r.number&&!$('includePolls').checked)continue
+  const title=live?(r.phase==='selecting'?'Выбор задания':'В работе'):!r.finished?'Нет связи':ok?(result==='ГОТОВО'?'Готово':'Уже сделано'):failed?(result.includes('НУЖЕН ЧЕЛОВЕК')?'Нужно решение':'Ошибка'):result==='ПУСТО'?'Нет заданий':result.startsWith('Бюджет')?'Лимит API':result.startsWith('Ограничение')?'Приём ограничен':'Отложено'
+  items.push({...r,kind:'own',person:r.node,status,title,order:r.started})
+ }
+ for(const j of t.jobs){
+  if($('scope').value!=='*'&&$('scope').value!==j.repo)continue
+  if(j.finished&&j.started<start)continue
+  const status=({queued:'queueJob',running:'activeJob',submitted:'pendingJob',accepted:'ok',rejected:'issueJob',quarantine:'issueJob'})[j.state]||'idleJob'
+  items.push({...j,kind:'external',person:names.get(j.member),status,title:states[j.state]||'Нет данных',order:j.started||0})
+ }
+ return items.sort((a,b)=>Number(b.status==='activeJob')-Number(a.status==='activeJob')||b.order-a.order||b.id-a.id)
+}
+function renderWork(){
+ if(!workData)return
+ const {s,t}=workData
+ const items=workItems(s,t),own=items.filter(x=>x.kind==='own'),ext=items.filter(x=>x.kind==='external')
+ const count=(a,k)=>a.filter(x=>x.status===k).length
+ const span=$('period').selectedOptions[0].textContent
+ $('sharePeriod').textContent=span+' · имена скрыты'
+ const bar=n=>'<div class="bar"><i style="width:'+Math.round(100*n/Math.max(1,items.length))+'%"></i></div>'
+ $('workSummary').innerHTML=[
+  ['В работе',count(items,'activeJob'),'Сейчас',''],
+  ['Свои',own.length,'Готово · '+count(own,'ok')+bar(own.length),'own'],
+  ['Внешние',t.offline?'—':ext.length,t.offline?'Нет связи':'В очереди · '+count(ext,'queueJob')+bar(ext.length),'external'],
+  ['Ждут приёмки',t.offline?'—':count(ext,'pendingJob'),'Внешние отчёты','']
+ ].map(([k,v,d,cls])=>'<article class="'+cls+'"><small>'+k+'</small><b>'+v+'</b><small>'+d+'</small></article>').join('')
+ const list=items.filter(x=>(workFilter==='all'||x.kind===workFilter)&&(!$('workStage').value||$('workStage').value===x.stage)&&(!$('workStatus').value||$('workStatus').value===x.status))
+ const devices=[...new Set([...s.nodes.map(n=>n.name),...own.map(r=>r.node)])].sort()
+ const people=[...new Set([...t.members.filter(m=>m.used).map(m=>m.id),...ext.map(j=>j.member).filter(Boolean)])].sort((a,b)=>a-b)
+ const icon=external=>'<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.8">'+(external?'<circle cx="12" cy="7" r="4"/><path d="M4 21v-2a8 6 0 0 1 16 0v2"/>':'<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M7 21h10"/>')+'</svg>'
+ const duration=n=>n>=3600?Math.floor(n/3600)+' ч '+Math.floor(n/60)%60+' мин':n>=60?Math.floor(n/60)+' мин '+n%60+' с':n+' с'
+ const local=(x,opts)=>new Date(x*1000).toLocaleString('ru-RU',opts)
+ $('workRows').innerHTML=list.slice(0,workCount).map(r=>{
+  const other=r.kind==='external'
+  const alias=other?'Участник '+(people.indexOf(r.member)+1):'ПК '+(devices.indexOf(r.node)+1)
+  const name=other&&!r.member?'Не назначен':sharing?alias:other?(r.person?'@'+r.person:'Участник'):r.person
+  const num=Number.isSafeInteger(r.number)&&r.number>0?r.number:null
+  const title=num?'#'+num:other?'Задание '+Number(r.id):'Запуск '+Number(r.id)
+  const target=num&&!sharing?'<a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(r.repo)+'/issues/'+num+'">'+title+'</a>':'<b>'+title+'</b>'
+  const elapsed=r.started&&(r.finished||r.status==='activeJob')?duration(Math.max(0,(r.finished||s.now)-r.started)):'—'
+  const titleTime=r.started?local(r.started,{hour:'2-digit',minute:'2-digit'})+'<small>'+local(r.started,{day:'numeric',month:'short'})+'</small>':'—'
+  const stage=['plan','fix','review','triage','merge','tail'].includes(r.stage)?r.stage.toUpperCase():'—'
+  return '<div class="workRow '+r.kind+'"><div>'+target+(sharing?'':'<small>'+esc(r.repo)+'</small>')+'</div><div class="stage">'+stage+'</div><div class="person"><span class="avatar">'+icon(other)+'</span><div><b>'+esc(name)+'</b><small class="kind">'+(other?'Внешний':'Свой')+'</small></div></div><div class="stateBox"><span class="status '+r.status+'">'+r.title+'</span></div><div class="timeCol">'+elapsed+'</div><div class="timeCol">'+titleTime+'</div></div>'
+ }).join('')||'<div class="emptyFeed">По выбранным фильтрам заданий нет</div>'
+ $('moreWork').hidden=list.length<=workCount
+ $('workNote').textContent='Показано '+Math.min(workCount,list.length)+' из '+list.length+' · '+span+' · до 100 последних записей каждого источника, включая текущую очередь'
+}
+function initWork(){
+ $('workStage').innerHTML+=['triage','plan','fix','review','merge','tail'].map(k=>'<option value="'+k+'">'+k.toUpperCase()+'</option>').join('')
+ $('workSource').onclick=e=>{
+  if(!e.target.dataset.source)return
+  workFilter=e.target.dataset.source
+  for(const b of $('workSource').children)b.setAttribute('aria-pressed',String(b===e.target))
+  workCount=15;renderWork()
+ }
+ $('workFeed').oninput=e=>{e.stopPropagation();workCount=15;renderWork()}
+ $('moreWork').onclick=()=>{workCount+=15;renderWork()}
+ $('privacy').onclick=()=>{
+  if(!sharing)previousTab=Number($('nav').querySelector('.active').dataset.tab)
+  sharing=!sharing
+  document.body.classList.toggle('sharing',sharing)
+  $('privacy').setAttribute('aria-pressed',String(sharing))
+  $('privacy').textContent=sharing?'Показать имена':'Скрыть имена'
+  tab(sharing?8:previousTab)
+  renderWork();window.scrollTo(0,0)
+ }
+}
+initWork()
 async function teamView(s,time){
+ const t=s.team_enabled?teamRows(await ask('team-status')):{members:[],jobs:[]}
+ workData={s,t};renderWork()
  $('team').hidden=!s.team_enabled
  if(!s.team_enabled)return
- const t=await ask('team-status'), repos=[...new Set(s.queue.map(q=>q.repo))]
+ const repos=[...new Set(s.queue.map(q=>q.repo))]
  const prev=$('trepo').value
  $('trepo').innerHTML=repos.map(r=>'<option>'+esc(r)+'</option>').join('')
  if(repos.includes(prev))$('trepo').value=prev
@@ -329,7 +491,7 @@ async function teamView(s,time){
  try{const r=await ask('team-link',{repo,stages:rights,capacity:+$('tcap').value})
  $('tcode').value=r.url;$('tsecret').hidden=false;await update()}
  catch(e){$('error').textContent=e.message}}
- const members=t.members.filter(m=>m.repo===repo), jobs=t.jobs.filter(j=>j.repo===repo)
+ const members=t.members.filter(m=>m.repo===repo&&(!remote||m.joined||m.used)&&(!m.revoked||m.used)&&!(m.login==='unpaired'&&m.until<=s.now)), jobs=t.jobs.filter(j=>j.repo===repo)
  $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · '+m.used+'/'+m.capacity+' · принято '+m.accepted+' · отклонено '+(m.rejected||0)+' · '+Math.round(m.seconds/60)+' мин работы '+(!m.joined&&m.fingerprint&&!m.revoked&&m.until>s.now?'<button id="approve'+m.id+'">Подключить · '+esc(m.fingerprint)+'</button> ':'')+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
  for(const m of members)if($('approve'+m.id))$('approve'+m.id).onclick=()=>{if(confirm('Сверьте код '+m.fingerprint+' с участником. Разрешить этому устройству выполнять '+m.stages+'?'))act('approve',{id:m.id,fingerprint:m.fingerprint})}
  for(const m of members)if(!m.revoked)$('rev'+m.id).onclick=()=>{if(confirm('Отозвать доступ @'+m.login+'?'))act('revoke',{id:m.id})}
@@ -495,6 +657,8 @@ async function update(action,data){
  if(action)await ask(action,data)
  const s=await ask('status'), time=t=>new Date(t*1000).toLocaleString('ru-RU')
  $('error').textContent='';$('login').hidden=true;$('panel').hidden=false;$('stamp').textContent=time(s.now)
+ $('privacy').hidden=false
+ for(const k of ['nodes','queue','recovery','catalogs','observations','runs','usage','throughput','quota'])if(Array.isArray(s[k]))s[k]=s[k].filter(row=>!testProject(row.repo))
  showResources(s)
  const projects=[...new Set(s.nodes.map(n=>n.repo))]
  const selected=$('scope').value||projects.find(p=>!p.startsWith('example/'))||'*'
@@ -608,7 +772,11 @@ async function update(action,data){
  for(const r of s.runs)if($('r'+r.id))$('r'+r.id).onclick=()=>{
  const confirmation=prompt('Сначала поставьте все этапы проекта на паузу. Проверьте остановку процесса на ПК и изменения в GitHub. Для снятия блокировки введите STOPPED '+r.id)
  if(confirmation)update('resolve',{id:r.id,confirmation})}
- await teamView(s,time)
+ try{await teamView(s,time)}catch(e){
+   workData={s,t:{members:[],jobs:[],offline:true}};renderWork()
+   $('team').hidden=true
+   throw e
+ }
  editing=false
  }catch(e){$('error').textContent=e.message}
 }
@@ -617,7 +785,7 @@ $('refresh').onclick=()=>update()
 $('panel').oninput=()=>{editing=true}
 setInterval(async()=>{
  if($('panel').hidden||document.hidden)return
- if(!editing&&!['SELECT','INPUT'].includes(document.activeElement.tagName))return update()
- try{showResources(await ask('status'))}catch{$('alerts').textContent='Нет связи с координатором. Замеры устарели.'}
+ if(!editing&&(!['SELECT','INPUT'].includes(document.activeElement.tagName)||$('workFeed').contains(document.activeElement)))return update()
+ try{const fresh=await ask('status');fresh.nodes=fresh.nodes.filter(n=>!testProject(n.repo));showResources(fresh)}catch{$('alerts').textContent='Нет связи с координатором. Замеры устарели.'}
 },15000)
 </script></html>
