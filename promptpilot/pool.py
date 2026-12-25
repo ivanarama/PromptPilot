@@ -963,7 +963,7 @@ class Coordinator:
         if action.startswith("team-"):
             require(self.team is not None)
             name = action[5:]
-            require(name in ("status", "link", "approve", "invite", "offer", "decision", "revoke", "report", "feed"))
+            require(name in ("status", "unlimited", "toggle-limit", "link", "approve", "invite", "offer", "decision", "revoke", "report", "feed"))
             if name in ("invite", "link", "offer", "feed"):
                 require(db.execute("SELECT 1 FROM queue WHERE repo=?", (data["repo"],)).fetchone())
             if name == "link":
@@ -1154,7 +1154,7 @@ class Handler(BaseHTTPRequestHandler):
             require(isinstance(data, dict))
             action, token = self.path[4:], auth[7:]
             if getattr(self.server, "control", False):
-                if action not in {"status", "decisions", "team-status", "profile", "assign", "node-pause", "schedule", "enqueue", "withdraw"}:
+                if action not in {"status", "decisions", "team-status", "team-toggle-limit", "profile", "assign", "node-pause", "schedule", "enqueue", "withdraw"}:
                     raise PermissionError
                 key = self.server.pool.key.with_name("control.key").read_text(encoding="ascii").strip()
                 if len(key) < 40 or not secrets.compare_digest(digest(token), digest(key)):

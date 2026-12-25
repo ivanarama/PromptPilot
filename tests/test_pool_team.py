@@ -273,3 +273,84 @@ def test_history_cli_without_model_or_claim(tmp_path, monkeypatch, capsys):
     worker.main()
     out = capsys.readouterr().out
     assert "Осталось 9" in out and "REVIEW #3002" in out and "45 с" in out
+
+def test_unlimited_only_for_authorized_device_and_reversible(broker, capsys):
+    token = join(broker, capacity=1)
+    other = join(broker, capacity=1)
+    action = dict(id=1, repo=REPO, enabled=True)
+    claim = dict(stages=["review"])
+    for number in (1, 2, 3):
+        offer(broker, number)
+    def complete():
+        job = broker.call("claim", claim, bearer=token)
+        broker.call("submit", dict(lease=job["lease"], revision="a"*40, report="ok"), bearer=token)
+    complete()
+    assert broker.call("claim", claim, bearer=token)["wait"] == "limit"
+    with pytest.raises(ValueError):
+        broker.call("toggle-limit", action)
+    for bad in [dict(enabled="true"), dict(id=True), dict(repo="example/other")]:
+        with pytest.raises(ValueError):
+            broker.call("unlimited", {**action, **bad})
+    with pytest.raises(PermissionError):
+        broker.call("unlimited", action, bearer=token)
+    broker.call("unlimited", action)
+    assert broker.call("history", {}, bearer=other)["capacity"] == 1
+    complete()
+    assert broker.call("history", {}, bearer=token)["capacity"] is None
+    worker.print_budget(broker.call("history", {}, bearer=token))
+    assert "Общего лимита заданий нет" in capsys.readouterr().out
+    broker.call("toggle-limit", dict(action, enabled=False))
+    assert broker.call("claim", claim, bearer=token) == dict(wait="limit", capacity=1, used=2)
+    broker.call("toggle-limit", action)
+    with pytest.raises(ValueError):
+        broker.call("claim", dict(stages=["fix"]), bearer=token)
+    complete()
+    broker.call("unlimited", dict(action, enabled=False))
+    with pytest.raises(ValueError):
+        broker.call("toggle-limit", action)
+    broker.call("revoke", dict(id=1))
+    with pytest.raises(ValueError):
+        broker.call("unlimited", action)
+
+
+def test_history_counts_beyond_display_window(broker):
+    token = join(broker)
+    broker.call("unlimited", dict(id=1, repo=REPO, enabled=True))
+    for n in range(1, 103):
+        offer(broker, n)
+        job = broker.call("claim", dict(stages=["review"]), bearer=token)
+        broker.call("submit", dict(lease=job["lease"], revision="a"*40, report="ok"), bearer=token)
+    view = broker.call("history", {}, bearer=token)
+    assert view["used"] == 102 and len(view["jobs"]) == 100
+    assert view["jobs"][0]["number"] == 102
+
+@pytest.mark.parametrize("states, expected", [
+    (["submitted", "submitted", "submitted"], 2),
+    (["submitted", "empty"], 2), (["empty"], 1),
+    (["reserve_week"], 1), (["limit"], 1), (["offline"], 1),
+])
+def test_manual_batch_stops(tmp_path, monkeypatch, states, expected):
+    import sys
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(dict(login="helper", stages="review")))
+    monkeypatch.setattr(sys, "argv", ["pp-team", "--batch", "2", "--config", str(path)])
+    monkeypatch.setattr(worker.shutil, "which", lambda _: "ok")
+    monkeypatch.setattr(worker, "login", lambda: "helper")
+    monkeypatch.setattr(worker.team_limits, "settings", lambda _: {})
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    calls = []
+    def guarded(root, poll):
+        calls.append(1)
+        return states[len(calls)-1]
+    monkeypatch.setattr(worker.team_limits, "guarded", guarded)
+    worker.main()
+    assert len(calls) == expected
+
+
+@pytest.mark.parametrize("args", [["--batch", "0"], ["--batch", "101"], ["--batch", "2", "--auto"]])
+def test_invalid_batch_rejected(args, monkeypatch):
+    import sys
+    monkeypatch.setattr(sys, "argv", ["pp-team", *args])
+    with pytest.raises(SystemExit) as error:
+        worker.main()
+    assert error.value.code == 2

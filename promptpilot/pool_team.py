@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS members(
  id INTEGER PRIMARY KEY,repo TEXT NOT NULL,login TEXT NOT NULL,stages TEXT NOT NULL,
  invitation TEXT UNIQUE,until INTEGER,credential TEXT UNIQUE,expires INTEGER,
  seen INTEGER DEFAULT 0,revoked INTEGER DEFAULT 0,capacity INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS trusted_capacity(
+ member INTEGER PRIMARY KEY REFERENCES members(id), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
 CREATE TABLE IF NOT EXISTS pairing(
  member INTEGER PRIMARY KEY, link TEXT UNIQUE, device TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS jobs(
@@ -93,12 +95,15 @@ class Team:
                 raise PermissionError
             who = m["id"]
             db.execute("UPDATE members SET seen=? WHERE id=?", (now, who))
+            unlimited = db.execute("SELECT 1 FROM trusted_capacity WHERE member=? AND enabled=1",
+                                   (who,)).fetchone() if action in ("history", "claim") else None
             if action == "history":
-                # Invitations are capped at 100 jobs. Never return reports or lease data.
+                # Only recent jobs fit in the client response. Count the entire lifetime.
+                total = db.execute("SELECT count(*) FROM jobs WHERE member=?", (who,)).fetchone()[0]
                 jobs = db.execute("""SELECT number,stage,state,started,finished,revision,pr
                     FROM jobs WHERE member=? AND repo=? ORDER BY started DESC,id DESC LIMIT 100""",
                     (who, m["repo"])).fetchall()
-                return dict(repo=m["repo"], capacity=m["capacity"], used=len(jobs),
+                return dict(repo=m["repo"], capacity=None if unlimited else m["capacity"], used=total,
                             jobs=[dict(row) for row in jobs])
             if action == "claim":
                 allowed = m["stages"].split(",")
@@ -108,7 +113,7 @@ class Team:
                               (who,)).fetchone():
                     return {"wait": "unresolved"}
                 used = db.execute("SELECT count(*) FROM jobs WHERE member=?", (who,)).fetchone()[0]
-                if used >= m["capacity"]:
+                if not unlimited and used >= m["capacity"]:
                     return {"wait": "limit", "used": used, "capacity": m["capacity"]}
                 placeholders = ",".join("?" for _ in requested)
                 job = db.execute(f"""SELECT * FROM jobs WHERE repo=? AND state='queued'
@@ -152,6 +157,8 @@ class Team:
         if action == "status":
             return dict(members=[dict(r) for r in db.execute("""SELECT m.id,repo,login,stages,expires,seen,
                 revoked,capacity,credential IS NOT NULL AS joined,until,
+                EXISTS(SELECT 1 FROM trusted_capacity WHERE member=m.id) AS trusted_capacity,
+                EXISTS(SELECT 1 FROM trusted_capacity WHERE member=m.id AND enabled=1) AS unlimited,
                 (SELECT substr(device,1,12) FROM pairing WHERE member=m.id) AS fingerprint,
                 (SELECT count(*) FROM jobs WHERE member=m.id) AS used,
                 (SELECT count(*) FROM jobs WHERE member=m.id AND state='accepted') AS accepted,
@@ -161,6 +168,20 @@ class Team:
                 feeds=[dict(r) for r in db.execute("SELECT * FROM feeds")],
                 jobs=[dict(r) for r in db.execute("""SELECT id,repo,stage,number,state,member,started,finished,
                     revision,pr,automatic FROM jobs ORDER BY id DESC LIMIT 100""")])
+        if action in ("unlimited", "toggle-limit"):
+            member, enabled = data.get("id"), data.get("enabled")
+            require(type(member) is int and type(enabled) is bool and isinstance(data.get("repo"), str))
+            require(db.execute("""SELECT 1 FROM members WHERE id=? AND repo=? AND revoked=0
+                AND credential IS NOT NULL AND expires>?""", (member, data["repo"], now)).fetchone())
+            if action == "toggle-limit":
+                # The web control key can only toggle an existing local authorization.
+                require(db.execute("UPDATE trusted_capacity SET enabled=? WHERE member=?",
+                                   (int(enabled), member)).rowcount)
+            elif enabled:
+                db.execute("INSERT OR REPLACE INTO trusted_capacity(member,enabled) VALUES(?,1)", (member,))
+            else:
+                db.execute("DELETE FROM trusted_capacity WHERE member=?", (member,))
+            return {"ok": True}
         if action == "report":
             row = db.execute("SELECT report FROM jobs WHERE id=?", (data["id"],)).fetchone()
             require(row)
@@ -281,6 +302,8 @@ python pp-team.pyz --connect {link}</pre>
 <code>python pp-team.pyz --config "ПУТЬ" --history</code>.</p>
 <p>Только по просьбе участника подставьте путь к профилю и выполните
 <code>python pp-team.pyz --config "ПУТЬ" --once</code> для одного опроса.
+Для ручного запуска максимум двух заданий используйте <code>--batch 2</code> вместо <code>--once</code>.
+При пустой очереди или недоступном лимите этот режим завершается без ожидания.
 Для регулярной работы участник сам выбирает <code>--auto</code> вместо <code>--once</code>.
 Для полной паузы задайте <code>"daily": 0</code>. Не меняйте ограничения без согласия участника.</p>
 <p>По умолчанию отправляются только предварительные отчёты. Для FIX необходимо отдельное согласие

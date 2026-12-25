@@ -216,7 +216,9 @@ STATES = {"running": "выполняется", "submitted": "отчёт дост
 
 def print_budget(data):
     used, cap = data.get("used"), data.get("capacity")
-    if type(used) is int and type(cap) is int:
+    if type(used) is int and "capacity" in data and cap is None:
+        print(f"Выдано {used}. Общего лимита заданий нет. Локальные ограничения действуют.")
+    elif type(used) is int and type(cap) is int:
         print(f"За весь срок приглашения выдано {used} из {cap}. Осталось {max(0, cap-used)}.")
 
 
@@ -225,6 +227,8 @@ def history(config):
     require(data["repo"] == config["repo"])
     print(data["repo"])
     print_budget(data)
+    if data.get("used", 0) > len(data["jobs"]):
+        print(f"Показаны последние {len(data['jobs'])} заданий.")
     if not data["jobs"]:
         print("Заданий ещё не было.")
     for job in data["jobs"]:
@@ -331,10 +335,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--history", action="store_true", help="Show this profile's jobs and remaining capacity")
     mode.add_argument("--once", action="store_true", help="Poll once for at most one task")
+    mode.add_argument("--batch", type=int, metavar="N", help="Run up to N jobs now, then exit (1-100)")
     mode.add_argument("--auto", action="store_true", help="Keep polling within local limits")
     mode.add_argument("--limits", action="store_true", help="Check local rules without requesting work")
     parser.add_argument("--stages", nargs="+", choices=STAGES)
     args = parser.parse_args()
+    if args.batch is not None and not 1 <= args.batch <= 100:
+        parser.error("--batch must be between 1 and 100")
     if os.name == "posix":
         os.umask(0o077)
     root = Path.home()/".promptpilot-team"
@@ -378,8 +385,8 @@ def main():
         if not args.repo:
             parser.error("--join requires --repo owner/name")
         join(args.config, args.join, args.repo.lower())
-    if not (args.once or args.auto):
-        print("No tasks requested. Use --config", args.config, "with --once or --auto.")
+    if not (args.once or args.batch or args.auto):
+        print("No tasks requested. Use --config", args.config, "with --once, --batch N or --auto.")
         return
     config = json.loads(args.config.read_text(encoding="utf-8"))
     require(login() == config["login"])
@@ -387,6 +394,7 @@ def main():
               and (s != "fix" or args.publish_drafts) and (not args.stages or s in args.stages)]
     if not stages:
         parser.error("no permitted stages; FIX requires --publish-drafts")
+    delivered = 0
     while True:
         try:
             state = team_limits.guarded(root, lambda charge: once(config, stages, args.model,
@@ -398,6 +406,12 @@ def main():
         except OSError:
             state = "offline"
         print(state, REASONS.get(state, ""), flush=True)
+        if args.batch:
+            if state == "submitted":
+                delivered += 1
+            if state != "submitted" or delivered >= args.batch:
+                print(f"За этот запуск доставлено {delivered} из {args.batch}. Исполнитель остановлен.")
+                return
         if args.once or state in ("limit", "unresolved"):
             break
         time.sleep(10 if state == "submitted" else 60 if state in ("empty", "offline") else 300)
