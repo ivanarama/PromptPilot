@@ -21,6 +21,10 @@ def settings(root):
         with path.open("x", encoding="utf8") as f:
             json.dump(DEFAULTS, f, indent=2)
     data = json.loads(path.read_text(encoding="utf-8-sig"))
+    return validate(data)
+
+
+def validate(data):
     if (not isinstance(data, dict) or data.keys() != DEFAULTS.keys()
             or any(type(data[k]) is not int or not 0 <= data[k] <= 100
                    for k in ("daily", "reserve_week"))
@@ -118,7 +122,23 @@ def single_worker(root):
         yield
 
 
-def guarded(root, poll):
+def save_settings(root, policy, previous):
+    import tempfile
+    validate(policy)
+    if len(set(policy["hours"].split("-"))) < 2:
+        raise ValueError("Empty schedule")
+    try:
+        with single_worker(root):
+            if settings(root) != previous:
+                raise ValueError("Settings have changed")
+            with tempfile.NamedTemporaryFile("w", dir=root, delete=False) as f:
+                json.dump(policy, f, indent=2)
+            os.replace(f.name, root / "limits.json")
+    except SystemExit as exc:
+        raise ValueError("Worker busy") from exc
+
+
+def guarded(root, poll, provider="codex", confirmed=False, outside_once=False):
     with single_worker(root):
         policy = settings(root)
         db = sqlite3.connect(root / "usage.sqlite")
@@ -126,7 +146,7 @@ def guarded(root, poll):
             db.execute("CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY, started INTEGER NOT NULL)")
             def check():
                 now = datetime.now()
-                if not in_hours(policy["hours"], now):
+                if not outside_once and not in_hours(policy["hours"], now):
                     return "outside local hours"
                 row = db.execute("SELECT started FROM usage WHERE day=?", (now.date().isoformat(),)).fetchone()
                 if (row[0] if row else 0) >= policy["daily"]:
@@ -134,7 +154,9 @@ def guarded(root, poll):
                 return ""
 
             def charge():
-                # Commit before invoking Codex. Failed attempts also consume a slot.
+                if provider == "claude":
+                    (root/"claude-limits.json").unlink(missing_ok=True)
+                # Commit before invoking the selected CLI. Failed attempts also consume a slot.
                 with db:
                     db.execute("INSERT INTO usage VALUES(?,1) ON CONFLICT(day) DO UPDATE SET started=started+1",
                                (datetime.now().date().isoformat(),))
@@ -142,6 +164,9 @@ def guarded(root, poll):
             reason = check()
             if reason:
                 return reason
+            if provider != "codex":
+                from .team_providers import check_reserves
+                return check_reserves(root, provider, policy, confirmed) or check() or poll(charge)
             try:
                 limits = read_quota()
             except (OSError, subprocess.SubprocessError):

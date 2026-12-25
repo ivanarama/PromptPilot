@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 from .pool_team import LOGIN, STAGES, digest, require
-from . import team_limits
+from . import team_limits, team_providers
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -139,7 +139,7 @@ def read_context(folder, repo, obj, stage, base):
     return ""
 
 
-def generate(folder, job, obj, diff, model):
+def generate(folder, job, obj, diff, model, provider="codex"):
     stage = job["stage"]
     instruction = {
         "review": "Provide an independent preliminary review. Cite file, line, reproducer and risks.",
@@ -152,6 +152,10 @@ def generate(folder, job, obj, diff, model):
               "project code, no secrets or other directories. No publishing or editing. "
               "Reports are advisory, in Russian, at most 5500 characters. Cite actual file:line evidence and concrete regression cases. Respect decision labels. " + instruction +
               "\nInput data:\n" + json.dumps([obj["title"], (obj["body"] or "")[:15000], diff], ensure_ascii=False))
+    if provider != "codex":
+        require(stage in ("triage","plan","review"))
+        progress(provider)
+        return team_providers.generate(provider, model, folder, prompt)
     output = folder.parent / "answer.txt"
     cmd = ["codex", "exec", "--ephemeral", "--sandbox", "read-only", "--ignore-user-config",
            "--ignore-rules", "--output-last-message", str(output)]
@@ -217,7 +221,7 @@ def execute(config, job, model, drafts, fence):
         folder.mkdir()
         diff = read_context(folder, repo, obj, stage, base)
         fence()
-        answer = generate(folder, job, obj, diff, model)
+        answer = generate(folder, job, obj, diff, model, config.get("_provider","codex"))
         require(answer)
         if stage == "fix":
             return publish(folder, config, job, answer, base, obj, fence)
@@ -299,6 +303,24 @@ def history(config):
         print(f"{started} · {job['stage'].upper()} #{job['number']} · {state}{elapsed}{revision}{pr}", feedback(job))
 
 
+def renew(config, lease, stop, lost):
+    # Three 20 s HTTP attempts fit inside the 180 s lease even after a 40 s wait.
+    for delay in (0, 3, 8):
+        if lost.is_set() or stop.wait(delay):
+            raise RuntimeError("lease lost")
+        try:
+            if call(config, "beat", lease=lease).get("ok") is not True:
+                raise RuntimeError("lease lost")
+            return
+        except HTTPError as exc:
+            if exc.code < 500 and exc.code not in (408,429):
+                raise
+        except OSError:
+            pass
+    lost.set()
+    raise RuntimeError("lease renewal failed")
+
+
 def once(config, stages, model, drafts, charge=None):
     if "fix" in stages:
         require(drafts and stages == ["fix"])
@@ -316,8 +338,7 @@ def once(config, stages, model, drafts, charge=None):
     lost = threading.Event()
 
     def fence():
-        if lost.is_set() or call(config, "beat", lease=lease).get("ok") is not True:
-            raise RuntimeError("lease lost")
+        renew(config, lease, stop, lost)
 
     def heartbeat():
         while not stop.wait(40):
@@ -401,8 +422,13 @@ def main():
     parser.add_argument("--join", metavar="HTTPS_URL")
     parser.add_argument("--repo")
     parser.add_argument("--model")
+    parser.add_argument("--provider", choices=team_providers.NAMES, default="codex")
+    parser.add_argument("--confirm-single",action="store_true",
+                        help="Allow one manual Claude/OpenCode job if quota is unavailable")
     parser.add_argument("--publish-drafts", action="store_true")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--claude-statusline",action="store_true",
+                      help="Read local Claude Code status line JSON on stdin and store only quota fields")
     mode.add_argument("--dashboard", action="store_true", help="Local contributor dashboard (manual runs only)")
     mode.add_argument("--history", action="store_true", help="Show this profile's jobs and remaining capacity")
     mode.add_argument("--once", action="store_true", help="Poll once for at most one task")
@@ -416,6 +442,14 @@ def main():
     if os.name == "posix":
         os.umask(0o077)
     root = Path.home()/".promptpilot-team"
+    if args.claude_statusline:
+        team_providers.record_claude(root,json.load(sys.stdin))
+        print("PromptPilot · "+str(len(team_providers.claude_quota(root))-1)+" окон лимитов")
+        return
+    if args.provider != "codex" and (args.batch or args.auto or args.publish_drafts or "fix" in (args.stages or [])):
+        parser.error("Claude Code и OpenCode доступны для одного ручного задания без FIX")
+    if args.confirm_single and (not args.once or args.provider == "codex"):
+        parser.error("--confirm-single требует --once и Claude Code или OpenCode")
     if args.dashboard:
         if args.join or args.connect or args.repo or args.publish_drafts:
             parser.error("--dashboard requires an existing read-only profile")
@@ -428,7 +462,7 @@ def main():
             profile = permissions(profile)
         except OSError:
             print("Координатор недоступен. Использую сохранённые этапы.", file=sys.stderr)
-        serve(root, profile, args.model, args.stages)
+        serve(root, profile, args.model, args.stages, args.provider)
         return
     if args.history:
         if args.join or args.connect or args.repo:
@@ -449,18 +483,23 @@ def main():
         print("Schedule:", "open" if team_limits.in_hours(policy["hours"], team_limits.datetime.now())
               else "outside local hours")
         try:
-            limits = team_limits.read_quota()
+            limits = (team_limits.read_quota() if args.provider == "codex" else
+                      team_providers.claude_quota(root) if args.provider == "claude" else {})
         except (OSError, subprocess.SubprocessError):
             limits = {}
         for key in ("primary", "secondary"):
             slot = limits.get(key)
             if isinstance(slot, dict) and type(slot.get("usedPercent")) is int:
                 print(slot.get("windowDurationMins"), "minutes:", 100-slot["usedPercent"], "% remaining")
-        reason = team_limits.quota_reason(policy, limits)
+        reason = (team_limits.quota_reason(policy, limits) if args.provider == "codex"
+                  else team_providers.check_reserves(root,args.provider,policy,False))
+        if reason == "quota unknown" and args.provider != "codex":
+            print("Нет свежих данных провайдера. Только ручной запуск --once --confirm-single.")
+            return
         print("Quota:", reason or "ok", REASONS.get(reason, ""))
         return
-    if not shutil.which("codex") or not shutil.which("git") or not shutil.which("gh"):
-        parser.error("git, gh and codex are required")
+    if not shutil.which("git") or not shutil.which("gh"):
+        parser.error("git and gh are required")
     if args.connect:
         if args.join or args.repo:
             parser.error("--connect only needs the invitation URL")
@@ -474,6 +513,11 @@ def main():
         print("No tasks requested. Use --config", args.config, "with --once, --batch N or --auto.")
         return
     config = json.loads(args.config.read_text(encoding="utf-8"))
+    config["_provider"] = args.provider
+    try:
+        team_providers.preflight(args.provider, args.model)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc) if isinstance(exc, ValueError) else "CLI недоступен")
     if args.publish_drafts and args.stages != ["fix"]:
         parser.error("Draft PR requires explicit --stages fix --publish-drafts")
     if args.stages:
@@ -489,14 +533,17 @@ def main():
     while True:
         try:
             state = team_limits.guarded(root, lambda charge: once(config, stages, args.model,
-                                                                  args.publish_drafts, charge))
+                                                                  args.publish_drafts, charge), args.provider, args.confirm_single)
         except HTTPError as exc:
             if exc.code < 500:
                 raise SystemExit(f"Access denied or job no longer valid ({exc.code})") from None
             state = "offline"
         except OSError:
             state = "offline"
-        print(state, REASONS.get(state, ""), flush=True)
+        if state == "quota unknown" and args.provider != "codex":
+            print("Нет свежих данных. Для одного задания без проверки остатка — --once --confirm-single.")
+        else:
+            print(state, REASONS.get(state, ""), flush=True)
         if args.batch:
             if state == "submitted":
                 delivered += 1

@@ -339,7 +339,7 @@ def test_manual_batch_stops(tmp_path, monkeypatch, states, expected):
     monkeypatch.setattr(worker.team_limits, "settings", lambda _: {})
     monkeypatch.setattr(worker.time, "sleep", lambda _: None)
     calls = []
-    def guarded(root, poll):
+    def guarded(root, poll, provider, confirmed):
         calls.append(1)
         return states[len(calls)-1]
     monkeypatch.setattr(worker.team_limits, "guarded", guarded)

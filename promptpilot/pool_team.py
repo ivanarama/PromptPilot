@@ -141,7 +141,7 @@ class Team:
                         if not reason and job["state"] in ("quarantine","cancelled"):
                             reason = "timeout" if (report or "").startswith("Execution stopped: TimeoutExpired") else (
                                 "outdated" if report == "Execution stopped: Outdated" else "interrupted")
-                            match = re.fullmatch(r"Execution stopped: TimeoutExpired [(](git clone|gh api|codex exec|local command), ([0-9]{1,5})s[)]", report or "")
+                            match = re.fullmatch(r"Execution stopped: TimeoutExpired [(](git clone|gh api|codex exec|local command|claude|opencode), ([0-9]{1,5})s[)]", report or "")
                             if match:
                                 reason += ":" + match[1] + ":" + match[2]
                         item["reason"] = reason
@@ -338,7 +338,7 @@ def client_bundle():
                        compress_type=zipfile.ZIP_DEFLATED)
         add("__main__.py", "from promptpilot.team_worker import main\nmain()\n")
         add("promptpilot/__init__.py", "")
-        for module in ("team_worker.py", "pool_team.py", "team_limits.py", "team_dashboard.py"):
+        for module in ("team_worker.py", "pool_team.py", "team_limits.py", "team_dashboard.py", "team_providers.py"):
             add("promptpilot/" + module, (folder/module).read_bytes().replace(b"\r\n", b"\n"))
     return stream.getvalue()
 
@@ -369,7 +369,8 @@ pre{{padding:18px;background:#edf6f4;border-radius:12px}}</style>
 Она не даёт доступа до подтверждения владельцем. Открытие страницы не расходует приглашение.</p>
 <h2>Инструкция для агента</h2>
 <p>Подключите устройство без запуска задач. Не включайте автозапуск. Используйте отдельную
-рабочую среду с Python 3.10+, Git, GitHub CLI и Codex CLI. Проверьте gh auth status и codex login status.
+рабочую среду с Python 3.10+, Git, GitHub CLI и одним из клиентов Codex, Claude Code или OpenCode. Проверьте gh auth status и вход в выбранный клиент.
+Не устанавливайте Codex, если участник выбрал другую программу.
 Не передавайте пароли, токены и ключи координатору. Не меняйте настройки доступа.</p>
 <p>Скачайте <a href="/download/pp-team.pyz">pp-team.pyz</a> из доверенного источника в новую папку.
 Проверьте SHA-256 файла по контрольной сумме и запустите команду в этой папке.
@@ -381,15 +382,28 @@ python pp-team.pyz --connect {link}</pre>
 Дождитесь подтверждения. Клиент покажет путь к профилю и завершится. Не отправляйте файл профиля.</p>
 <h2>Как ограничить расход</h2>
 <p>Файл <code>~/.promptpilot-team/limits.json</code> хранится у вас. По умолчанию разрешено
-до трёх заданий в сутки с 00:00 до 08:00 по часам компьютера. Для старта нужно больше
+до трёх заданий в сутки с 00:00 до 08:00 по часам компьютера. Для Codex по умолчанию нужно больше
 50% пятичасового и 70% недельного лимита. Если остаток неизвестен, работа ждёт.
 Уже начатая задача может выйти за эти границы. Проверить настройки без получения задач
 можно командой <code>python pp-team.pyz --limits</code>.</p>
 <h2>Личный кабинет участника</h2>
+<p>Если сейчас вне рабочего времени, участник может выбрать «Один раз сейчас» без изменения
+расписания. Постоянные часы редактируются в «Настроить часы и лимиты». Агент не должен
+самостоятельно расширять разрешённое время или менять резервы.</p>
+<p>В кабинете выберите Codex, Claude Code или OpenCode. Для OpenCode укажите provider/model.
+Для Claude Code и OpenCode доступно одно ручное задание REVIEW, PLAN или TRIAGE.
+По умолчанию без данных о лимитах работа не начнётся. Участник может сам разрешить один
+запуск без проверки неизвестного остатка. Не подтверждайте это за него. Отчёт, описание задачи
+и публичный код обрабатывает выбранный провайдер. Возможна оплата по его тарифу.</p>
 <p>Для подключённого профиля запустите <code>python pp-team.pyz --config "ПУТЬ" --dashboard</code>.
 Откройте локальную ссылку из терминала. Не пересылайте её. Задания не запускаются при открытии.
 В кабинете доступны история, остатки лимитов, ручной запуск и уведомления через своего бота Telegram.
 Для обновления клиента скачайте новый файл по инструкции выше. Сохраните прежний профиль.</p>
+<p>Чтобы получать данные о лимитах Claude Code, можно подключить команду
+<code>python "ПУТЬ/pp-team.pyz" --claude-statusline</code> к строке состояния Claude Code.
+Не перезаписывайте существующую команду участника. Сохраняются только проценты,
+сроки сброса и время показания. Снимок годен три минуты и на одно задание.
+При отсутствии данных не обещайте автоматическую защиту резерва.</p>
 <p>В кабинете доступны разрешённые владельцем предварительные этапы. Для выбора конкретного этапа
 укажите <code>--stages review</code>, <code>--stages plan</code> или <code>--stages triage</code>.
 FIX не запускается из кабинета. Для него нужны отдельный допуск, собственный форк и согласие на Draft PR.</p>
@@ -399,7 +413,7 @@ FIX не запускается из кабинета. Для него нужн�
 <code>python pp-team.pyz --config "ПУТЬ" --once</code> для одного опроса.
 Для ручного запуска максимум двух заданий используйте <code>--batch 2</code> вместо <code>--once</code>.
 При пустой очереди или недоступном лимите этот режим завершается без ожидания.
-Для регулярной работы участник сам выбирает <code>--auto</code> вместо <code>--once</code>.
+Для регулярной работы через Codex участник сам выбирает <code>--auto</code> вместо <code>--once</code>.
 Для полной паузы задайте <code>"daily": 0</code>. Не меняйте ограничения без согласия участника.</p>
 <p>По умолчанию отправляются только предварительные отчёты. Для FIX необходимо отдельное согласие
 пользователя на публикацию Draft PR из его форка и флаг <code>--publish-drafts</code>.

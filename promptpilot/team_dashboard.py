@@ -11,7 +11,7 @@ import threading
 import time
 from urllib.request import Request, build_opener
 
-from . import team_limits as limits, team_worker as worker
+from . import team_limits as limits, team_worker as worker, team_providers as providers
 
 
 def telegram(credentials, message):
@@ -28,7 +28,8 @@ def telegram(credentials, message):
 
 
 class Panel:
-    def __init__(self, root, config, model=None, stages=None):
+    def __init__(self, root, config, model=None, stages=None, provider="codex"):
+        self.provider = provider
         self.root, self.cfg, self.model = root, config, model
         self.stages = [s for s in config["stages"].split(",") if s in ("review","plan","triage")
                        and (not stages or s in stages)]
@@ -50,7 +51,9 @@ class Panel:
                     row = db.execute("SELECT started FROM usage WHERE day=?",
                                      (datetime.now().date().isoformat(),)).fetchone()
                     count = row[0] if row else 0
-        return dict(repo=self.cfg["repo"], login=self.cfg["login"], stages=self.stages,
+        now = datetime.now()
+        return dict(provider=self.provider, model=self.model or "", local=now.strftime("%H:%M"),
+                    outside=not limits.in_hours(policy["hours"],now),repo=self.cfg["repo"], login=self.cfg["login"], stages=self.stages,
                     busy=self.active, stopping=self.stop.is_set() and self.active,
                     message=self.message, bot=self.notice, policy=policy, today=count,
                     seconds=int(time.monotonic()-self.started) if self.active and self.started else 0)
@@ -72,12 +75,10 @@ class Panel:
         else:
             self.message = (self.job + " · " if self.job else "") + step
 
-    def run(self, count, selected=None):
+    def run(self, count, selected=None, provider="codex", model=None, confirmed=False, outside=False):
         worker._progress.callback = self.progress
         try:
-            if worker.login() != self.cfg["login"]:
-                self.message = "Выбран другой аккаунт GitHub"
-                return
+            config = dict(self.cfg, _provider=provider)
             for _ in range(count):
                 if self.stop.is_set():
                     break
@@ -86,9 +87,21 @@ class Panel:
                 def poll(charge):
                     if self.stop.is_set():
                         return "stopped"
+                    if provider != "codex":
+                        self.message = "Проверяю доступность " + provider
+                        try:
+                            providers.preflight(provider,model)
+                        except ValueError as exc:
+                            return str(exc)
+                    if worker.login() != self.cfg["login"]:
+                        return "Выбран другой аккаунт GitHub"
+                    if self.stop.is_set():
+                        return "stopped"
                     self.message = "Запрашиваю задание"
-                    return worker.once(self.cfg, selected or self.stages, self.model, False, charge)
-                state = limits.guarded(self.root, poll)
+                    return worker.once(config, selected or self.stages, model, False, charge)
+                state = limits.guarded(self.root, poll, provider, confirmed, outside)
+                if provider != "codex" and state == "quota unknown":
+                    state = "Нет свежих данных. Для разового запуска подтвердите отсутствие проверки остатка."
                 info = "Остановлено" if state == "stopped" else worker.REASONS.get(state, state)
                 self.message = (self.job + " · " if self.job else "") + info
                 self.notify(self.message)
@@ -118,8 +131,16 @@ class Panel:
                                    state=worker.STATES.get(j["state"], "неизвестно"), reason=worker.feedback(j))
                               for j in result["jobs"]])
         if name == "quota":
-            slots = limits.read_quota()
-            reason = limits.quota_reason(limits.settings(self.root), slots)
+            provider = data.get("provider","codex")
+            policy = limits.settings(self.root)
+            if provider == "codex":
+                slots = limits.read_quota()
+                reason = limits.quota_reason(policy, slots)
+            else:
+                slots = providers.claude_quota(self.root) if provider == "claude" else {}
+                reason = providers.check_reserves(self.root,provider,policy,False)
+                if reason == "quota unknown":
+                    reason = "Нет свежих данных этого провайдера"
             return dict(reason=worker.REASONS.get(reason, reason), windows=[
                 [s["windowDurationMins"], 100-s["usedPercent"]] for s in
                 (slots.get("primary"), slots.get("secondary")) if isinstance(s,dict)
@@ -131,17 +152,33 @@ class Panel:
             self.bot, self.notice = bot, "Подключены на этот сеанс"
         elif name == "disconnect":
             self.bot, self.notice = None, "Выключены"
+        elif name == "settings":
+            with self.lock:
+                if self.active:
+                    raise ValueError
+                limits.save_settings(self.root,data["policy"],data["previous"])
+                self.message = "Настройки сохранены"
         elif name == "start":
+            provider = data.get("provider",self.provider)
+            model = data.get("model",self.model) or None
+            confirmed = data.get("confirmed") is True
+            outside = data.get("outside") is True
+            if provider not in providers.NAMES or (provider == "codex" and confirmed):
+                raise ValueError
+            if provider != "codex" or model:
+                providers.validate(provider,model)
             count = data["count"]
             stage = data.get("stage","")
             if stage != "" and stage not in self.stages:
                 raise ValueError
             with self.lock:
+                if (outside or provider != "codex") and count != 1:
+                    raise ValueError
                 if self.active or not self.stages or type(count) is not int or not 1 <= count <= 100:
                     raise ValueError
                 self.active, self.started, self.job = True, time.monotonic(), ""
                 self.stop.clear()
-                threading.Thread(target=self.run, args=(count, [stage] if stage else None), daemon=False).start()
+                threading.Thread(target=self.run, args=(count, [stage] if stage else None, provider, model, confirmed, outside), daemon=False).start()
         elif name == "stop":
             self.stop.set()
         elif name != "status":
@@ -187,11 +224,11 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(json.dumps(result).encode())
 
 
-def serve(root, config, model, stages):
+def serve(root, config, model, stages, provider="codex"):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.host = "127.0.0.1:" + str(server.server_port)
         server.key = secrets.token_hex(32).encode()
-        server.panel = Panel(root, config, model, stages)
+        server.panel = Panel(root, config, model, stages, provider)
         print("Личный кабинет. Ссылка только для вас, не пересылайте её.", flush=True)
         print("http://" + server.host + "/#" + server.key.decode(), flush=True)
         try:
@@ -218,18 +255,34 @@ color:white;border-color:#00685d}button:disabled{opacity:.5;cursor:default}small
 .grid section{margin:0}table{border-collapse:collapse;width:100%;font-size:14px;text-align:left}
 th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#496479}
 #error{color:#ac321d}#count{width:68px}summary{cursor:pointer}#bot{color:#00685d}
+#gate,.hint{background:#fff5df;border-radius:9px;padding:10px 13px;margin:12px 0;color:#714508}
+[hidden]{display:none!important}.line{margin:10px 0}#prefs label{display:grid;gap:3px}#prefs input{max-width:155px}
+#prefs{margin-top:14px}#prefs summary{font-weight:600;color:#00685d}#model{width:240px}
 </style>
 <header><strong>PromptPilot / Мой кабинет</strong><small id="user"></small></header>
 <h1 id="repo">Подключение…</h1><div id="error" role="alert"></div>
 <section><div id="state" aria-live="polite"></div><div class="line">
-<label>До <input id="count" type="number" min="1" max="100" value="1"> заданий</label>
+<label>Клиент <select id="provider"><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="opencode">OpenCode</option></select></label>
+<label>Модель <input id="model" placeholder="По умолчанию"></label></div>
+<div class="hint" id="providerNote" hidden>Только одно задание. Выбранный провайдер получит описание и код проекта. Возможны расходы по его тарифу.
+<div id="sourceInfo"></div><label><input type="checkbox" id="confirmSingle"> Разрешаю одно задание, даже если остаток неизвестен</label></div>
+<div id="gate" hidden><div id="hoursWarning"></div><label id="overrideLabel"><input type="checkbox" id="outsideOnce"> Один раз сейчас, без изменения расписания</label></div>
+<div class="line"><label>До <input id="count" type="number" min="1" max="100" value="1"> заданий</label>
 <label>Этап <select id="stage"><option value="">Все доступные без FIX</option></select></label>
 <button class="primary" id="start" disabled>Запустить</button>
 <button id="stop" disabled>Остановить после текущего</button></div>
 <p>Без автозапуска. Пустая очередь завершает запуск. Закрытие вкладки не останавливает уже запрошенную серию.</p></section>
 <div class="grid"><section><h2>Мои ограничения</h2><div id="limits"></div><p id="reserve"></p>
-<button id="check">Проверить остаток Codex</button><p id="quota"></p>
-<small>Проверка перед каждым заданием. Начатая работа может затронуть резерв.</small></section>
+<button id="check">Проверить остаток</button><p id="quota"></p>
+<small>Проверка перед каждым заданием. Начатая работа может затронуть резерв.</small>
+<details id="prefs"><summary>Настроить часы и лимиты</summary>
+<p>Для всех профилей этого ПК, включая уже настроенный автозапуск. Время местное. Конец суток — 24:00.</p>
+<div class="line"><label>Часы<input id="hours" placeholder="00:00-08:00"></label><button id="allDay">Круглосуточно</button></div>
+<div class="line"><label>Заданий в день<input id="daily" type="number" min="0" max="100"></label>
+<label>Резерв 5 ч, %<input id="short" type="number" min="0" max="100" placeholder="Нет окна 5 ч"></label>
+<label>Резерв недели, %<input id="week" type="number" min="0" max="100"></label></div>
+<p>0 заданий — пауза. Оставьте резерв 5 ч пустым только для аккаунта без пятичасового окна.</p>
+<button id="save">Сохранить настройки</button></details></section>
 <section><h2>Telegram</h2><div id="bot"></div>
 <p>Уведомления о получении и завершении заданий из кабинета. Только личный чат. Доступ действует до остановки сервера кабинета.</p>
 <details><summary>Подключить своего бота</summary>
@@ -250,14 +303,47 @@ async function api(path,data={}){
  const r=await fetch('/'+path,{method:'POST',headers:{'X-Panel':key},body:JSON.stringify(data)});
  if(!r.ok)throw Error(path);return r.json()
 }
-let busy=false;
+let busy=false,current=null,previous=null;
+function gate(){
+ if(!current)return;
+ const d=current,p=d.policy,client=el('provider').value,alt=client!=='codex',paused=d.today>=p.daily;
+ el('gate').hidden=!paused&&!d.outside;
+ el('overrideLabel').hidden=paused||!d.outside;
+ put('hoursWarning',paused?'Суточный лимит исчерпан или установлен на ноль.':('На ПК '+d.local+'. Рабочие часы '+p.hours+'.'));
+ el('providerNote').hidden=!alt;
+ put('sourceInfo',client==='claude'?'Остаток доступен при подключённой строке состояния Claude Code.':'Для OpenCode общий остаток недоступен. Нужна модель provider/model.');
+ el('model').placeholder=client==='opencode'?'provider/model':'По умолчанию';
+ if(alt||d.outside)el('count').value=1;
+ el('count').disabled=d.busy||alt||d.outside;
+ for(const id of ['provider','model','outsideOnce','confirmSingle','save'])el(id).disabled=d.busy;
+ el('start').disabled=d.busy||!d.stages.length||paused||(d.outside&&!el('outsideOnce').checked)||
+ (client==='opencode'&&(!el('model').value.includes('/')||!el('confirmSingle').checked));
+}
+function fill(p){
+ previous=p;el('hours').value=p.hours;el('daily').value=p.daily;
+ el('short').value=p.reserve_5h??'';el('week').value=p.reserve_week
+}
+el('provider').onchange=()=>{el('model').value='';el('confirmSingle').checked=false;put('quota','');gate()};
+el('model').oninput=el('outsideOnce').onchange=el('confirmSingle').onchange=gate;
+el('allDay').onclick=()=>el('hours').value='00:00-24:00';
+el('save').onclick=async()=>{
+ const policy={daily:el('daily').valueAsNumber,hours:el('hours').value.trim(),
+ reserve_5h:el('short').value===''?null:el('short').valueAsNumber,reserve_week:el('week').valueAsNumber};
+ try{await api('settings',{policy,previous});put('error','');fill(policy);el('prefs').open=false;el('outsideOnce').checked=false}
+ catch{put('error','Проверьте часы, лимиты и отсутствие активной работы. Если файл менялся, обновите страницу.')}
+ await status()
+};
 async function status(){
  try{
  const d=await api('status'),p=d.policy;
+ if(!current){el('provider').value=d.provider||'codex';el('model').value=d.model||'';fill(p)}
+ if(current&&current.outside!==d.outside)el('outsideOnce').checked=false;
+ if(current&&!el('prefs').open&&JSON.stringify(current.policy)!==JSON.stringify(p))fill(p);
+ current=d;
  if(el('stage').options.length===1)for(const s of d.stages)el('stage').add(new Option(s.toUpperCase(),s));
  put('repo',d.repo);put('user','@'+d.login+' · '+d.stages.join(', ').toUpperCase());
  put('state',d.message+(d.busy?' · '+d.seconds+' с':'')+(d.stopping?' · остановка после текущего':''));
- el('stage').disabled=d.busy;el('start').disabled=d.busy||!d.stages.length;el('stop').disabled=!d.busy||d.stopping;
+ el('stage').disabled=d.busy;gate();el('stop').disabled=!d.busy||d.stopping;
  put('limits','Сегодня на ПК '+d.today+' из '+p.daily+' · '+p.hours);
  put('reserve','Резерв на 5 ч — '+(p.reserve_5h===null?'пропуск при отсутствии':p.reserve_5h+'%')+' · на неделю — '+p.reserve_week+'%');
  put('bot',d.bot);el('off').hidden=d.bot==='Выключены';
@@ -278,14 +364,19 @@ async function refresh(){
  }catch{put('budget','Не удалось обновить историю. Проверьте соединение и доступ.')}finally{loading=false}
 }
 async function action(name,data={}){
- put('error','');try{await api(name,data)}catch{put('error','Не удалось выполнить действие. Проверьте настройки и соединение.')}await status()
+ put('error','');try{await api(name,data)}catch{put('error','Проверьте наличие выбранного CLI, имя модели, настройки и соединение.')}await status()
 }
-el('start').onclick=()=>{el('start').disabled=true;action('start',{count:Number(el('count').value),stage:el('stage').value})};
+el('start').onclick=()=>{
+ el('start').disabled=true;
+ const data={count:Number(el('count').value),stage:el('stage').value,provider:el('provider').value,
+ model:el('model').value.trim(),confirmed:el('confirmSingle').checked,outside:current.outside&&el('outsideOnce').checked};
+ el('outsideOnce').checked=false;el('confirmSingle').checked=false;action('start',data)
+};
 el('stop').onclick=()=>action('stop');el('reload').onclick=refresh;
 el('off').onclick=()=>action('disconnect');
 el('test').onclick=()=>{const token=el('token').value.trim();el('token').value='';action('telegram',{token,chat:el('chat').value.trim()})};
-el('check').onclick=async()=>{el('check').disabled=true;try{const q=await api('quota');
+el('check').onclick=async()=>{el('check').disabled=true;try{const q=await api('quota',{provider:el('provider').value});
  put('quota',q.windows.map(w=>(w[0]===300?'5 ч':'Неделя')+' — '+w[1]+'%').concat(q.reason).filter(Boolean).join(' · '))}
- catch{put('quota','Данные Codex недоступны')}finally{el('check').disabled=false}};
+ catch{put('quota','Данные провайдера недоступны')}finally{el('check').disabled=false}};
 status();refresh();setInterval(status,3000);setInterval(refresh,60000)
 </script></html>"""
