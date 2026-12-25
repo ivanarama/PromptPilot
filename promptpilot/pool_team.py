@@ -61,6 +61,11 @@ def reputation(db, member):
     return result
 
 
+def command_failure(report):
+    match = re.fullmatch(r"Execution stopped: (command:(?:git clone|gh api|codex exec|local command):-?[0-9]{1,10}:(?:rate|auth|network|disk|version|exit))", report or "")
+    return match[1] if match else ""
+
+
 class Team:
     def __init__(self, path, *, public_repo=None, public_unlimited=False, advisory=False):
         if public_repo is not None:
@@ -144,6 +149,9 @@ class Team:
                             match = re.fullmatch(r"Execution stopped: TimeoutExpired [(](git clone|gh api|codex exec|local command|claude|opencode), ([0-9]{1,5})s[)]", report or "")
                             if match:
                                 reason += ":" + match[1] + ":" + match[2]
+                            if report == "Execution stopped: RuntimeError":
+                                reason = "runtime"
+                            reason = command_failure(report) or reason
                         item["reason"] = reason
                     items.append(item)
                 return dict(repo=m["repo"], reputation=reputation(db, who), stages=m["stages"], capacity=None if unlimited else m["capacity"],
@@ -196,7 +204,8 @@ class Team:
                 rev = pr = None
             db.execute("UPDATE jobs SET state=?,finished=?,report=?,revision=?,pr=? WHERE id=?",
                        ("submitted" if action == "submit" else
-                        "cancelled" if job["stage"] != "fix" and report == "Execution stopped: Outdated"
+                        "cancelled" if job["stage"] != "fix" and (report in ("Execution stopped: Outdated", "Execution stopped: RuntimeError")
+                        or command_failure(report))
                         else "quarantine", now, report, rev, pr, job["id"]))
             return {"ok": True}
 

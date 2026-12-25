@@ -438,3 +438,20 @@ def test_public_unlimited_is_operator_opt_in_and_requires_approval(tmp_path):
     assert b.call("history", {}, bearer=join(b, capacity=1))["capacity"] == 1
     b.call("toggle-limit", dict(repo=REPO, id=member["id"], enabled=False))
     assert b.call("history", {}, bearer=token)["capacity"] == 1
+
+
+@pytest.mark.parametrize("stage,state", [("plan", "cancelled"), ("fix", "quarantine")])
+def test_sanitized_command_failure(broker, monkeypatch, stage, state):
+    key = join(broker, stages=[stage])
+    offer(broker, stage=stage)
+    job = broker.call("claim", dict(stages=[stage]), bearer=key)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw:
+                        subprocess.CompletedProcess([], 128, stderr=b"connection reset SECRET"))
+    with pytest.raises(worker.CommandFailed) as failure:
+        worker.run(["git", "clone", "SECRET"])
+    assert failure.value.reason == "command:git clone:128:network"
+    broker.call("fail", dict(job, report="Execution stopped: " + failure.value.reason), bearer=key)
+    item = broker.call("history", dict(details=True), bearer=key)["jobs"][0]
+    assert item["state"] == state and item["reason"] == failure.value.reason
+    assert "сетевого" in worker.feedback(item)
+    assert "SECRET" not in str(item)

@@ -42,6 +42,26 @@ def progress(message):
         callback(message)
 
 
+class CommandFailed(RuntimeError):
+    def __init__(self, operation, code, stderr):
+        # Never relay stderr, arguments, or local paths to the broker.
+        category = "exit"
+        data = (stderr or b"").lower()
+        for tag, markers in (
+            ("rate", (b"rate limit", b"usage limit", b"too many requests", b"http 429")),
+            ("auth", (b"authentication failed", b"unauthorized", b"http 401", b"not logged in")),
+            ("network", (b"connection reset", b"could not resolve", b"timed out", b"connection refused",
+                         b"early eof", b"stream disconnected", b"failed to connect", b"curl 56")),
+            ("disk", (b"no space left", b"not enough space")),
+            ("version", (b"unexpected argument", b"unknown option", b"unknown flag")),
+        ):
+            if any(marker in data for marker in markers):
+                category = tag
+                break
+        self.reason = f"command:{operation}:{code}:{category}"
+        super().__init__(self.reason)
+
+
 def run(argv, cwd=None, stdin=None, timeout=120, agent=False):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1", GH_HOST="github.com")
     if agent:
@@ -58,7 +78,7 @@ def run(argv, cwd=None, stdin=None, timeout=120, agent=False):
         exc.operation = operation
         raise
     if p.returncode:
-        raise RuntimeError(f"{argv[0]} failed ({p.returncode})")
+        raise CommandFailed(operation, p.returncode, p.stderr)
     return p.stdout.decode("utf-8")
 
 
@@ -273,6 +293,14 @@ def feedback(job):
     code = job.get("reason", "")
     if job.get("state") in ("accepted","rejected") and code in ("manual","stale","error","draft","disagree"):
         return "Решение владельца"
+    if code.startswith("command:"):
+        _, operation, status, category = code.split(":")
+        hint = {"rate":"признаки ограничения запросов", "auth":"проверьте вход",
+                "network":"признаки сетевого сбоя", "disk":"проверьте место на диске",
+                "version":"проверьте версию CLI", "exit":"ошибка команды"}[category]
+        return f"{operation} · код {status} · {hint}"
+    if code == "runtime":
+        return "Ошибка выполнения без подробностей. Обновите клиент"
     if code.startswith("timeout:"):
         return "Тайм-аут " + code.split(":")[1] + " · " + code.split(":")[-1] + " с"
     return {"double":"Две проверки Codex пройдены", "disagree":"Повторная проверка требует решения владельца",
@@ -368,6 +396,8 @@ def once(config, stages, model, drafts, charge=None):
             result = execute(config, job, model, drafts, fence)
         except Exception as exc:
             report = "Execution stopped: " + type(exc).__name__
+            if isinstance(exc, CommandFailed):
+                report = "Execution stopped: " + exc.reason
             if isinstance(exc, subprocess.TimeoutExpired):
                 report += f" ({getattr(exc, 'operation', 'command')}, {exc.timeout}s)"
             call(config, "fail", lease=lease, report=report)
