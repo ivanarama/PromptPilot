@@ -421,3 +421,20 @@ def test_public_applications_opt_in_expiry_and_cap(broker, monkeypatch):
         broker.call("pair", request, bearer=token)
     broker.call("pair", request, bearer=team.secrets.token_urlsafe(32))
     assert len(broker.call("status", {})["members"]) == 1
+
+
+def test_public_unlimited_is_operator_opt_in_and_requires_approval(tmp_path):
+    b = team.Team(tmp_path/"pilot.sqlite", public_repo=REPO, public_unlimited=True)
+    token = team.secrets.token_urlsafe(32)
+    req = dict(repo=REPO, code=None, login="helper")
+    assert not b.call("pair", req, bearer=token)["approved"]
+    with pytest.raises(PermissionError):
+        b.call("claim", {"stages":["review"]}, bearer=token)
+    member = b.call("status", {})["members"][0]
+    b.call("approve", dict(id=member["id"], fingerprint=member["fingerprint"]))
+    assert b.call("history", {}, bearer=token)["capacity"] is None
+    with pytest.raises(ValueError):
+        b.call("claim", {"stages":["fix"]}, bearer=token)
+    assert b.call("history", {}, bearer=join(b, capacity=1))["capacity"] == 1
+    b.call("toggle-limit", dict(repo=REPO, id=member["id"], enabled=False))
+    assert b.call("history", {}, bearer=token)["capacity"] == 1

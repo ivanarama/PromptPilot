@@ -134,7 +134,7 @@ class Panel:
         elif name == "start":
             count = data["count"]
             with self.lock:
-                if self.active or not self.stages or type(count) is not int or not 1 <= count <= 10:
+                if self.active or not self.stages or type(count) is not int or not 1 <= count <= 100:
                     raise ValueError
                 self.active, self.started, self.job = True, time.monotonic(), ""
                 self.stop.clear()
@@ -219,7 +219,7 @@ th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#
 <header><strong>PromptPilot / Мой кабинет</strong><small id="user"></small></header>
 <h1 id="repo">Подключение…</h1><div id="error" role="alert"></div>
 <section><div id="state" aria-live="polite"></div><div class="line">
-<label>До <input id="count" type="number" min="1" max="10" value="1"> заданий</label>
+<label>До <input id="count" type="number" min="1" max="100" value="1"> заданий</label>
 <button class="primary" id="start" disabled>Запустить</button>
 <button id="stop" disabled>Остановить после текущего</button></div>
 <p>Без автозапуска. Пустая очередь завершает запуск. Закрытие вкладки не останавливает уже запрошенную серию.</p></section>

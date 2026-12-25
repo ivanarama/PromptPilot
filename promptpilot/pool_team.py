@@ -44,10 +44,11 @@ def digest(value):
 
 
 class Team:
-    def __init__(self, path, *, public_repo=None):
+    def __init__(self, path, *, public_repo=None, public_unlimited=False):
         if public_repo is not None:
             require(re.fullmatch(LOGIN + "/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", public_repo))
         self.public_repo = public_repo
+        self.public_unlimited = public_unlimited is True
         self.path = Path(path)
         self.path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
         with closing(sqlite3.connect(self.path)) as db:
@@ -182,6 +183,10 @@ class Team:
             VALUES(?,?,'review',?,?,?,1)""",
             (self.public_repo, login, now+86400, now+30*86400, now)).lastrowid
         db.execute("INSERT INTO pairing(member,device) VALUES(?,?)", (member,key))
+        # An operator opt-in, never a request field. No credential until approval.
+        if self.public_unlimited:
+            db.execute("INSERT INTO trusted_capacity(member,enabled) VALUES(?,1)", (member,))
+        db.executemany("DELETE FROM trusted_capacity WHERE member=?", expired)
         db.executemany("DELETE FROM pairing WHERE member=?", expired)
         db.executemany("DELETE FROM members WHERE id=?", expired)
         return dict(approved=False, stages="review")
@@ -298,17 +303,19 @@ def client_bundle():
     return stream.getvalue()
 
 
-def landing(url, path, bundle):
+def landing(url, path, bundle, *, unlimited=False):
     import html
     require(re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?", url))
     link = html.escape(url + path)
     checksum = hashlib.sha256(bundle).hexdigest()
     intro = ""
     if path.count("/") == 3:
+        terms = ("После одобрения вы сами выбираете число ревью. Общего лимита нет. "
+                 if unlimited else "После одобрения доступно одно ревью. ")
         intro = (f"<h2>{html.escape(path[6:])} · REVIEW</h2>"
                  "<p>Общую ссылку можно пересылать. Каждый компьютер требует отдельного одобрения. "
                  "Сверьте 12 символов кода устройства с владельцем в личной переписке. "
-                 "Заявка действует 24 часа. После одобрения доступно одно ревью. "
+                 "Заявка действует 24 часа. " + terms +
                  "Задания запускаете вы сами.</p>")
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -376,7 +383,8 @@ class Gateway(BaseHTTPRequestHandler):
                 "/join/" + self.server.team.public_repo,
                 "/join/" + self.server.team.public_repo.split("/")[1]):
             path = "/join/" + self.server.team.public_repo
-            mime, body = "text/html; charset=utf-8", landing(url, path, self.server.bundle)
+            mime, body = "text/html; charset=utf-8", landing(
+                url, path, self.server.bundle, unlimited=self.server.team.public_unlimited)
         elif re.fullmatch("/join/" + LOGIN + r"/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_-]{43}", self.path):
             mime, body = "text/html; charset=utf-8", landing(url, self.path, self.server.bundle)
         else:
@@ -438,7 +446,8 @@ def main():
             server.public_url = args.public_url.rstrip("/")
             require(re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?", server.public_url))
             server.bundle = client_bundle()
-        server.team = Team(args.data, public_repo=os.environ.get("PP_TEAM_PUBLIC_REPO") or None)
+        server.team = Team(args.data, public_repo=os.environ.get("PP_TEAM_PUBLIC_REPO") or None,
+                           public_unlimited=os.environ.get("PP_TEAM_PUBLIC_UNLIMITED") == "1")
         server.serve_forever()
 
 

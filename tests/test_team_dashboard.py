@@ -54,10 +54,10 @@ def test_local_stop_and_limits(panel, monkeypatch):
         release.wait(3)
         return "submitted"
     monkeypatch.setattr(w, "once", once)
-    for n in [0, 11, True]:
+    for n in [0, 101, True]:
         with pytest.raises(ValueError):
             panel.action("start", {"count":n})
-    panel.action("start", {"count":3})
+    panel.action("start", {"count":100})
     assert entered.wait(3)
     assert "REVIEW #27" in panel.snapshot()["message"]
     with pytest.raises(ValueError):
