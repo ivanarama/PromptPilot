@@ -264,7 +264,7 @@ def test_history_cli_without_model_or_claim(tmp_path, monkeypatch, capsys):
     cfg = tmp_path / "profile.json"
     cfg.write_text(json.dumps({"repo": REPO}))
     monkeypatch.setattr(sys, "argv", ["pp-team", "--config", str(cfg), "--history"])
-    def view(config, action):
+    def view(config, action, **kwargs):
         assert action == "history"
         return dict(repo=REPO, capacity=10, used=1, jobs=[dict(number=3002, stage="review",
                     state="submitted", started=100, finished=145, revision="a"*40, pr=None)])

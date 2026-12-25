@@ -72,7 +72,7 @@ class Panel:
         else:
             self.message = (self.job + " · " if self.job else "") + step
 
-    def run(self, count):
+    def run(self, count, selected=None):
         worker._progress.callback = self.progress
         try:
             if worker.login() != self.cfg["login"]:
@@ -87,7 +87,7 @@ class Panel:
                     if self.stop.is_set():
                         return "stopped"
                     self.message = "Запрашиваю задание"
-                    return worker.once(self.cfg, self.stages, self.model, False, charge)
+                    return worker.once(self.cfg, selected or self.stages, self.model, False, charge)
                 state = limits.guarded(self.root, poll)
                 info = "Остановлено" if state == "stopped" else worker.REASONS.get(state, state)
                 self.message = (self.job + " · " if self.job else "") + info
@@ -109,13 +109,13 @@ class Panel:
 
     def action(self, name, data):
         if name == "history":
-            result = worker.call(self.cfg, "history")
+            result = worker.call(self.cfg, "history", details=True)
             if result["repo"] != self.cfg["repo"]:
                 raise ValueError
             return dict(used=result["used"], capacity=result["capacity"],
                         jobs=[dict(number=j["number"], stage=j["stage"], started=j["started"],
                                    finished=j["finished"], revision=(j["revision"] or "")[:8],
-                                   state=worker.STATES.get(j["state"], "неизвестно"))
+                                   state=worker.STATES.get(j["state"], "неизвестно"), reason=worker.feedback(j))
                               for j in result["jobs"]])
         if name == "quota":
             slots = limits.read_quota()
@@ -133,12 +133,15 @@ class Panel:
             self.bot, self.notice = None, "Выключены"
         elif name == "start":
             count = data["count"]
+            stage = data.get("stage","")
+            if stage != "" and stage not in self.stages:
+                raise ValueError
             with self.lock:
                 if self.active or not self.stages or type(count) is not int or not 1 <= count <= 100:
                     raise ValueError
                 self.active, self.started, self.job = True, time.monotonic(), ""
                 self.stop.clear()
-                threading.Thread(target=self.run, args=(count,), daemon=False).start()
+                threading.Thread(target=self.run, args=(count, [stage] if stage else None), daemon=False).start()
         elif name == "stop":
             self.stop.set()
         elif name != "status":
@@ -206,7 +209,7 @@ PAGE = """<!doctype html><html lang="ru"><meta charset="utf-8">
 font:15px/1.5 system-ui;color:#153047}header,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 header{justify-content:space-between}b{color:#00685d}h1{font-size:26px;margin:20px 0 0}
 h2{font-size:17px;margin:0 0 12px}section{padding:20px;border-radius:16px;background:white;
-border:1px solid #dae4eb;margin:15px 0;overflow:auto}button,input{font:inherit;border-radius:9px;
+border:1px solid #dae4eb;margin:15px 0;overflow:auto}button,input,select{font:inherit;border-radius:9px;
 padding:9px 13px;border:1px solid #bccfda;background:white;color:inherit;max-width:100%}
 button{cursor:pointer;font-weight:600}button:hover{border-color:#007469}.primary{background:#00685d;
 color:white;border-color:#00685d}button:disabled{opacity:.5;cursor:default}small,p{color:#496479;font-size:14px}
@@ -220,6 +223,7 @@ th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#
 <h1 id="repo">Подключение…</h1><div id="error" role="alert"></div>
 <section><div id="state" aria-live="polite"></div><div class="line">
 <label>До <input id="count" type="number" min="1" max="100" value="1"> заданий</label>
+<label>Этап <select id="stage"><option value="">Все доступные без FIX</option></select></label>
 <button class="primary" id="start" disabled>Запустить</button>
 <button id="stop" disabled>Остановить после текущего</button></div>
 <p>Без автозапуска. Пустая очередь завершает запуск. Закрытие вкладки не останавливает уже запрошенную серию.</p></section>
@@ -235,7 +239,7 @@ th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#
 <button id="test">Проверить и подключить</button></div></details>
 <button id="off" hidden>Отключить</button></section></div>
 <section><header><h2>Мои задания</h2><button id="reload">Обновить</button></header>
-<p id="budget"></p><table><thead><tr><th>Начало</th><th>Задание</th><th>Состояние</th>
+<p id="budget"></p><table><thead><tr><th>Начало</th><th>Задание</th><th>Состояние</th><th>Результат / причина</th>
 <th>Время</th><th>Коммит</th></tr></thead><tbody id="jobs"></tbody></table></section>
 <script>
 const el=id=>document.getElementById(id), put=(id,t)=>el(id).textContent=t;
@@ -249,9 +253,10 @@ let busy=false;
 async function status(){
  try{
  const d=await api('status'),p=d.policy;
+ if(el('stage').options.length===1)for(const s of d.stages)el('stage').add(new Option(s.toUpperCase(),s));
  put('repo',d.repo);put('user','@'+d.login+' · '+d.stages.join(', ').toUpperCase());
  put('state',d.message+(d.busy?' · '+d.seconds+' с':'')+(d.stopping?' · остановка после текущего':''));
- el('start').disabled=d.busy||!d.stages.length;el('stop').disabled=!d.busy||d.stopping;
+ el('stage').disabled=d.busy;el('start').disabled=d.busy||!d.stages.length;el('stop').disabled=!d.busy||d.stopping;
  put('limits','Сегодня на ПК '+d.today+' из '+p.daily+' · '+p.hours);
  put('reserve','Резерв на 5 ч — '+(p.reserve_5h===null?'пропуск при отсутствии':p.reserve_5h+'%')+' · на неделю — '+p.reserve_week+'%');
  put('bot',d.bot);el('off').hidden=d.bot==='Выключены';
@@ -265,14 +270,14 @@ async function refresh(){
  put('budget','Выдано за всё время — '+d.used+(d.capacity===null?' · без общего лимита':' из '+d.capacity));
  el('jobs').replaceChildren();
  for(const j of d.jobs){const row=el('jobs').insertRow();
- for(const v of [new Date(j.started*1000).toLocaleString('ru'),j.stage.toUpperCase()+' #'+j.number,j.state,
+ for(const v of [new Date(j.started*1000).toLocaleString('ru'),j.stage.toUpperCase()+' #'+j.number,j.state,j.reason||'—',
  j.finished?(j.finished-j.started)+' с':'—',j.revision||'—'])row.insertCell().textContent=v}
  }catch{put('budget','Не удалось обновить историю. Проверьте соединение и доступ.')}finally{loading=false}
 }
 async function action(name,data={}){
  put('error','');try{await api(name,data)}catch{put('error','Не удалось выполнить действие. Проверьте настройки и соединение.')}await status()
 }
-el('start').onclick=()=>{el('start').disabled=true;action('start',{count:Number(el('count').value)})};
+el('start').onclick=()=>{el('start').disabled=true;action('start',{count:Number(el('count').value),stage:el('stage').value})};
 el('stop').onclick=()=>action('stop');el('reload').onclick=refresh;
 el('off').onclick=()=>action('disconnect');
 el('test').onclick=()=>{const token=el('token').value.trim();el('token').value='';action('telegram',{token,chat:el('chat').value.trim()})};

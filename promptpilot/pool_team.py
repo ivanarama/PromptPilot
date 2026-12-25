@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS jobs(
  lease TEXT UNIQUE,finished INTEGER,report TEXT,revision TEXT,pr INTEGER,automatic INTEGER DEFAULT 0);
 CREATE UNIQUE INDEX IF NOT EXISTS once_per_item ON jobs(repo,stage,number) WHERE state!='cancelled';
 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON jobs(member) WHERE state='running';
+CREATE TABLE IF NOT EXISTS team_exclusions(
+ repo TEXT,stage TEXT,number INTEGER,reason TEXT,PRIMARY KEY(repo,stage,number));
+CREATE TABLE IF NOT EXISTS assessments(
+ job INTEGER PRIMARY KEY, reason TEXT NOT NULL, checked INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS feeds(repo TEXT,stage TEXT,PRIMARY KEY(repo,stage));
 """
 
@@ -44,10 +48,11 @@ def digest(value):
 
 
 class Team:
-    def __init__(self, path, *, public_repo=None, public_unlimited=False):
+    def __init__(self, path, *, public_repo=None, public_unlimited=False, advisory=False):
         if public_repo is not None:
             require(re.fullmatch(LOGIN + "/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", public_repo))
         self.public_repo = public_repo
+        self.public_stages = "review,plan,triage" if advisory is True else "review"
         self.public_unlimited = public_unlimited is True
         self.path = Path(path)
         self.path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
@@ -108,11 +113,27 @@ class Team:
             if action == "history":
                 # Only recent jobs fit in the client response. Count the entire lifetime.
                 total = db.execute("SELECT count(*) FROM jobs WHERE member=?", (who,)).fetchone()[0]
-                jobs = db.execute("""SELECT number,stage,state,started,finished,revision,pr
+                jobs = db.execute("""SELECT id,number,stage,state,started,finished,revision,pr,report
                     FROM jobs WHERE member=? AND repo=? ORDER BY started DESC,id DESC LIMIT 100""",
                     (who, m["repo"])).fetchall()
-                return dict(repo=m["repo"], capacity=None if unlimited else m["capacity"], used=total,
-                            jobs=[dict(row) for row in jobs])
+                details = data.get("details") is True
+                items = []
+                for job in jobs:
+                    item = dict(job)
+                    report, ident = item.pop("report"), item.pop("id")
+                    if details:
+                        note = db.execute("SELECT reason FROM assessments WHERE job=?", (ident,)).fetchone()
+                        reason = note[0] if note else ""
+                        if not reason and job["state"] in ("quarantine","cancelled"):
+                            reason = "timeout" if (report or "").startswith("Execution stopped: TimeoutExpired") else (
+                                "outdated" if report == "Execution stopped: Outdated" else "interrupted")
+                            match = re.fullmatch(r"Execution stopped: TimeoutExpired [(](git clone|gh api|codex exec|local command), ([0-9]{1,5})s[)]", report or "")
+                            if match:
+                                reason += ":" + match[1] + ":" + match[2]
+                        item["reason"] = reason
+                    items.append(item)
+                return dict(repo=m["repo"], stages=m["stages"], capacity=None if unlimited else m["capacity"],
+                            used=total, jobs=items)
             if action == "claim":
                 allowed = m["stages"].split(",")
                 requested = data.get("stages")
@@ -126,6 +147,8 @@ class Team:
                 placeholders = ",".join("?" for _ in requested)
                 job = db.execute(f"""SELECT * FROM jobs WHERE repo=? AND state='queued'
                     AND stage IN ({placeholders}) AND (automatic=0 OR created>?)
+                    AND NOT EXISTS (SELECT 1 FROM team_exclusions x WHERE x.repo=jobs.repo
+                        AND x.stage=jobs.stage AND x.number=jobs.number)
                     ORDER BY automatic,id LIMIT 1""", (m["repo"], *requested, now-300)).fetchone()
                 if not job:
                     return {"wait": "empty"}
@@ -158,7 +181,9 @@ class Team:
             else:
                 rev = pr = None
             db.execute("UPDATE jobs SET state=?,finished=?,report=?,revision=?,pr=? WHERE id=?",
-                       ("submitted" if action == "submit" else "quarantine", now, report, rev, pr, job["id"]))
+                       ("submitted" if action == "submit" else
+                        "cancelled" if job["stage"] != "fix" and report == "Execution stopped: Outdated"
+                        else "quarantine", now, report, rev, pr, job["id"]))
             return {"ok": True}
 
     def _apply(self, db, now, key, login):
@@ -180,8 +205,8 @@ class Team:
         if len(pending) - len(expired) >= 32:
             raise PermissionError
         member = db.execute("""INSERT INTO members(repo,login,stages,until,expires,seen,capacity)
-            VALUES(?,?,'review',?,?,?,1)""",
-            (self.public_repo, login, now+86400, now+30*86400, now)).lastrowid
+            VALUES(?,?,?,?,?,?,1)""",
+            (self.public_repo, login, self.public_stages, now+86400, now+30*86400, now)).lastrowid
         db.execute("INSERT INTO pairing(member,device) VALUES(?,?)", (member,key))
         # An operator opt-in, never a request field. No credential until approval.
         if self.public_unlimited:
@@ -189,7 +214,7 @@ class Team:
         db.executemany("DELETE FROM trusted_capacity WHERE member=?", expired)
         db.executemany("DELETE FROM pairing WHERE member=?", expired)
         db.executemany("DELETE FROM members WHERE id=?", expired)
-        return dict(approved=False, stages="review")
+        return dict(approved=False, stages=self.public_stages)
 
     def control(self, db, action, data, now):
         if action == "status":
@@ -303,16 +328,16 @@ def client_bundle():
     return stream.getvalue()
 
 
-def landing(url, path, bundle, *, unlimited=False):
+def landing(url, path, bundle, *, unlimited=False, stages="review"):
     import html
     require(re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?", url))
     link = html.escape(url + path)
     checksum = hashlib.sha256(bundle).hexdigest()
     intro = ""
     if path.count("/") == 3:
-        terms = ("После одобрения вы сами выбираете число ревью. Общего лимита нет. "
+        terms = ("После одобрения вы сами выбираете число заданий. Общего лимита нет. "
                  if unlimited else "После одобрения доступно одно ревью. ")
-        intro = (f"<h2>{html.escape(path[6:])} · REVIEW</h2>"
+        intro = (f"<h2>{html.escape(path[6:])} · {html.escape(stages.upper())}</h2>"
                  "<p>Общую ссылку можно пересылать. Каждый компьютер требует отдельного одобрения. "
                  "Сверьте 12 символов кода устройства с владельцем в личной переписке. "
                  "Заявка действует 24 часа. " + terms +
@@ -350,6 +375,9 @@ python pp-team.pyz --connect {link}</pre>
 Откройте локальную ссылку из терминала. Не пересылайте её. Задания не запускаются при открытии.
 В кабинете доступны история, остатки лимитов, ручной запуск и уведомления через своего бота Telegram.
 Для обновления клиента скачайте новый файл по инструкции выше. Сохраните прежний профиль.</p>
+<p>В кабинете доступны разрешённые владельцем предварительные этапы. Для выбора конкретного этапа
+укажите <code>--stages review</code>, <code>--stages plan</code> или <code>--stages triage</code>.
+FIX не запускается из кабинета. Для него нужны отдельный допуск, собственный форк и согласие на Draft PR.</p>
 <p>История этого профиля и остаток заданий без запуска Codex:
 <code>python pp-team.pyz --config "ПУТЬ" --history</code>.</p>
 <p>Только по просьбе участника подставьте путь к профилю и выполните
@@ -384,7 +412,8 @@ class Gateway(BaseHTTPRequestHandler):
                 "/join/" + self.server.team.public_repo.split("/")[1]):
             path = "/join/" + self.server.team.public_repo
             mime, body = "text/html; charset=utf-8", landing(
-                url, path, self.server.bundle, unlimited=self.server.team.public_unlimited)
+                url, path, self.server.bundle, unlimited=self.server.team.public_unlimited,
+                stages=self.server.team.public_stages)
         elif re.fullmatch("/join/" + LOGIN + r"/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_-]{43}", self.path):
             mime, body = "text/html; charset=utf-8", landing(url, self.path, self.server.bundle)
         else:
@@ -447,7 +476,8 @@ def main():
             require(re.fullmatch(r"https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?", server.public_url))
             server.bundle = client_bundle()
         server.team = Team(args.data, public_repo=os.environ.get("PP_TEAM_PUBLIC_REPO") or None,
-                           public_unlimited=os.environ.get("PP_TEAM_PUBLIC_UNLIMITED") == "1")
+                           public_unlimited=os.environ.get("PP_TEAM_PUBLIC_UNLIMITED") == "1",
+                           advisory=os.environ.get("PP_TEAM_PUBLIC_ADVISORY") == "1")
         server.serve_forever()
 
 
