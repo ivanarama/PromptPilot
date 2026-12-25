@@ -293,7 +293,7 @@ def client_bundle():
                        compress_type=zipfile.ZIP_DEFLATED)
         add("__main__.py", "from promptpilot.team_worker import main\nmain()\n")
         add("promptpilot/__init__.py", "")
-        for module in ("team_worker.py", "pool_team.py", "team_limits.py"):
+        for module in ("team_worker.py", "pool_team.py", "team_limits.py", "team_dashboard.py"):
             add("promptpilot/" + module, (folder/module).read_bytes().replace(b"\r\n", b"\n"))
     return stream.getvalue()
 
@@ -338,6 +338,11 @@ python pp-team.pyz --connect {link}</pre>
 50% пятичасового и 70% недельного лимита. Если остаток неизвестен, работа ждёт.
 Уже начатая задача может выйти за эти границы. Проверить настройки без получения задач
 можно командой <code>python pp-team.pyz --limits</code>.</p>
+<h2>Личный кабинет участника</h2>
+<p>Для подключённого профиля запустите <code>python pp-team.pyz --config "ПУТЬ" --dashboard</code>.
+Откройте локальную ссылку из терминала. Не пересылайте её. Задания не запускаются при открытии.
+В кабинете доступны история, остатки лимитов, ручной запуск и уведомления через своего бота Telegram.
+Для обновления клиента скачайте новый файл по инструкции выше. Сохраните прежний профиль.</p>
 <p>История этого профиля и остаток заданий без запуска Codex:
 <code>python pp-team.pyz --config "ПУТЬ" --history</code>.</p>
 <p>Только по просьбе участника подставьте путь к профилю и выполните

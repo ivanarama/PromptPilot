@@ -32,6 +32,15 @@ def call(config, action, **fields):
         return json.loads(result.read(32768))
 
 
+_progress = threading.local()
+
+
+def progress(message):
+    callback = getattr(_progress, "callback", None)
+    if callback:
+        callback(message)
+
+
 def run(argv, cwd=None, stdin=None, timeout=120, agent=False):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1", GH_HOST="github.com")
     if agent:
@@ -39,7 +48,14 @@ def run(argv, cwd=None, stdin=None, timeout=120, agent=False):
             if key.upper().startswith(("GH_", "GITHUB_", "PP_", "AWS_", "SSH_", "GIT_")):
                 env.pop(key)
     cmd = [shutil.which(argv[0]) or argv[0], *argv[1:]]
-    p = subprocess.run(cmd, cwd=cwd, env=env, input=stdin or b"", capture_output=True, timeout=timeout)
+    operation = {("git","clone"): "git clone", ("gh","api"): "gh api",
+                 ("codex","exec"): "codex exec"}.get(tuple(argv[:2]), "local command")
+    progress(operation)
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=env, input=stdin or b"", capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        exc.operation = operation
+        raise
     if p.returncode:
         raise RuntimeError(f"{argv[0]} failed ({p.returncode})")
     return p.stdout.decode("utf-8")
@@ -98,7 +114,7 @@ def target(repo, n, stage):
 
 def read_context(folder, repo, obj, stage, base):
     url = f"https://github.com/{repo}.git"
-    run(["git", "clone", "--depth=1", "--single-branch", "--branch=main", "--no-tags", url, "."], folder)
+    run(["git", "clone", "--depth=1", "--single-branch", "--branch=main", "--no-tags", url, "."], folder, timeout=600)
     require(run(["git", "rev-parse", "HEAD"], folder).strip() == base)
     if stage == "review":
         diff = run(["gh", "api", f"repos/{repo}/pulls/{obj['number']}", "-H", "Accept: application/vnd.github.diff"])
@@ -247,6 +263,7 @@ def once(config, stages, model, drafts, charge=None):
             print_budget(job)
         return job["wait"]
     print(f"Получено {job['stage'].upper()} #{job['number']}", flush=True)
+    progress(f"{job['stage'].upper()} #{job['number']}")
     lease = job["lease"]
     digest(lease)
     stop = threading.Event()
@@ -272,7 +289,10 @@ def once(config, stages, model, drafts, charge=None):
                 charge()
             result = execute(config, job, model, drafts, fence)
         except Exception as exc:
-            call(config, "fail", lease=lease, report="Execution stopped: " + type(exc).__name__)
+            report = "Execution stopped: " + type(exc).__name__
+            if isinstance(exc, subprocess.TimeoutExpired):
+                report += f" ({getattr(exc, 'operation', 'command')}, {exc.timeout}s)"
+            call(config, "fail", lease=lease, report=report)
             raise
         fence()
         for attempt in range(3):
@@ -335,6 +355,7 @@ def main():
     parser.add_argument("--model")
     parser.add_argument("--publish-drafts", action="store_true")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dashboard", action="store_true", help="Local contributor dashboard (manual runs only)")
     mode.add_argument("--history", action="store_true", help="Show this profile's jobs and remaining capacity")
     mode.add_argument("--once", action="store_true", help="Poll once for at most one task")
     mode.add_argument("--batch", type=int, metavar="N", help="Run up to N jobs now, then exit (1-100)")
@@ -347,6 +368,15 @@ def main():
     if os.name == "posix":
         os.umask(0o077)
     root = Path.home()/".promptpilot-team"
+    if args.dashboard:
+        if args.join or args.connect or args.repo or args.publish_drafts:
+            parser.error("--dashboard requires an existing read-only profile")
+        path = args.config or root/"worker.json"
+        if not path.is_file():
+            parser.error("Укажите подключённый профиль через --config")
+        from .team_dashboard import serve
+        serve(root, json.loads(path.read_text(encoding="utf-8")), args.model, args.stages)
+        return
     if args.history:
         if args.join or args.connect or args.repo:
             parser.error("--history requires an existing profile, not an invitation")
