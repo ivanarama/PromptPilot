@@ -111,9 +111,21 @@ class Panel:
             reason = type(exc).__name__
             if isinstance(exc, subprocess.TimeoutExpired):
                 reason = f"Тайм-аут {getattr(exc, 'operation', 'команды')} ({exc.timeout} с)"
+            elif isinstance(exc, OSError):
+                # Never echo paths, URLs, tokens or raw subprocess messages into Telegram.
+                code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+                http = getattr(exc, "code", None)
+                detail = (f"HTTP {http}" if isinstance(http, int) else
+                          f"код ОС {code}" if isinstance(code, int) else type(exc).__name__)
+                hint = ("Проверьте установку CLI и PATH" if isinstance(exc, FileNotFoundError) else
+                        "Нет доступа к файлу или команде" if isinstance(exc, PermissionError) else
+                        "Проверьте соединение" if isinstance(exc, (ConnectionError,TimeoutError)) else
+                        "Ошибка ввода-вывода")
+                reason = f"{self.message} · {hint} ({detail})"
             elif isinstance(exc, SystemExit):
                 reason = "Проверьте, не занят ли исполнитель другим запуском"
-            self.message = (self.job + " · " if self.job else "") + reason + ". Проверьте историю."
+            prefix = self.job + " · " if self.job and not reason.startswith(self.job) else ""
+            self.message = prefix + reason + ". Проверьте историю."
             self.notify(self.message)
         finally:
             del worker._progress.callback
@@ -303,7 +315,7 @@ async function api(path,data={}){
  const r=await fetch('/'+path,{method:'POST',headers:{'X-Panel':key},body:JSON.stringify(data)});
  if(!r.ok)throw Error(path);return r.json()
 }
-let busy=false,current=null,previous=null;
+let busy=false,current=null,previous=null,lastMessage=null;
 function gate(){
  if(!current)return;
  const d=current,p=d.policy,client=el('provider').value,alt=client!=='codex',paused=d.today>=p.daily;
@@ -347,12 +359,13 @@ async function status(){
  put('limits','Сегодня на ПК '+d.today+' из '+p.daily+' · '+p.hours);
  put('reserve','Резерв на 5 ч — '+(p.reserve_5h===null?'пропуск при отсутствии':p.reserve_5h+'%')+' · на неделю — '+p.reserve_week+'%');
  put('bot',d.bot);el('off').hidden=d.bot==='Выключены';
- if(busy!==d.busy)refresh();busy=d.busy
+ if(busy!==d.busy||(!d.busy&&lastMessage!==d.message))refresh();
+ busy=d.busy;lastMessage=d.message
  }catch{put('state','Нет связи. Откройте ссылку из терминала заново.');el('start').disabled=true}
 }
-let loading=false;
+let loading=false,refreshPending=false;
 async function refresh(){
- if(loading)return;loading=true;
+ if(loading){refreshPending=true;return}loading=true;
  try{const d=await api('history');
  put('budget','Выдано за всё время — '+d.used+(d.capacity===null?' · без общего лимита':' из '+d.capacity));
  put('rep',d.reputation.map(r=>r.stage.toUpperCase()+' · принято '+r.accepted+' из '+(r.accepted+r.rejected)+
@@ -361,7 +374,7 @@ async function refresh(){
  for(const j of d.jobs){const row=el('jobs').insertRow();
  for(const v of [new Date(j.started*1000).toLocaleString('ru'),j.stage.toUpperCase()+' #'+j.number,j.state,j.reason||'—',
  j.finished?(j.finished-j.started)+' с':'—',j.revision||'—'])row.insertCell().textContent=v}
- }catch{put('budget','Не удалось обновить историю. Проверьте соединение и доступ.')}finally{loading=false}
+ }catch{put('budget','Не удалось обновить историю. Проверьте соединение и доступ.')}finally{loading=false;if(refreshPending){refreshPending=false;refresh()}}
 }
 async function action(name,data={}){
  put('error','');try{await api(name,data)}catch{put('error','Проверьте наличие выбранного CLI, имя модели, настройки и соединение.')}await status()
@@ -378,5 +391,5 @@ el('test').onclick=()=>{const token=el('token').value.trim();el('token').value='
 el('check').onclick=async()=>{el('check').disabled=true;try{const q=await api('quota',{provider:el('provider').value});
  put('quota',q.windows.map(w=>(w[0]===300?'5 ч':'Неделя')+' — '+w[1]+'%').concat(q.reason).filter(Boolean).join(' · '))}
  catch{put('quota','Данные провайдера недоступны')}finally{el('check').disabled=false}};
-status();refresh();setInterval(status,3000);setInterval(refresh,60000)
+status();setInterval(status,3000);setInterval(refresh,60000)
 </script></html>"""

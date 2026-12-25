@@ -251,12 +251,22 @@ STATES = {"running": "выполняется", "submitted": "отчёт дост
           "rejected": "отклонено", "quarantine": "нужна проверка владельца", "cancelled": "отменено"}
 
 
+def _console(message):
+    # The dashboard may outlive the terminal or pipe that started it.
+    if getattr(_progress, "callback", None) or sys.stdout is None:
+        return
+    try:
+        print(message, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def print_budget(data):
     used, cap = data.get("used"), data.get("capacity")
     if type(used) is int and "capacity" in data and cap is None:
-        print(f"Выдано {used}. Общего лимита заданий нет. Локальные ограничения действуют.")
+        _console(f"Выдано {used}. Общего лимита заданий нет. Локальные ограничения действуют.")
     elif type(used) is int and type(cap) is int:
-        print(f"За весь срок приглашения выдано {used} из {cap}. Осталось {max(0, cap-used)}.")
+        _console(f"За весь срок приглашения выдано {used} из {cap}. Осталось {max(0, cap-used)}.")
 
 
 def feedback(job):
@@ -330,8 +340,6 @@ def once(config, stages, model, drafts, charge=None):
         if job["wait"] == "limit":
             print_budget(job)
         return job["wait"]
-    print(f"Получено {job['stage'].upper()} #{job['number']}", flush=True)
-    progress(f"{job['stage'].upper()} #{job['number']}")
     lease = job["lease"]
     digest(lease)
     stop = threading.Event()
@@ -349,9 +357,12 @@ def once(config, stages, model, drafts, charge=None):
                 return
 
     thread = threading.Thread(target=heartbeat, daemon=True)
-    thread.start()
     try:
         try:
+            thread.start()
+            label = f"{job['stage'].upper()} #{job['number']}"
+            progress(label)
+            _console("Получено " + label)
             if charge is not None:
                 charge()
             result = execute(config, job, model, drafts, fence)
@@ -363,6 +374,7 @@ def once(config, stages, model, drafts, charge=None):
             if isinstance(exc, Outdated) and job["stage"] != "fix":
                 return "outdated"
             raise
+        progress("Отправляю отчёт")
         fence()
         for attempt in range(3):
             try:
@@ -376,7 +388,8 @@ def once(config, stages, model, drafts, charge=None):
                 time.sleep(3)
     finally:
         stop.set()
-        thread.join(timeout=22)
+        if thread.ident is not None:
+            thread.join(timeout=22)
 
 
 def connect(path, url):
