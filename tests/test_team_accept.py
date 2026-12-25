@@ -16,24 +16,25 @@ def test_accept_is_scoped_and_compare_and_set(tmp_path):
     with sqlite3.connect(path) as db:
         assert qa.queue(db,"another/project") is None
         job = qa.queue(db,repo)
-        assert not qa.queue(db,repo,dict(job=dict(job,revision="b"*40),reason="checked"))
-        assert qa.queue(db,repo,dict(job=job,reason="checked"))
-        assert not qa.queue(db,repo,dict(job=job,reason="checked"))
+        assert not qa.queue(db,repo,dict(job=dict(job,revision="b"*40),reason="double"))
+        assert qa.queue(db,repo,dict(job=job,reason="double"))
+        assert not qa.queue(db,repo,dict(job=job,reason="double"))
     result = b.call("history",dict(details=True),bearer=t)
     assert "plan" in result["stages"]
     assert result["jobs"][0]["state"] == "accepted"
-    assert result["jobs"][0]["reason"] == "checked"
+    assert result["jobs"][0]["reason"] == "double"
     assert "private report" not in str(result)
 
 
 def test_unverified_quote_or_changed_head_is_not_accepted(monkeypatch):
-    item = dict(stage="review",number=33,revision="a"*40,report="report "*50)
+    item = dict(accepted=9,rejected=1,stage="review",number=33,revision="a"*40,report="report "*50)
     source = "return value >= 0 && value < 100"
     monkeypatch.setattr(qa,"context",lambda j:source)
     monkeypatch.setattr(qa,"evidence",lambda j:{"revision":"a"})
     monkeypatch.setattr(qa,"judge",lambda *a:dict(result="checked",quote="invented quote about value"))
     assert qa.evaluate(item) == "manual"
     monkeypatch.setattr(qa,"judge",lambda *a:dict(result="checked",quote=source))
+    item.update(accepted=10)
     assert qa.evaluate(item) == "checked"
     iterator = iter([{"revision":"a"},{"revision":"b"}])
     monkeypatch.setattr(qa,"evidence",lambda j:next(iterator))

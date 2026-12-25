@@ -388,6 +388,16 @@ $('tstage').innerHTML=stages.map(k=>'<option>'+k+'</option>').join('')
 const states={queued:'Ожидает',running:'В работе',quarantine:'Проверить сбой',submitted:'Ждёт приёмки',accepted:'Принято',rejected:'Отклонено',cancelled:'Отменено'}
 let workData=null,workFilter='all',workCount=15,sharing=false,previousTab=0
 const testProject=repo=>repo?.startsWith('example/')
+function assessment(j){
+ if(j.state==='accepted')return ({double:'Две проверки Codex',checked:'Проверено Codex',owner:'Приёмка владельцем'})[j.assessment]||'Решение владельца'
+ if(j.state==='submitted')return ({disagree:'Нужна перепроверка владельца',manual:'Ручная проверка',stale:'Версия изменилась',error:'Ошибка проверки',draft:'Проверить Draft PR'})[j.assessment]||''
+ return ''
+}
+function reputation(m){
+ const rows=(m.reputation||[]).map(r=>r.stage.toUpperCase()+' '+r.accepted+'/'+(r.accepted+r.rejected)+
+ (r.percent===null?'':' · '+r.percent+'%')+' · двойных проверок '+r.double_checked)
+ return '<br><small>Репутация · '+esc(rows.join(' / ')||'пока нет решений')+' · доля с 10 решений по этапу</small>'
+}
 function teamRows(t){
  const hidden=new Set(t.members.filter(m=>testProject(m.repo)||m.revoked&&/^(probe|historyprobe)\d+$/i.test(m.login)).map(m=>m.id))
  return {...t,members:t.members.filter(m=>!hidden.has(m.id)),jobs:t.jobs.filter(j=>!testProject(j.repo)&&!hidden.has(j.member))}
@@ -445,7 +455,7 @@ function renderWork(){
   const elapsed=r.started&&(r.finished||r.status==='activeJob')?duration(Math.max(0,(r.finished||s.now)-r.started)):'—'
   const titleTime=r.started?local(r.started,{hour:'2-digit',minute:'2-digit'})+'<small>'+local(r.started,{day:'numeric',month:'short'})+'</small>':'—'
   const stage=['plan','fix','review','triage','merge','tail'].includes(r.stage)?r.stage.toUpperCase():'—'
-  return '<div class="workRow '+r.kind+'"><div>'+target+(sharing?'':'<small>'+esc(r.repo)+'</small>')+'</div><div class="stage">'+stage+'</div><div class="person"><span class="avatar">'+icon(other)+'</span><div><b>'+esc(name)+'</b><small class="kind">'+(other?'Внешний':'Свой')+'</small></div></div><div class="stateBox"><span class="status '+r.status+'">'+r.title+'</span></div><div class="timeCol">'+elapsed+'</div><div class="timeCol">'+titleTime+'</div></div>'
+  return '<div class="workRow '+r.kind+'"><div>'+target+(sharing?'':'<small>'+esc(r.repo)+'</small>')+'</div><div class="stage">'+stage+'</div><div class="person"><span class="avatar">'+icon(other)+'</span><div><b>'+esc(name)+'</b><small class="kind">'+(other?'Внешний':'Свой')+'</small></div></div><div class="stateBox"><span class="status '+r.status+'">'+r.title+'</span>'+(other&&assessment(r)?'<small>'+esc(assessment(r))+'</small>':'')+'</div><div class="timeCol">'+elapsed+'</div><div class="timeCol">'+titleTime+'</div></div>'
  }).join('')||'<div class="emptyFeed">По выбранным фильтрам заданий нет</div>'
  $('moreWork').hidden=list.length<=workCount
  $('workNote').textContent='Показано '+Math.min(workCount,list.length)+' из '+list.length+' · '+span+' · до 100 последних записей каждого источника, включая текущую очередь'
@@ -492,7 +502,7 @@ async function teamView(s,time){
  $('tcode').value=r.url;$('tsecret').hidden=false;await update()}
  catch(e){$('error').textContent=e.message}}
  const members=t.members.filter(m=>m.repo===repo&&(!remote||m.joined||m.used)&&(!m.revoked||m.used)&&!(m.login==='unpaired'&&m.until<=s.now)), jobs=t.jobs.filter(j=>j.repo===repo)
- $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · выдано '+m.used+(m.unlimited?' · без общего лимита':' из '+m.capacity)+' · принято '+m.accepted+' · отклонено '+(m.rejected||0)+' · '+Math.round(m.seconds/60)+' мин работы '+(!m.joined&&m.fingerprint&&!m.revoked&&m.until>s.now?'<button id="approve'+m.id+'">Подключить · '+esc(m.fingerprint)+'</button> ':'')+(m.joined&&!m.revoked&&m.expires>s.now&&(!remote||m.trusted_capacity)?'<br><label class="unlimited"><input type="checkbox" id="unlimited'+m.id+'" '+(m.unlimited?'checked':'')+'> Без ограничения количества заданий</label><small> · локальные ограничения действуют</small> ':'')+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
+ $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · выдано '+m.used+(m.unlimited?' · без общего лимита':' из '+m.capacity)+' · принято '+m.accepted+' · отклонено '+(m.rejected||0)+' · '+Math.round(m.seconds/60)+' мин работы '+(m.joined?reputation(m):'')+(!m.joined&&m.fingerprint&&!m.revoked&&m.until>s.now?'<button id="approve'+m.id+'">Подключить · '+esc(m.fingerprint)+'</button> ':'')+(m.joined&&!m.revoked&&m.expires>s.now&&(!remote||m.trusted_capacity)?'<br><label class="unlimited"><input type="checkbox" id="unlimited'+m.id+'" '+(m.unlimited?'checked':'')+'> Без ограничения количества заданий</label><small> · локальные ограничения действуют</small> ':'')+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
  for(const m of members){
   const box=$('unlimited'+m.id)
   if(!box)continue
@@ -512,7 +522,7 @@ async function teamView(s,time){
  $('tfeeds').innerHTML=stages.slice(0,3).map(k=>'<label><input type="checkbox" value="'+k+'" '+(t.feeds.some(f=>f.repo===repo&&f.stage===k)?'checked':'')+'>'+k.toUpperCase()+'</label>').join('')
  $('tfeeds').onchange=e=>act('feed',{repo,stage:e.target.value,enabled:e.target.checked})
  $('toffer').onclick=()=>{const stage=$('tstage').value;if(stage!=='fix'||confirm('Нет активного FIX, владелец согласован и на issue установлен hold?'))act('offer',{repo,stage,number:+$('tnum').value})}
- $('tjobs').innerHTML=jobs.map(j=>'<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(repo)+'/issues/'+j.number+'">'+esc(j.stage.toUpperCase())+' #'+j.number+'</a> · '+esc(members.find(m=>m.id===j.member)?.login||'—')+' · '+esc(states[j.state])+(j.pr?' · PR #'+j.pr:'')+(j.finished?' <button class="subtle" id="rep'+j.id+'">Отчёт</button>':'')+(j.state==='submitted'?' <button id="accept'+j.id+'">Принять</button> <button class="subtle" id="reject'+j.id+'">Отклонить</button>':['queued','quarantine'].includes(j.state)?' <button class="subtle" id="cancel'+j.id+'">Отменить</button>':'')+'</p>').join('')||'Очередь пуста'
+ $('tjobs').innerHTML=jobs.map(j=>'<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(repo)+'/issues/'+j.number+'">'+esc(j.stage.toUpperCase())+' #'+j.number+'</a> · '+esc(members.find(m=>m.id===j.member)?.login||'—')+' · '+esc(states[j.state])+(assessment(j)?' · '+esc(assessment(j)):'')+(j.pr?' · PR #'+j.pr:'')+(j.finished?' <button class="subtle" id="rep'+j.id+'">Отчёт</button>':'')+(j.state==='submitted'?' <button id="accept'+j.id+'">Принять</button> <button class="subtle" id="reject'+j.id+'">Отклонить</button>':['queued','quarantine'].includes(j.state)?' <button class="subtle" id="cancel'+j.id+'">Отменить</button>':'')+'</p>').join('')||'Очередь пуста'
  for(const j of jobs){
  if($('rep'+j.id))$('rep'+j.id).onclick=async()=>{$('treport').textContent='#'+j.number+' · '+(j.revision||'')+'\n'+(await ask('team-report',{id:j.id})).text}
  for(const [a,state] of Object.entries({accept:'accepted',reject:'rejected',cancel:'cancelled'}))

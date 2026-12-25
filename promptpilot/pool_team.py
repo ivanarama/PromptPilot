@@ -47,6 +47,20 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def reputation(db, member):
+    rows = db.execute("""SELECT j.stage, sum(j.state='accepted') AS accepted,
+        sum(j.state='rejected') AS rejected, sum(a.reason='double' AND j.state='accepted') AS double_checked
+        FROM jobs j LEFT JOIN assessments a ON a.job=j.id
+        WHERE j.member=? AND j.state IN ('accepted','rejected') GROUP BY j.stage ORDER BY j.stage""",
+        (member,))
+    result = []
+    for stage, accepted, rejected, double_checked in rows:
+        n = accepted + rejected
+        result.append(dict(stage=stage, accepted=accepted, rejected=rejected, double_checked=double_checked or 0,
+                           percent=accepted*100//n if n >= 10 else None))
+    return result
+
+
 class Team:
     def __init__(self, path, *, public_repo=None, public_unlimited=False, advisory=False):
         if public_repo is not None:
@@ -132,7 +146,7 @@ class Team:
                                 reason += ":" + match[1] + ":" + match[2]
                         item["reason"] = reason
                     items.append(item)
-                return dict(repo=m["repo"], stages=m["stages"], capacity=None if unlimited else m["capacity"],
+                return dict(repo=m["repo"], reputation=reputation(db, who), stages=m["stages"], capacity=None if unlimited else m["capacity"],
                             used=total, jobs=items)
             if action == "claim":
                 allowed = m["stages"].split(",")
@@ -218,7 +232,7 @@ class Team:
 
     def control(self, db, action, data, now):
         if action == "status":
-            return dict(members=[dict(r) for r in db.execute("""SELECT m.id,repo,login,stages,expires,seen,
+            return dict(members=[dict(r, reputation=reputation(db,r["id"])) for r in db.execute("""SELECT m.id,repo,login,stages,expires,seen,
                 revoked,capacity,credential IS NOT NULL AS joined,until,
                 EXISTS(SELECT 1 FROM trusted_capacity WHERE member=m.id) AS trusted_capacity,
                 EXISTS(SELECT 1 FROM trusted_capacity WHERE member=m.id AND enabled=1) AS unlimited,
@@ -230,6 +244,7 @@ class Team:
                     AND state='accepted') AS seconds FROM members m ORDER BY id DESC""")],
                 feeds=[dict(r) for r in db.execute("SELECT * FROM feeds")],
                 jobs=[dict(r) for r in db.execute("""SELECT id,repo,stage,number,state,member,started,finished,
+                    (SELECT reason FROM assessments WHERE job=jobs.id) AS assessment,
                     revision,pr,automatic FROM jobs ORDER BY id DESC LIMIT 100""")])
         if action in ("unlimited", "toggle-limit"):
             member, enabled = data.get("id"), data.get("enabled")

@@ -257,11 +257,12 @@ def print_budget(data):
 
 def feedback(job):
     code = job.get("reason", "")
-    if job.get("state") in ("accepted","rejected") and code in ("manual","stale","error","draft"):
+    if job.get("state") in ("accepted","rejected") and code in ("manual","stale","error","draft","disagree"):
         return "Решение владельца"
     if code.startswith("timeout:"):
         return "Тайм-аут " + code.split(":")[1] + " · " + code.split(":")[-1] + " с"
-    return {"timeout":"Истекло время ожидания команды", "outdated":"Задание уже не актуально",
+    return {"double":"Две проверки Codex пройдены", "disagree":"Повторная проверка требует решения владельца",
+            "timeout":"Истекло время ожидания команды", "outdated":"Задание уже не актуально",
             "interrupted":"Работа прервана или истёк сеанс", "checked":"Codex подтвердил отчёт",
             "owner":"Отчёт проверен владельцем", "manual":"Нужна ручная проверка доводов",
             "stale":"Изменилась версия или состояние цели", "draft":"Draft PR ожидает проверки",
@@ -281,6 +282,10 @@ def history(config):
     require(data["repo"] == config["repo"])
     print(data["repo"])
     print_budget(data)
+    for row in data.get("reputation", []):
+        n = row["accepted"] + row["rejected"]
+        score = f"{row['percent']}%" if row['percent'] is not None else "до 10 решений без процента"
+        print(f"{row['stage'].upper()} · принято {row['accepted']} из {n} · {score}")
     if data.get("used", 0) > len(data["jobs"]):
         print(f"Показаны последние {len(data['jobs'])} заданий.")
     if not data["jobs"]:

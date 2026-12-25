@@ -112,7 +112,7 @@ class Panel:
             result = worker.call(self.cfg, "history", details=True)
             if result["repo"] != self.cfg["repo"]:
                 raise ValueError
-            return dict(used=result["used"], capacity=result["capacity"],
+            return dict(used=result["used"], capacity=result["capacity"], reputation=result.get("reputation", []),
                         jobs=[dict(number=j["number"], stage=j["stage"], started=j["started"],
                                    finished=j["finished"], revision=(j["revision"] or "")[:8],
                                    state=worker.STATES.get(j["state"], "неизвестно"), reason=worker.feedback(j))
@@ -239,7 +239,8 @@ th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#
 <button id="test">Проверить и подключить</button></div></details>
 <button id="off" hidden>Отключить</button></section></div>
 <section><header><h2>Мои задания</h2><button id="reload">Обновить</button></header>
-<p id="budget"></p><table><thead><tr><th>Начало</th><th>Задание</th><th>Состояние</th><th>Результат / причина</th>
+<p id="budget"></p><h2>Репутация этого устройства</h2><div id="rep"></div>
+<small>Доля принятых отчётов появляется после 10 решений по этапу. Отмены и технические сбои не учитываются.</small><hr><table><thead><tr><th>Начало</th><th>Задание</th><th>Состояние</th><th>Результат / причина</th>
 <th>Время</th><th>Коммит</th></tr></thead><tbody id="jobs"></tbody></table></section>
 <script>
 const el=id=>document.getElementById(id), put=(id,t)=>el(id).textContent=t;
@@ -268,6 +269,8 @@ async function refresh(){
  if(loading)return;loading=true;
  try{const d=await api('history');
  put('budget','Выдано за всё время — '+d.used+(d.capacity===null?' · без общего лимита':' из '+d.capacity));
+ put('rep',d.reputation.map(r=>r.stage.toUpperCase()+' · принято '+r.accepted+' из '+(r.accepted+r.rejected)+
+ (r.percent===null?'':' · '+r.percent+'%')+' · с двойной проверкой '+r.double_checked).join(' / ')||'Пока нет решений');
  el('jobs').replaceChildren();
  for(const j of d.jobs){const row=el('jobs').insertRow();
  for(const v of [new Date(j.started*1000).toLocaleString('ru'),j.stage.toUpperCase()+' #'+j.number,j.state,j.reason||'—',
