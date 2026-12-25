@@ -196,10 +196,53 @@ def execute(config, job, model, drafts, fence):
         return dict(revision=obj["head"]["sha"] if stage == "review" else base, report=answer[:6000])
 
 
+REASONS = {
+    "limit": "Исчерпан лимит заданий этого приглашения. Для продолжения обратитесь к владельцу проекта.",
+    "unresolved": "Есть активное или ожидающее проверки задание. Посмотрите --history.",
+    "empty": "Подходящих заданий пока нет. Лимит не расходуется.",
+    "outside local hours": "Сейчас вне локального расписания в limits.json.",
+    "daily limit": "Достигнут суточный лимит на этом ПК или приём выключен в limits.json.",
+    "quota unknown": "Нет полных актуальных данных Codex. Проверьте --limits и настройки резервов.",
+    "quota exhausted": "Codex сообщил об исчерпании лимита.",
+    "reserve_week": "Остаток Codex не превышает недельный резерв.",
+    "reserve_5h": "Остаток Codex не превышает пятичасовой резерв.",
+    "offline": "Нет связи с координатором. Проверьте --history перед повтором.",
+    "submitted": "Отчёт доставлен координатору и ждёт решения.",
+}
+
+STATES = {"running": "выполняется", "submitted": "отчёт доставлен", "accepted": "принято",
+          "rejected": "отклонено", "quarantine": "нужна проверка владельца", "cancelled": "отменено"}
+
+
+def print_budget(data):
+    used, cap = data.get("used"), data.get("capacity")
+    if type(used) is int and type(cap) is int:
+        print(f"За весь срок приглашения выдано {used} из {cap}. Осталось {max(0, cap-used)}.")
+
+
+def history(config):
+    data = call(config, "history")
+    require(data["repo"] == config["repo"])
+    print(data["repo"])
+    print_budget(data)
+    if not data["jobs"]:
+        print("Заданий ещё не было.")
+    for job in data["jobs"]:
+        started = time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(job["started"]))
+        elapsed = f" · {job['finished'] - job['started']} с" if job["finished"] else ""
+        revision = " · " + job["revision"][:8] if job["revision"] else ""
+        pr = f" · PR #{job['pr']}" if job["pr"] else ""
+        state = STATES.get(job["state"], "неизвестный статус")
+        print(f"{started} · {job['stage'].upper()} #{job['number']} · {state}{elapsed}{revision}{pr}")
+
+
 def once(config, stages, model, drafts, charge=None):
     job = call(config, "claim", stages=stages)
     if "wait" in job:
+        if job["wait"] == "limit":
+            print_budget(job)
         return job["wait"]
+    print(f"Получено {job['stage'].upper()} #{job['number']}", flush=True)
     lease = job["lease"]
     digest(lease)
     stop = threading.Event()
@@ -286,6 +329,7 @@ def main():
     parser.add_argument("--model")
     parser.add_argument("--publish-drafts", action="store_true")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--history", action="store_true", help="Show this profile's jobs and remaining capacity")
     mode.add_argument("--once", action="store_true", help="Poll once for at most one task")
     mode.add_argument("--auto", action="store_true", help="Keep polling within local limits")
     mode.add_argument("--limits", action="store_true", help="Check local rules without requesting work")
@@ -294,6 +338,19 @@ def main():
     if os.name == "posix":
         os.umask(0o077)
     root = Path.home()/".promptpilot-team"
+    if args.history:
+        if args.join or args.connect or args.repo:
+            parser.error("--history requires an existing profile, not an invitation")
+        path = args.config or root/"worker.json"
+        if not path.is_file():
+            parser.error("Укажите путь к подключённому профилю через --config")
+        try:
+            history(json.loads(path.read_text(encoding="utf-8")))
+        except HTTPError as exc:
+            parser.error(f"История недоступна (HTTP {exc.code}). Проверьте доступ и версию сервера.")
+        except OSError:
+            parser.error("Не удалось прочитать профиль или связаться с координатором.")
+        return
     policy = team_limits.settings(root)
     print("Local settings:", root/"limits.json", policy, flush=True)
     if args.limits:
@@ -307,7 +364,8 @@ def main():
             slot = limits.get(key)
             if isinstance(slot, dict) and type(slot.get("usedPercent")) is int:
                 print(slot.get("windowDurationMins"), "minutes:", 100-slot["usedPercent"], "% remaining")
-        print("Quota:", team_limits.quota_reason(policy, limits) or "ok")
+        reason = team_limits.quota_reason(policy, limits)
+        print("Quota:", reason or "ok", REASONS.get(reason, ""))
         return
     if not shutil.which("codex") or not shutil.which("git") or not shutil.which("gh"):
         parser.error("git, gh and codex are required")
@@ -339,7 +397,7 @@ def main():
             state = "offline"
         except OSError:
             state = "offline"
-        print(state, flush=True)
+        print(state, REASONS.get(state, ""), flush=True)
         if args.once or state in ("limit", "unresolved"):
             break
         time.sleep(10 if state == "submitted" else 60 if state in ("empty", "offline") else 300)

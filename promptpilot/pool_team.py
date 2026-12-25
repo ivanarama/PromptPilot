@@ -93,6 +93,13 @@ class Team:
                 raise PermissionError
             who = m["id"]
             db.execute("UPDATE members SET seen=? WHERE id=?", (now, who))
+            if action == "history":
+                # Invitations are capped at 100 jobs. Never return reports or lease data.
+                jobs = db.execute("""SELECT number,stage,state,started,finished,revision,pr
+                    FROM jobs WHERE member=? AND repo=? ORDER BY started DESC,id DESC LIMIT 100""",
+                    (who, m["repo"])).fetchall()
+                return dict(repo=m["repo"], capacity=m["capacity"], used=len(jobs),
+                            jobs=[dict(row) for row in jobs])
             if action == "claim":
                 allowed = m["stages"].split(",")
                 requested = data.get("stages")
@@ -100,8 +107,9 @@ class Team:
                 if db.execute("SELECT 1 FROM jobs WHERE member=? AND state IN ('running','quarantine')",
                               (who,)).fetchone():
                     return {"wait": "unresolved"}
-                if db.execute("SELECT count(*) FROM jobs WHERE member=?", (who,)).fetchone()[0] >= m["capacity"]:
-                    return {"wait": "limit"}
+                used = db.execute("SELECT count(*) FROM jobs WHERE member=?", (who,)).fetchone()[0]
+                if used >= m["capacity"]:
+                    return {"wait": "limit", "used": used, "capacity": m["capacity"]}
                 placeholders = ",".join("?" for _ in requested)
                 job = db.execute(f"""SELECT * FROM jobs WHERE repo=? AND state='queued'
                     AND stage IN ({placeholders}) AND (automatic=0 OR created>?)
@@ -269,6 +277,8 @@ python pp-team.pyz --connect {link}</pre>
 50% пятичасового и 70% недельного лимита. Если остаток неизвестен, работа ждёт.
 Уже начатая задача может выйти за эти границы. Проверить настройки без получения задач
 можно командой <code>python pp-team.pyz --limits</code>.</p>
+<p>История этого профиля и остаток заданий без запуска Codex:
+<code>python pp-team.pyz --config "ПУТЬ" --history</code>.</p>
 <p>Только по просьбе участника подставьте путь к профилю и выполните
 <code>python pp-team.pyz --config "ПУТЬ" --once</code> для одного опроса.
 Для регулярной работы участник сам выбирает <code>--auto</code> вместо <code>--once</code>.
@@ -312,7 +322,7 @@ class Gateway(BaseHTTPRequestHandler):
     def do_POST(self):
         auth = self.headers.get("Authorization", "")
         if (self.path not in ("/team/v1/pair", "/team/v1/join", "/team/v1/claim", "/team/v1/beat",
-                              "/team/v1/submit", "/team/v1/fail")
+                              "/team/v1/submit", "/team/v1/fail", "/team/v1/history")
                 or not auth.startswith("Bearer ") or self.headers.get("Transfer-Encoding")):
             self.send_error(403)
             return

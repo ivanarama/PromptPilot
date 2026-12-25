@@ -143,6 +143,7 @@ def test_http_external_worker(broker, monkeypatch, tmp_path):
             row = broker.call("status", {})["jobs"][0]
             assert row["revision"] == "b"*40 and row["state"] == "submitted"
             assert broker.call("report", dict(id=row["id"]))["text"] == "test report"
+            worker.history(cfg)
             assert worker.once(cfg, ["review"], None, False) == "empty"
         finally:
             server.shutdown()
@@ -240,3 +241,35 @@ def test_invitation_link_and_bundle(broker, tmp_path, monkeypatch):
             assert worker.call(cfg,"claim",stages=["review"])["number"] == 2
         finally:
             server.shutdown()
+
+def test_history_is_per_device_and_never_claims(broker):
+    a, b = join(broker, capacity=1), join(broker)
+    offer(broker)
+    assert broker.call("history", {}, bearer=a)["used"] == 0
+    job = broker.call("claim", {"stages": ["review"]}, bearer=a)
+    broker.call("submit", dict(lease=job["lease"], report="private", revision="b"*40), bearer=a)
+    assert broker.call("claim", {"stages": ["review"]}, bearer=a) == dict(wait="limit", used=1, capacity=1)
+    h = broker.call("history", {}, bearer=a)
+    assert h["used"] == h["capacity"] == 1
+    assert h["jobs"][0]["state"] == "submitted"
+    assert not ({"report", "lease", "member"} & h["jobs"][0].keys())
+    assert broker.call("history", {"member": 1}, bearer=b)["jobs"] == []
+    broker.call("revoke", {"id": 1})
+    with pytest.raises(PermissionError):
+        broker.call("history", {}, bearer=a)
+
+
+def test_history_cli_without_model_or_claim(tmp_path, monkeypatch, capsys):
+    import sys
+    cfg = tmp_path / "profile.json"
+    cfg.write_text(json.dumps({"repo": REPO}))
+    monkeypatch.setattr(sys, "argv", ["pp-team", "--config", str(cfg), "--history"])
+    def view(config, action):
+        assert action == "history"
+        return dict(repo=REPO, capacity=10, used=1, jobs=[dict(number=3002, stage="review",
+                    state="submitted", started=100, finished=145, revision="a"*40, pr=None)])
+    monkeypatch.setattr(worker, "call", view)
+    monkeypatch.setattr(worker.shutil, "which", lambda _: None)
+    worker.main()
+    out = capsys.readouterr().out
+    assert "Осталось 9" in out and "REVIEW #3002" in out and "45 с" in out
