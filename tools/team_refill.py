@@ -15,7 +15,11 @@ def manage(db, candidates=None):
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS team_prechecks(job INTEGER PRIMARY KEY)")
         now = int(time.time())
-        # Discard only old, unclaimed supplemental offers. No changes to ordinary queues.
+        # Expired and excluded automatic snapshots are never eligible to claim.
+        db.execute("""UPDATE jobs SET state='cancelled',finished=? WHERE repo=? AND state='queued'
+            AND member IS NULL AND automatic=1 AND (created<=? OR EXISTS
+            (SELECT 1 FROM team_exclusions x WHERE x.repo=jobs.repo AND x.stage=jobs.stage AND x.number=jobs.number))""",
+            (now,repo,now-300))
         db.execute("""UPDATE jobs SET state='cancelled',finished=? WHERE repo=? AND state='queued'
             AND member IS NULL AND id IN (SELECT job FROM team_prechecks)
             AND (created<? OR NOT EXISTS(SELECT 1 FROM feeds WHERE repo=? AND stage='triage'))""",
@@ -26,19 +30,20 @@ def manage(db, candidates=None):
              AND seen>? AND credential IS NOT NULL AND ','||stages||',' LIKE '%,triage,%'""",
              (repo,now,now-3600)).fetchone():
             return {}
-        if db.execute("""SELECT 1 FROM jobs j WHERE repo=? AND state='queued' AND stage!='fix'
-             AND (automatic=0 OR created>?) AND NOT EXISTS (SELECT 1 FROM team_exclusions x
-             WHERE x.repo=j.repo AND x.number=j.number AND x.stage=j.stage)""",(repo,now-300)).fetchone():
-            return {}
-        active = db.execute("""SELECT count(*) FROM jobs WHERE id IN (SELECT job FROM team_prechecks)
-                            AND state IN ('running','submitted','quarantine')""").fetchone()[0]
-        if active >= 2:
+        # Keep a buffer of 5 eligible assignments per recently active contributor.
+        people=db.execute("""SELECT count(*) FROM members WHERE repo=? AND revoked=0 AND expires>?
+             AND seen>? AND credential IS NOT NULL AND ','||stages||',' LIKE '%,triage,%'""",
+             (repo,now,now-3600)).fetchone()[0]
+        active=db.execute("""SELECT count(*) FROM jobs j WHERE repo=? AND stage='triage' AND state='queued'
+             AND NOT EXISTS (SELECT 1 FROM team_exclusions x WHERE x.repo=j.repo AND x.stage=j.stage AND x.number=j.number)""",(repo,)).fetchone()[0]
+        target=min(20,5*people)
+        if active >= target:
             return {}
         skip = {r[0] for r in db.execute("""SELECT number FROM jobs WHERE repo=? AND
                     (state!='cancelled' OR (member IS NOT NULL AND finished>?))
                     UNION SELECT number FROM team_exclusions WHERE repo=?""",(repo,now-86400,repo))}
         if candidates is None:
-            return dict(skip=sorted(skip))
+            return dict(skip=sorted(skip),needed=target-active)
         added=[]
         for n in candidates:
             if type(n) is not int or n<=0 or n in skip:
@@ -49,7 +54,7 @@ def manage(db, candidates=None):
                 db.execute("INSERT INTO team_prechecks VALUES(?)",(job.lastrowid,))
                 added.append(n)
                 skip.add(n)
-            if len(added)+active>=2:
+            if len(added)+active>=target:
                 break
         return dict(added=added)
 
@@ -77,8 +82,16 @@ def refill(host, github):
     if github(base)["private"] is not False:
         return []
     offers=[]
-    items=github(base+"/issues?state=open&labels=bug,ready-fix&per_page=100")
-    budget=8
+    from pathlib import Path
+    cursor=Path(__file__).with_name('offer_cursor.txt')
+    last=int(cursor.read_text()) if cursor.exists() else 0
+    items=[]
+    for page in range(1,6):
+        rows=github(base+"/issues?state=open&labels=bug,ready-fix&per_page=100&page="+str(page))
+        items.extend(rows)
+        if len(rows)<100:break
+    items.sort(key=lambda i:(i['number']>=last,-i['number']))
+    budget=14
     for item in items:
         n=item["number"]
         if n in state["skip"] or not eligible(item):
@@ -86,6 +99,7 @@ def refill(host, github):
         if not budget:
             break
         budget -= 1
+        cursor.write_text(str(n))
         linked=github("search/issues?q=repo:"+REPO+"+is:pr+is:open+in:body+%23"+str(n))
         if linked["incomplete_results"] or linked["total_count"]:
             continue
@@ -95,7 +109,26 @@ def refill(host, github):
         if not any(re.search(r"(?:internal|cmd)/[\w./-]+\.go:\d+",c["body"] or "") for c in comments):
             continue
         if eligible(github(base+"/issues/"+str(n))):
-            offers.append(n)
-        if len(offers)==2:
+            offers.extend(send([n]).get('added',[]))
+        if len(offers)>=state['needed']:
             break
-    return send(offers).get("added",[]) if offers else []
+    return offers
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+    from team_accept import github
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", required=True)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[\w][\w.@-]*", args.host):
+        parser.error("invalid host")
+    if Path(__file__).with_name("enable-prechecks").is_file():
+        try:
+            outcome = refill(args.host, github)
+        except Exception as exc:
+            outcome = type(exc).__name__
+            raise
+        finally:
+            with Path(__file__).with_name("refill.log").open("a", encoding="utf8") as log:
+                print(time.strftime("%Y-%m-%d %H:%M:%S"), outcome, file=log)

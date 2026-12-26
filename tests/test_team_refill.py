@@ -14,12 +14,15 @@ def test_managed_triage(tmp_path):
         b.call("feed",dict(repo=repo,stage="triage",enabled=True))
         db.execute("insert into team_exclusions values(?,?,?,?)",(repo,"plan",3,"PR"))
         db.commit()
-        assert mod.manage(db,[3,4,4,5,6])==dict(added=[4,5])
-        assert not mod.manage(db,[6])
+        assert mod.manage(db,[3,4,4,5,6,7,8,9])==dict(added=[4,5,6,7,8])
+        assert not mod.manage(db,[9])
         assert b.call("claim",dict(stages=["triage"]),bearer=token)["number"]==4
+        db.execute("update jobs set state='submitted' where number=4")
+        db.commit()
+        assert mod.manage(db,[4,9])==dict(added=[9])
         b.call("feed",dict(repo=repo,stage="triage",enabled=False))
-        assert not mod.manage(db,[6])
-        assert list(db.execute("select number,state from jobs order by id"))==[(4,"running"),(5,"cancelled")]
+        assert not mod.manage(db,[9])
+        assert list(db.execute("select number,state from jobs order by id"))==[(4,"submitted")]+[(i,"cancelled") for i in range(5,10)]
 
 
 def test_only_unassigned_public_bugs():
@@ -42,3 +45,28 @@ def test_verified_blob_only(tmp_path):
     f.write_text("local")
     assert team_worker.source_evidence(tmp_path,"internal/code.go:1 internal/../other.go:1 internal/missing.go:1")==[
         ["internal/code.go",1,["original"]]]
+
+
+def test_demand_and_second_pass(tmp_path):
+    from tools import team_second, team_watch
+    b = pool_team.Team(tmp_path / "team.sqlite")
+    inv = b.call("invite",dict(repo=mod.REPO, login="helper", stages=["triage"], capacity=3))
+    token = b.call("join",dict(login="helper"),bearer=inv["invitation"])["token"]
+    with sqlite3.connect(b.path) as db:
+        assert b.call("claim",dict(stages=["triage"]),bearer=token)=={"wait":"empty"}
+        assert team_watch.sample(db)["requests"][0]["last"]=="empty"
+        b.call("offer",dict(repo=mod.REPO,stage="triage",number=5))
+        assert team_watch.sample(db)["requests"][0]["eligible"]==1
+        b.call("claim",dict(stages=["triage"]),bearer=token)
+        assert team_watch.sample(db)["requests"][0]["last"]=="issued"
+        db.execute("update jobs set state='submitted',report='first',revision=?",("a"*40,))
+        db.execute("insert into assessments select id,'manual',42 from jobs")
+        db.commit()
+        job=team_second.select_job(db)
+        db.execute("update jobs set report='changed'")
+        db.commit()
+        assert not team_second.select_job(db,dict(job=job,result="double"))
+        job=team_second.select_job(db)
+        assert team_second.select_job(db,dict(job=job,result="disagree"))
+        assert team_second.select_job(db) is None
+        assert db.execute("select state from jobs").fetchone()[0]=="submitted"

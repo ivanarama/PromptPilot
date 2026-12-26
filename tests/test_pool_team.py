@@ -454,3 +454,30 @@ def test_sanitized_command_failure(broker, monkeypatch, stage, state):
     assert item["state"] == state and item["reason"] == failure.value.reason
     assert "сетевого" in worker.feedback(item)
     assert "SECRET" not in str(item)
+
+
+def test_demand_tracks_requests_not_history_and_skips_excluded(broker, monkeypatch):
+    import sqlite3
+    now = int(team.time.time())
+    monkeypatch.setattr(team.time, "time", lambda: now)
+    token = join(broker)
+    payload = dict(stages=["review"])
+    with sqlite3.connect(broker.path) as db:
+        db.execute("INSERT INTO team_exclusions VALUES(?,?,?,?)", (REPO, "review", 77, "covered"))
+        db.commit()
+        broker.call("feed", dict(repo=REPO, stage="review", enabled=True))
+        broker.call("sync", dict(repo=REPO, stage="review", items=[77], captured=now))
+        assert not db.execute("SELECT * FROM jobs").fetchall()
+        for _ in range(2):
+            assert broker.call("claim", payload, bearer=token) == {"wait":"empty"}
+        broker.call("history", {}, bearer=token)
+        q = "SELECT result,attempts,waiting_since,issued FROM team_demand"
+        assert db.execute(q).fetchall() == [("empty", 2, now, None)]
+        now += 310
+        assert broker.call("claim", payload, bearer=token) == {"wait":"empty"}
+        assert db.execute(q).fetchall() == [("empty", 1, now, None)]
+        offer(broker)
+        assert broker.call("claim", payload, bearer=token)["number"] == 2
+        assert db.execute(q).fetchall() == [("issued", 1, None, now)]
+        assert broker.call("claim", payload, bearer=token) == {"wait":"unresolved"}
+        assert db.execute(q).fetchall() == [("unresolved", 1, now, now)]

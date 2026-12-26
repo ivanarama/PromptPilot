@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS team_exclusions(
  repo TEXT,stage TEXT,number INTEGER,reason TEXT,PRIMARY KEY(repo,stage,number));
 CREATE TABLE IF NOT EXISTS assessments(
  job INTEGER PRIMARY KEY, reason TEXT NOT NULL, checked INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS team_demand(
+ member INTEGER PRIMARY KEY, requested TEXT NOT NULL, checked INTEGER NOT NULL,
+ result TEXT NOT NULL, waiting_since INTEGER, attempts INTEGER NOT NULL, issued INTEGER);
 CREATE TABLE IF NOT EXISTS feeds(repo TEXT,stage TEXT,PRIMARY KEY(repo,stage));
 """
 
@@ -162,11 +165,27 @@ class Team:
                 allowed = m["stages"].split(",")
                 requested = data.get("stages")
                 require(isinstance(requested, list) and requested and all(s in allowed for s in requested))
+                def demand(result):
+                    stages = ",".join(sorted(set(requested)))
+                    db.execute('''INSERT INTO team_demand VALUES(?,?,?,?,?,1,?)
+                        ON CONFLICT(member) DO UPDATE SET
+                        waiting_since=CASE WHEN team_demand.result=excluded.result
+                           AND team_demand.requested=excluded.requested AND team_demand.checked>=excluded.checked-300
+                           THEN team_demand.waiting_since ELSE excluded.waiting_since END,
+                        attempts=CASE WHEN team_demand.result=excluded.result
+                           AND team_demand.requested=excluded.requested AND team_demand.checked>=excluded.checked-300
+                           THEN team_demand.attempts+1 ELSE 1 END,
+                        requested=excluded.requested, checked=excluded.checked, result=excluded.result,
+                        issued=coalesce(excluded.issued,team_demand.issued)''',
+                        (who, stages, now, result, None if result=="issued" else now,
+                         now if result=="issued" else None))
                 if db.execute("SELECT 1 FROM jobs WHERE member=? AND state IN ('running','quarantine')",
                               (who,)).fetchone():
+                    demand("unresolved")
                     return {"wait": "unresolved"}
                 used = db.execute("SELECT count(*) FROM jobs WHERE member=?", (who,)).fetchone()[0]
                 if not unlimited and used >= m["capacity"]:
+                    demand("limit")
                     return {"wait": "limit", "used": used, "capacity": m["capacity"]}
                 placeholders = ",".join("?" for _ in requested)
                 job = db.execute(f"""SELECT * FROM jobs WHERE repo=? AND state='queued'
@@ -175,10 +194,12 @@ class Team:
                         AND x.stage=jobs.stage AND x.number=jobs.number)
                     ORDER BY automatic,id LIMIT 1""", (m["repo"], *requested, now-300)).fetchone()
                 if not job:
+                    demand("empty")
                     return {"wait": "empty"}
                 lease = secrets.token_urlsafe(32)
                 db.execute("UPDATE jobs SET member=?,started=?,until=?,lease=?,state='running' WHERE id=?",
                            (who, now, min(now+180, m["expires"]), digest(lease), job["id"]))
+                demand("issued")
                 return dict(lease=lease, repo=m["repo"], id=job["id"], stage=job["stage"], number=job["number"])
             if action not in ("beat", "submit", "fail"):
                 raise PermissionError
@@ -330,7 +351,9 @@ class Team:
             require(isinstance(ids, list) and len(ids)<=150 and all(type(i) is int and 0<i<10**9 for i in ids))
             db.execute("DELETE FROM jobs WHERE automatic AND repo=? AND stage=? AND state='queued'", (repo,stage))
             db.executemany("""INSERT OR IGNORE INTO jobs(repo,stage,number,state,created,automatic)
-                VALUES(?,?,?,'queued',?,1)""", [(repo,stage,i,data["captured"]) for i in ids])
+                SELECT ?,?,?,'queued',?,1 WHERE NOT EXISTS (
+                    SELECT 1 FROM team_exclusions WHERE repo=? AND stage=? AND number=?)""",
+                [(repo,stage,i,data["captured"],repo,stage,i) for i in ids])
             return {}
         require(action == "offer" and type(data["number"]) is int and 0 < data["number"] < 10**9)
         require(db.execute("""INSERT OR IGNORE INTO jobs(repo,stage,number,state,created)
