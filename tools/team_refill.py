@@ -62,9 +62,16 @@ def manage(db, candidates=None):
 def eligible(issue):
     labels={v["name"] for v in issue["labels"]}
     return (issue["state"]=="open" and not issue.get("pull_request") and not issue["assignees"]
-            and {"bug","ready-fix"} <= labels and labels <= {"bug","ready-fix","enhancement","approved"}
+            and {"bug","ready-fix"} <= labels and labels <= {"bug","ready-fix","enhancement","approved","queue:p0","queue:p1","queue:p2"}
             and not re.search(r"парол|токен|авториза|уязвим|безопасн|секрет|сесси|\bCI\b|аудит|deploy|skills|скил|DSN",
                               issue["title"],re.I))
+
+
+def has_source(item, comments):
+    # The client reads both the issue and selected discussion, including UI code.
+    selected = comments if len(comments) <= 5 else comments[:3] + comments[-2:]
+    texts = [(item.get("body") or "")[:15000]] + [(c.get("body") or "")[:3000] for c in selected]
+    return any(re.search(r"\b(?:internal|cmd)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.(?:go|js):[1-9]\d{0,5}\b", t) for t in texts)
 
 
 def refill(host, github):
@@ -106,7 +113,7 @@ def refill(host, github):
         if github(base+"/git/matching-refs/heads/fix/"+str(n)):
             continue
         comments=github(base+"/issues/"+str(n)+"/comments?per_page=30")
-        if not any(re.search(r"(?:internal|cmd)/[\w./-]+\.go:\d+",c["body"] or "") for c in comments):
+        if not has_source(item, comments):
             continue
         if eligible(github(base+"/issues/"+str(n))):
             offers.extend(send([n]).get('added',[]))

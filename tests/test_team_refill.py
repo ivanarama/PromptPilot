@@ -73,3 +73,13 @@ def test_demand_and_second_pass(tmp_path):
         assert team_second.select_job(db,dict(job=job,result="disagree"))
         assert team_second.select_job(db) is None
         assert db.execute("select state from jobs").fetchone()[0]=="submitted"
+
+
+def test_source_in_visible_issue_or_selected_comments():
+    assert mod.has_source({"body":"internal/ui/static/managed.js:2581"}, [])
+    assert mod.has_source({}, [{"body":"cmd/check/main.go:42"}])
+    assert not mod.has_source({"body":"internal/../outside.go:16"}, [])
+    assert not mod.has_source({}, [{}]*3 + [{"body":"internal/hidden.go:1"}] + [{}]*3)
+    assert not mod.has_source({}, [{"body":"x"*3001+" internal/not_seen.go:3"}])
+    assert mod.eligible(dict(title="Export",state="open",assignees=[],
+                             labels=[dict(name=i) for i in ("bug","ready-fix","queue:p2")]))
