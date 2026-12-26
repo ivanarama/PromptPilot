@@ -33,6 +33,7 @@ class Panel:
         self.root, self.cfg, self.model = root, config, model
         self.stages = [s for s in config["stages"].split(",") if s in ("review","plan","triage")
                        and (not stages or s in stages)]
+        self.can_fix = "fix" in config["stages"].split(",") and (not stages or "fix" in stages)
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.active = False
@@ -53,7 +54,7 @@ class Panel:
                     count = row[0] if row else 0
         now = datetime.now()
         return dict(provider=self.provider, model=self.model or "", local=now.strftime("%H:%M"),
-                    outside=not limits.in_hours(policy["hours"],now),repo=self.cfg["repo"], login=self.cfg["login"], stages=self.stages,
+                    outside=not limits.in_hours(policy["hours"],now),repo=self.cfg["repo"], login=self.cfg["login"], stages=self.stages,canFix=self.can_fix,
                     busy=self.active, stopping=self.stop.is_set() and self.active,
                     message=self.message, bot=self.notice, policy=policy, today=count,
                     seconds=int(time.monotonic()-self.started) if self.active and self.started else 0)
@@ -98,6 +99,14 @@ class Panel:
                     if self.stop.is_set():
                         return "stopped"
                     self.message = "Запрашиваю задание"
+                    if selected == ["fix"]:
+                        if not self.can_fix or count != 1 or provider != "codex":
+                            raise ValueError
+                        try:
+                            worker.fork_name(config["repo"], config["login"])
+                        except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
+                            return "Проверьте личный форк проекта и доступ к нему через gh."
+                        return worker.once(config, ["fix"], model, True, charge)
                     return worker.once(config, selected or self.stages, model, False, charge)
                 state = limits.guarded(self.root, poll, provider, confirmed, outside)
                 if provider != "codex" and state == "quota unknown":
@@ -185,12 +194,15 @@ class Panel:
                 providers.validate(provider,model)
             count = data["count"]
             stage = data.get("stage","")
-            if stage != "" and stage not in self.stages:
+            if stage == "fix":
+                if not self.can_fix or data.get("publishDraft") is not True or provider != "codex" or count != 1:
+                    raise ValueError
+            elif data.get("publishDraft") or (stage != "" and stage not in self.stages):
                 raise ValueError
             with self.lock:
                 if (outside or provider != "codex") and count != 1:
                     raise ValueError
-                if self.active or not self.stages or type(count) is not int or not 1 <= count <= 100:
+                if self.active or (not self.stages and stage != "fix") or type(count) is not int or not 1 <= count <= 100:
                     raise ValueError
                 self.active, self.started, self.job = True, time.monotonic(), ""
                 self.stop.clear()
@@ -285,6 +297,7 @@ th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#
 <div id="gate" hidden><div id="hoursWarning"></div><label id="overrideLabel"><input type="checkbox" id="outsideOnce"> Один раз сейчас, без изменения расписания</label></div>
 <div class="line"><label>До <input id="count" type="number" min="1" max="100" value="1"> заданий</label>
 <label>Этап <select id="stage"><option value="">Все доступные без FIX</option></select></label>
+<label id="draftNote" hidden><input type="checkbox" id="draftOnce"> Разрешаю одно исправление через Codex, push в мой форк и публикацию Draft PR от моего имени. Перед переводом в Ready проверю изменения и запущу тесты.</label>
 <button class="primary" id="start" disabled>Запустить</button>
 <button id="stop" disabled>Остановить после текущего</button></div>
 <p>Без автозапуска. Пустая очередь завершает запуск. Закрытие вкладки не останавливает уже запрошенную серию.</p></section>
@@ -299,6 +312,7 @@ th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#
 <p>Для всех профилей этого ПК, включая уже настроенный автозапуск. Время местное. Конец суток — 24:00.</p>
 <div class="line"><label>Часы<input id="hours" placeholder="00:00-08:00"></label><button id="allDay">Круглосуточно</button></div>
 <div class="line"><label>Заданий в день<input id="daily" type="number" min="0" max="100"></label>
+<label><input id="unlimitedDaily" type="checkbox"> Без суточного лимита заданий</label>
 <label>Резерв 5 ч, %<input id="short" type="number" min="0" max="100" placeholder="Нет окна 5 ч"></label>
 <label>Резерв недели, %<input id="week" type="number" min="0" max="100"></label></div>
 <p>0 заданий — пауза. Оставьте резерв 5 ч пустым только для аккаунта без пятичасового окна.</p>
@@ -326,28 +340,34 @@ async function api(path,data={}){
 let busy=false,current=null,previous=null,lastMessage=null;
 function gate(){
  if(!current)return;
- const d=current,p=d.policy,client=el('provider').value,alt=client!=='codex',paused=d.today>=p.daily;
+ const d=current,p=d.policy,client=el('provider').value,alt=client!=='codex',paused=p.daily!=='unlimited'&&d.today>=p.daily;
  el('gate').hidden=!paused&&!d.outside;
  el('overrideLabel').hidden=paused||!d.outside;
  put('hoursWarning',paused?'Суточный лимит исчерпан или установлен на ноль.':('На ПК '+d.local+'. Рабочие часы '+p.hours+'.'));
  el('providerNote').hidden=!alt;
  put('sourceInfo',client==='claude'?'Остаток доступен при подключённой строке состояния Claude Code.':'Для OpenCode общий остаток недоступен. Нужна модель provider/model.');
  el('model').placeholder=client==='opencode'?'provider/model':'По умолчанию';
- if(alt||d.outside)el('count').value=1;
- el('count').disabled=d.busy||alt||d.outside;
+ const fix=el('stage').value==='fix';
+ el('draftNote').hidden=!fix;
+ if(alt||d.outside||fix)el('count').value=1;
+ el('count').disabled=d.busy||alt||d.outside||fix;
  for(const id of ['provider','model','outsideOnce','confirmSingle','save'])el(id).disabled=d.busy;
- el('start').disabled=d.busy||!d.stages.length||paused||(d.outside&&!el('outsideOnce').checked)||
+ el('start').disabled=d.busy||(fix?(!d.canFix||alt||!el('draftOnce').checked):!d.stages.length)||paused||(d.outside&&!el('outsideOnce').checked)||
  (client==='opencode'&&(!el('model').value.includes('/')||!el('confirmSingle').checked));
 }
 function fill(p){
- previous=p;el('hours').value=p.hours;el('daily').value=p.daily;
+ previous=p;el('hours').value=p.hours;el('unlimitedDaily').checked=p.daily==='unlimited';
+ el('daily').disabled=el('unlimitedDaily').checked;el('daily').value=p.daily==='unlimited'?3:p.daily;
  el('short').value=p.reserve_5h??'';el('week').value=p.reserve_week
 }
-el('provider').onchange=()=>{el('weeklyHint').hidden=true;el('model').value='';el('confirmSingle').checked=false;put('quota','');gate()};
+el('provider').onchange=()=>{el('draftOnce').checked=false;el('weeklyHint').hidden=true;el('model').value='';el('confirmSingle').checked=false;put('quota','');gate()};
+el('stage').onchange=()=>{el('draftOnce').checked=false;gate()};
+el('draftOnce').onchange=gate;
 el('model').oninput=el('outsideOnce').onchange=el('confirmSingle').onchange=gate;
+el('unlimitedDaily').onchange=()=>el('daily').disabled=el('unlimitedDaily').checked;
 el('allDay').onclick=()=>el('hours').value='00:00-24:00';
 el('save').onclick=async()=>{
- const policy={daily:el('daily').valueAsNumber,hours:el('hours').value.trim(),
+ const policy={daily:el('unlimitedDaily').checked?'unlimited':el('daily').valueAsNumber,hours:el('hours').value.trim(),
  reserve_5h:el('short').value===''?null:el('short').valueAsNumber,reserve_week:el('week').valueAsNumber};
  try{await api('settings',{policy,previous});put('error','');fill(policy);el('weeklyHint').hidden=true;put('quota','Настройки сохранены. Проверьте остаток ещё раз.');el('prefs').open=false;el('outsideOnce').checked=false}
  catch{put('error','Проверьте часы, лимиты и отсутствие активной работы. Если файл менялся, обновите страницу.')}
@@ -361,10 +381,11 @@ async function status(){
  if(current&&!el('prefs').open&&JSON.stringify(current.policy)!==JSON.stringify(p))fill(p);
  current=d;
  if(el('stage').options.length===1)for(const s of d.stages)el('stage').add(new Option(s.toUpperCase(),s));
+ if(d.canFix&&!el('stage').querySelector('option[value=fix]'))el('stage').add(new Option('FIX → Draft PR · Codex','fix'));
  put('repo',d.repo);put('user','@'+d.login+' · '+d.stages.join(', ').toUpperCase());
  put('state',d.message+(d.busy?' · '+d.seconds+' с':'')+(d.stopping?' · остановка после текущего':''));
  el('stage').disabled=d.busy;gate();el('stop').disabled=!d.busy||d.stopping;
- put('limits','Сегодня на ПК '+d.today+' из '+p.daily+' · '+p.hours);
+ put('limits','Сегодня на ПК '+d.today+(p.daily==='unlimited'?' · без суточного лимита':' из '+p.daily)+' · '+p.hours);
  put('reserve','Резерв на 5 ч — '+(p.reserve_5h===null?'пропуск при отсутствии':p.reserve_5h+'%')+' · на неделю — '+p.reserve_week+'%');
  put('bot',d.bot);el('off').hidden=d.bot==='Выключены';
  if(busy!==d.busy||(!d.busy&&lastMessage!==d.message))refresh();
@@ -389,9 +410,9 @@ async function action(name,data={}){
 }
 el('start').onclick=()=>{
  el('start').disabled=true;
- const data={count:Number(el('count').value),stage:el('stage').value,provider:el('provider').value,
+ const data={publishDraft:el('stage').value==='fix'&&el('draftOnce').checked,count:Number(el('count').value),stage:el('stage').value,provider:el('provider').value,
  model:el('model').value.trim(),confirmed:el('confirmSingle').checked,outside:current.outside&&el('outsideOnce').checked};
- el('outsideOnce').checked=false;el('confirmSingle').checked=false;action('start',data)
+ el('draftOnce').checked=false;el('outsideOnce').checked=false;el('confirmSingle').checked=false;action('start',data)
 };
 el('stop').onclick=()=>action('stop');el('reload').onclick=refresh;
 el('off').onclick=()=>action('disconnect');

@@ -74,3 +74,18 @@ def test_connect_only_never_claims(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", ["pp-team", "--connect", "fake"])
     worker.main()
     assert limits.settings(tmp_path/".promptpilot-team") == limits.DEFAULTS
+
+
+def test_unlimited_daily_only_by_explicit_setting(tmp_path,monkeypatch):
+    path=tmp_path/"limits.json"
+    for value in (None, True, -1, 101, ""):
+        with pytest.raises(ValueError):
+            limits.validate(dict(limits.DEFAULTS,daily=value))
+    monkeypatch.setattr(limits, "read_quota", quota)
+    path.write_text(json.dumps(dict(limits.DEFAULTS,daily="unlimited",hours="00:00-24:00")))
+    for _ in range(4):
+        assert limits.guarded(tmp_path, lambda charge:charge() or "submitted")=="submitted"
+    monkeypatch.setattr(limits,"read_quota",lambda:{})
+    assert limits.guarded(tmp_path,lambda _:pytest.fail())=="quota unknown"
+    path.write_text(json.dumps(dict(limits.DEFAULTS,daily=0,hours="00:00-24:00")))
+    assert limits.guarded(tmp_path,lambda _:pytest.fail())=="daily limit"

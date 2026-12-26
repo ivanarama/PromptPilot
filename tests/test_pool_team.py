@@ -481,3 +481,33 @@ def test_demand_tracks_requests_not_history_and_skips_excluded(broker, monkeypat
         assert db.execute(q).fetchall() == [("issued", 1, None, now)]
         assert broker.call("claim", payload, bearer=token) == {"wait":"unresolved"}
         assert db.execute(q).fetchall() == [("unresolved", 1, now, now)]
+
+
+@pytest.mark.parametrize("msg,tries", [(b"HTTP 503",3),(b"unexpected EOF",3),(b"",3),
+    (b"HTTP 403",1),(b"HTTP 404",1),(b"rate limit",1),(b"bad credentials",1)])
+def test_bounded_github_get(monkeypatch,msg,tries):
+    calls=[]
+    def fail(*args):
+        calls.append(1)
+        raise worker.CommandFailed("gh api",1,msg)
+    monkeypatch.setattr(worker,"run",fail)
+    monkeypatch.setattr(worker.time,"sleep",lambda _:None)
+    with pytest.raises(worker.CommandFailed):
+        worker.api("repos/a/b/issues/3")
+    assert len(calls)==tries
+    calls.clear()
+    with pytest.raises(worker.CommandFailed):
+        worker.api("repos/a/b/pulls","-X","POST","-f","title=example")
+    assert len(calls)==1
+
+
+def test_gh_recovers_before_repeating_job(monkeypatch):
+    pending=[worker.CommandFailed("gh api",1,b"connection reset"),'{"number":2688}']
+    def get(*args):
+        value=pending.pop(0)
+        if isinstance(value,Exception):
+            raise value
+        return value
+    monkeypatch.setattr(worker,"run",get)
+    monkeypatch.setattr(worker.time,"sleep",lambda _:None)
+    assert worker.api("repos/a/b/issues/2688")=={"number":2688}

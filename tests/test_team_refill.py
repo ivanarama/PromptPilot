@@ -62,6 +62,9 @@ def test_demand_and_second_pass(tmp_path):
         db.execute("update jobs set state='submitted',report='first',revision=?",("a"*40,))
         db.execute("insert into assessments select id,'manual',42 from jobs")
         db.commit()
+        assert team_second.select_job(db) is None
+        db.execute("update jobs set stage='plan'")
+        db.commit()
         job=team_second.select_job(db)
         db.execute("update jobs set report='changed'")
         db.commit()

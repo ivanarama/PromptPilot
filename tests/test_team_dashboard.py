@@ -128,3 +128,23 @@ def test_no_weekly_suggestion_for_bad_data(panel, monkeypatch):
                   dict(primary=week,secondary=dict(week,windowDurationMins=300))):
         monkeypatch.setattr(dash.limits, "read_quota", lambda: slots)
         assert not panel.action("quota", {})["weeklyOnly"]
+
+
+def test_draft_publication_is_single_explicit_and_never_in_batch(panel,monkeypatch):
+    started=[]
+    monkeypatch.setattr(dash.threading.Thread,'start',lambda self:started.append(self._args))
+    for data in (dict(stage="fix",count=1),dict(stage="fix",count=2,publishDraft=True),
+                 dict(stage="",count=1,publishDraft=True),dict(stage="review",count=1,publishDraft=True),
+                 dict(stage="fix",count=1,publishDraft=True,provider="claude")):
+        with pytest.raises(ValueError):
+            panel.action("start",data)
+    assert not started and panel.stages==["review"] and panel.snapshot()["canFix"]
+    panel.action("start",dict(stage="fix",count=1,publishDraft=True))
+    assert len(started)==1 and started[0][:3]==(1,["fix"],"codex")
+
+
+def test_fix_disabled_for_advisory_profile(tmp_path):
+    panel=dash.Panel(tmp_path,dict(repo="example/demo",login="helper",stages="review,triage"))
+    assert not panel.snapshot()["canFix"]
+    with pytest.raises(ValueError):
+        panel.action("start",dict(stage="fix",count=1,publishDraft=True))

@@ -16,7 +16,7 @@ def select_job(db,decision=None):
             coalesce(s.attempts,0) AS attempts,0 AS accepted,0 AS rejected
             FROM jobs j JOIN assessments a ON a.job=j.id JOIN members m ON m.id=j.member AND j.repo=m.repo
             LEFT JOIN team_second_pass s ON s.job=j.id
-            WHERE j.repo='ivanarama/onebase' AND j.state='submitted' AND j.stage IN ('triage','review','plan')
+            WHERE j.repo='ivanarama/onebase' AND j.state='submitted' AND j.stage IN ('review','plan')
             AND j.pr IS NULL AND NOT m.revoked AND a.reason IN ('manual','disagree')
             AND (s.job IS NULL OR (s.result='error' AND s.attempts<2 AND s.checked<strftime('%s','now')-900))
             ORDER BY j.id LIMIT 1""").fetchone()

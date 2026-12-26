@@ -26,8 +26,9 @@ def settings(root):
 
 def validate(data):
     if (not isinstance(data, dict) or data.keys() != DEFAULTS.keys()
-            or any(type(data[k]) is not int or not 0 <= data[k] <= 100
-                   for k in ("daily", "reserve_week"))
+            or type(data["reserve_week"]) is not int or not 0 <= data["reserve_week"] <= 100
+            or (data["daily"] != "unlimited" and
+                (type(data["daily"]) is not int or not 0 <= data["daily"] <= 100))
             or (data["reserve_5h"] is not None and
                 (type(data["reserve_5h"]) is not int or not 0 <= data["reserve_5h"] <= 100))
             or not isinstance(data["hours"], str)
@@ -159,7 +160,7 @@ def guarded(root, poll, provider="codex", confirmed=False, outside_once=False):
                 if not outside_once and not in_hours(policy["hours"], now):
                     return "outside local hours"
                 row = db.execute("SELECT started FROM usage WHERE day=?", (now.date().isoformat(),)).fetchone()
-                if (row[0] if row else 0) >= policy["daily"]:
+                if policy["daily"] != "unlimited" and (row[0] if row else 0) >= policy["daily"]:
                     return "daily limit"
                 return ""
 
