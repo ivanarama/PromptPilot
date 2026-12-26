@@ -42,7 +42,7 @@ def test_disagreement_requires_owner(monkeypatch):
     monkeypatch.setattr(qa,"context",lambda j:quote)
     monkeypatch.setattr(qa,"evidence",lambda j:{"revision":"a"})
     calls = []
-    def judge(payload, model, challenge=False):
+    def judge(payload, model, challenge=False, deep=False):
         calls.append(challenge)
         assert "accepted" not in payload and "result" not in payload
         return dict(result="manual" if challenge else "checked",quote=quote)

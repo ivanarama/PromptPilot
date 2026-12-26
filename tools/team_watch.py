@@ -18,7 +18,11 @@ def sample(db):
             checks.append(dict(device=mid,requested=stages,age=now-checked,last=result,
                 wait=checked-since if since else 0,attempts=attempts,eligible=eligible))
         running=db.execute("select number,until-? from jobs where repo=? and state='running'",(now,repo)).fetchall()
-        return dict(captured=now,ready=ready,running=running,requests=checks)
+        board=[]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fix_board'").fetchone():
+            board=db.execute('''SELECT b.number,b.phase,b.claim_by,j.state FROM fix_board b
+                LEFT JOIN jobs j ON j.id=b.job WHERE b.repo=? AND (b.phase!='open' OR b.valid>?)''',(repo,now)).fetchall()
+        return dict(captured=now,fix_board=board,ready=ready,running=running,requests=checks)
 if __name__=='__main__':
     import argparse,re
     parser=argparse.ArgumentParser()

@@ -32,6 +32,13 @@ CREATE TABLE IF NOT EXISTS team_exclusions(
  repo TEXT,stage TEXT,number INTEGER,reason TEXT,PRIMARY KEY(repo,stage,number));
 CREATE TABLE IF NOT EXISTS assessments(
  job INTEGER PRIMARY KEY, reason TEXT NOT NULL, checked INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS fix_board(
+ repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, stamp TEXT NOT NULL,
+ valid INTEGER NOT NULL, phase TEXT NOT NULL DEFAULT 'open', member INTEGER,
+ requested INTEGER, claim_by INTEGER, hold_event INTEGER, held_stamp TEXT, job INTEGER,
+ PRIMARY KEY(repo,number));
+CREATE UNIQUE INDEX IF NOT EXISTS fix_pending_device ON fix_board(member)
+ WHERE phase IN ('requested','preparing','ready');
 CREATE TABLE IF NOT EXISTS team_demand(
  member INTEGER PRIMARY KEY, requested TEXT NOT NULL, checked INTEGER NOT NULL,
  result TEXT NOT NULL, waiting_since INTEGER, attempts INTEGER NOT NULL, issued INTEGER);
@@ -160,7 +167,14 @@ class Team:
                         item["reason"] = reason
                     items.append(item)
                 return dict(repo=m["repo"], reputation=reputation(db, who), stages=m["stages"], capacity=None if unlimited else m["capacity"],
-                            used=total, jobs=items)
+                            used=total, jobs=items, fixes=[
+                                dict(x) for x in db.execute("""SELECT number,title FROM fix_board b
+                                WHERE repo=? AND phase='open' AND valid>? AND NOT EXISTS
+                                (SELECT 1 FROM team_exclusions WHERE repo=b.repo AND number=b.number)
+                                AND NOT EXISTS (SELECT 1 FROM jobs WHERE repo=b.repo AND number=b.number
+                                    AND (state IN ('running','quarantine','queued') OR (stage='fix' AND state!='cancelled')))
+                                ORDER BY number DESC LIMIT 20""", (m["repo"], now))
+                            ] if "fix" in m["stages"].split(",") else [])
             if action == "claim":
                 allowed = m["stages"].split(",")
                 requested = data.get("stages")
@@ -187,12 +201,42 @@ class Team:
                 if not unlimited and used >= m["capacity"]:
                     demand("limit")
                     return {"wait": "limit", "used": used, "capacity": m["capacity"]}
-                placeholders = ",".join("?" for _ in requested)
-                job = db.execute(f"""SELECT * FROM jobs WHERE repo=? AND state='queued'
-                    AND stage IN ({placeholders}) AND (automatic=0 OR created>?)
-                    AND NOT EXISTS (SELECT 1 FROM team_exclusions x WHERE x.repo=jobs.repo
-                        AND x.stage=jobs.stage AND x.number=jobs.number)
-                    ORDER BY automatic,id LIMIT 1""", (m["repo"], *requested, now-300)).fetchone()
+                number = data.get("fix_number")
+                if number is not None:
+                    require(requested == ["fix"] and type(number) is int and 0 < number < 10**9)
+                    repo = m["repo"]
+                    slot = db.execute("""SELECT * FROM fix_board b WHERE repo=? AND number=?
+                        AND NOT EXISTS (SELECT 1 FROM team_exclusions WHERE repo=b.repo AND number=b.number)
+                        AND NOT EXISTS (SELECT 1 FROM jobs WHERE repo=b.repo AND number=b.number
+                            AND (state IN ('running','quarantine','queued') OR (stage='fix' AND state!='cancelled')))""",
+                        (repo, number)).fetchone()
+                    if slot and slot["phase"] == "open" and slot["valid"] > now:
+                        if db.execute("""SELECT 1 FROM fix_board WHERE member=?
+                                AND phase IN ('requested','preparing','ready')""",(who,)).fetchone():
+                            return {"wait":"reserved"}
+                        db.execute("""UPDATE fix_board SET phase='requested',member=?,requested=?,claim_by=?
+                            WHERE repo=? AND number=?""",(who,now,now+240,repo,number))
+                        demand("preparing")
+                        return {"wait":"preparing"}
+                    if not slot or slot["member"]!=who or not slot["claim_by"] or slot["claim_by"]<=now:
+                        demand("unavailable")
+                        return {"wait":"unavailable"}
+                    if slot["phase"] in ("requested","preparing"):
+                        return {"wait":"preparing"}
+                    if slot["phase"]!="ready" or not slot["hold_event"]:
+                        return {"wait":"unavailable"}
+                    new = db.execute("""INSERT INTO jobs(repo,stage,number,state,created)
+                        VALUES(?,'fix',?,'queued',?)""",(repo,number,now))
+                    db.execute("UPDATE fix_board SET phase='taken',job=? WHERE repo=? AND number=?",
+                               (new.lastrowid,repo,number))
+                    job = db.execute("SELECT * FROM jobs WHERE id=?",(new.lastrowid,)).fetchone()
+                else:
+                    placeholders = ",".join("?" for _ in requested)
+                    job = db.execute(f"""SELECT * FROM jobs WHERE repo=? AND state='queued'
+                        AND stage IN ({placeholders}) AND (automatic=0 OR created>?)
+                        AND NOT EXISTS (SELECT 1 FROM team_exclusions x WHERE x.repo=jobs.repo
+                            AND x.stage=jobs.stage AND x.number=jobs.number)
+                        ORDER BY automatic,id LIMIT 1""", (m["repo"], *requested, now-300)).fetchone()
                 if not job:
                     demand("empty")
                     return {"wait": "empty"}

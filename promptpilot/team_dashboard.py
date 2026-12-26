@@ -76,10 +76,10 @@ class Panel:
         else:
             self.message = (self.job + " · " if self.job else "") + step
 
-    def run(self, count, selected=None, provider="codex", model=None, confirmed=False, outside=False):
+    def run(self, count, selected=None, provider="codex", model=None, confirmed=False, outside=False, chosen=None):
         worker._progress.callback = self.progress
         try:
-            config = dict(self.cfg, _provider=provider)
+            config = dict(self.cfg, _provider=provider, _chosen_fix=chosen, _stop_wait=self.stop)
             for _ in range(count):
                 if self.stop.is_set():
                     break
@@ -148,7 +148,7 @@ class Panel:
             result = worker.call(self.cfg, "history", details=True)
             if result["repo"] != self.cfg["repo"]:
                 raise ValueError
-            return dict(used=result["used"], capacity=result["capacity"], reputation=result.get("reputation", []),
+            return dict(fixes=result.get("fixes",[]) if self.can_fix else [],used=result["used"], capacity=result["capacity"], reputation=result.get("reputation", []),
                         jobs=[dict(number=j["number"], stage=j["stage"], started=j["started"],
                                    finished=j["finished"], revision=(j["revision"] or "")[:8],
                                    state=worker.STATES.get(j["state"], "неизвестно"), reason=worker.feedback(j))
@@ -194,6 +194,9 @@ class Panel:
                 providers.validate(provider,model)
             count = data["count"]
             stage = data.get("stage","")
+            chosen = data.get("fixNumber")
+            if chosen is not None and (stage!="fix" or type(chosen) is not int or not 0<chosen<10**9):
+                raise ValueError
             if stage == "fix":
                 if not self.can_fix or data.get("publishDraft") is not True or provider != "codex" or count != 1:
                     raise ValueError
@@ -206,7 +209,7 @@ class Panel:
                     raise ValueError
                 self.active, self.started, self.job = True, time.monotonic(), ""
                 self.stop.clear()
-                threading.Thread(target=self.run, args=(count, [stage] if stage else None, provider, model, confirmed, outside), daemon=False).start()
+                threading.Thread(target=self.run, args=(count, [stage] if stage else None, provider, model, confirmed, outside, chosen), daemon=False).start()
         elif name == "stop":
             self.stop.set()
         elif name != "status":
@@ -296,7 +299,11 @@ th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#
 <div id="sourceInfo"></div><label><input type="checkbox" id="confirmSingle"> Разрешаю одно задание, даже если остаток неизвестен</label></div>
 <div id="gate" hidden><div id="hoursWarning"></div><label id="overrideLabel"><input type="checkbox" id="outsideOnce"> Один раз сейчас, без изменения расписания</label></div>
 <div class="line"><label>До <input id="count" type="number" min="1" max="100" value="1"> заданий</label>
-<label>Этап <select id="stage"><option value="">Все доступные без FIX</option></select></label>
+<label>Этап <select id="stage"><option value="">Отчёты без публикации</option></select></label>
+<p id="boardCount" class="muted"></p>
+<div id="fixChoice" hidden><label>Задача <select id="issue"><option value="">Выберите задачу</option></select></label>
+<a id="viewIssue" target="_blank" rel="noopener" hidden>Описание на GitHub ↗</a>
+<p>Нужен <a id="forkLink" target="_blank" rel="noopener">личный форк GitHub ↗</a>. Резервирование займёт до 4 минут. Токены модели до выдачи не расходуются.</p></div>
 <label id="draftNote" hidden><input type="checkbox" id="draftOnce"> Разрешаю одно исправление через Codex, push в мой форк и публикацию Draft PR от моего имени. Перед переводом в Ready проверю изменения и запущу тесты.</label>
 <button class="primary" id="start" disabled>Запустить</button>
 <button id="stop" disabled>Остановить после текущего</button></div>
@@ -348,11 +355,16 @@ function gate(){
  put('sourceInfo',client==='claude'?'Остаток доступен при подключённой строке состояния Claude Code.':'Для OpenCode общий остаток недоступен. Нужна модель provider/model.');
  el('model').placeholder=client==='opencode'?'provider/model':'По умолчанию';
  const fix=el('stage').value==='fix';
+ el('fixChoice').hidden=!fix;
+ el('issue').disabled=d.busy;
+ el('viewIssue').hidden=!el('issue').value;
+ el('viewIssue').href='https://github.com/'+d.repo+'/issues/'+el('issue').value;
+ el('forkLink').href='https://github.com/'+d.repo+'/fork';
  el('draftNote').hidden=!fix;
  if(alt||d.outside||fix)el('count').value=1;
  el('count').disabled=d.busy||alt||d.outside||fix;
  for(const id of ['provider','model','outsideOnce','confirmSingle','save'])el(id).disabled=d.busy;
- el('start').disabled=d.busy||(fix?(!d.canFix||alt||!el('draftOnce').checked):!d.stages.length)||paused||(d.outside&&!el('outsideOnce').checked)||
+ el('start').disabled=d.busy||(fix?(!d.canFix||!el('issue').value||alt||!el('draftOnce').checked):!d.stages.length)||paused||(d.outside&&!el('outsideOnce').checked)||
  (client==='opencode'&&(!el('model').value.includes('/')||!el('confirmSingle').checked));
 }
 function fill(p){
@@ -361,7 +373,7 @@ function fill(p){
  el('short').value=p.reserve_5h??'';el('week').value=p.reserve_week
 }
 el('provider').onchange=()=>{el('draftOnce').checked=false;el('weeklyHint').hidden=true;el('model').value='';el('confirmSingle').checked=false;put('quota','');gate()};
-el('stage').onchange=()=>{el('draftOnce').checked=false;gate()};
+el('issue').onchange=el('stage').onchange=()=>{el('draftOnce').checked=false;gate()};
 el('draftOnce').onchange=gate;
 el('model').oninput=el('outsideOnce').onchange=el('confirmSingle').onchange=gate;
 el('unlimitedDaily').onchange=()=>el('daily').disabled=el('unlimitedDaily').checked;
@@ -396,6 +408,13 @@ let loading=false,refreshPending=false;
 async function refresh(){
  if(loading){refreshPending=true;return}loading=true;
  try{const d=await api('history');
+ put('boardCount',d.fixes?.length?'Доступно исправлений: '+d.fixes.length+'. Выберите этап «FIX → Draft PR» для разового запуска.':'');
+ const prior=el('issue').value;
+ el('issue').replaceChildren(new Option(d.fixes?.length?'Выберите задачу':'Свободных FIX пока нет',''));
+ for(const f of d.fixes||[])el('issue').add(new Option('#'+f.number+' · '+f.title,String(f.number)));
+ el('issue').value=prior;
+ if(!el('issue').value) {el('issue').value='';el('draftOnce').checked=false}
+ gate();
  put('budget','Выдано за всё время — '+d.used+(d.capacity===null?' · без общего лимита':' из '+d.capacity));
  put('rep',d.reputation.map(r=>r.stage.toUpperCase()+' · принято '+r.accepted+' из '+(r.accepted+r.rejected)+
  (r.percent===null?'':' · '+r.percent+'%')+' · с двойной проверкой '+r.double_checked).join(' / ')||'Пока нет решений');
@@ -410,7 +429,7 @@ async function action(name,data={}){
 }
 el('start').onclick=()=>{
  el('start').disabled=true;
- const data={publishDraft:el('stage').value==='fix'&&el('draftOnce').checked,count:Number(el('count').value),stage:el('stage').value,provider:el('provider').value,
+ const data={fixNumber:el('stage').value==='fix'?Number(el('issue').value):null,publishDraft:el('stage').value==='fix'&&el('draftOnce').checked,count:Number(el('count').value),stage:el('stage').value,provider:el('provider').value,
  model:el('model').value.trim(),confirmed:el('confirmSingle').checked,outside:current.outside&&el('outsideOnce').checked};
  el('draftOnce').checked=false;el('outsideOnce').checked=false;el('confirmSingle').checked=false;action('start',data)
 };

@@ -342,6 +342,9 @@ def execute(config, job, model, drafts, fence):
 
 
 REASONS = {
+    "reserved": "На этом устройстве уже резервируется другая задача.",
+    "unavailable": "Задача занята или изменилась. Обновите список.",
+    "preparing": "Резерв не подтверждён. Код не запускался. Обновите список через минуту.",
     "github temporary": "GitHub не ответил после трёх попыток чтения. Задание остановлено, причина в истории.",
     "limit": "Исчерпан лимит заданий этого приглашения. Для продолжения обратитесь к владельцу проекта.",
     "unresolved": "Есть активное или ожидающее проверки задание. Посмотрите --history.",
@@ -454,7 +457,23 @@ def once(config, stages, model, drafts, charge=None):
     if "fix" in stages:
         require(drafts and stages == ["fix"])
         fork_name(config["repo"], config["login"])
-    job = call(config, "claim", stages=stages)
+    chosen = config.get("_chosen_fix")
+    if chosen is not None:
+        require(drafts and stages==["fix"] and type(chosen) is int and chosen>0)
+        for _ in range(31):
+            job = call(config, "claim", stages=stages, fix_number=chosen)
+            if job.get("wait") != "preparing":
+                break
+            progress(f"FIX #{chosen} · проверка и резервирование, до 4 минут")
+            stop = config.get("_stop_wait")
+            if stop is None:
+                time.sleep(7)
+            elif stop.wait(7):
+                return "stopped"
+        if "wait" not in job:
+            require(job["stage"]=="fix" and job["number"]==chosen)
+    else:
+        job = call(config, "claim", stages=stages)
     if "wait" in job:
         if job["wait"] == "limit":
             print_budget(job)
@@ -564,6 +583,7 @@ def main():
     parser.add_argument("--confirm-single",action="store_true",
                         help="Allow one manual Claude/OpenCode job if quota is unavailable")
     parser.add_argument("--publish-drafts", action="store_true")
+    parser.add_argument("--fix-number",type=int,help="One selected issue with --once --stages fix --publish-drafts")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--claude-statusline",action="store_true",
                       help="Read local Claude Code status line JSON on stdin and store only quota fields")
@@ -575,6 +595,8 @@ def main():
     mode.add_argument("--limits", action="store_true", help="Check local rules without requesting work")
     parser.add_argument("--stages", nargs="+", choices=STAGES)
     args = parser.parse_args()
+    if args.fix_number is not None and not (args.once and args.publish_drafts and args.stages==["fix"] and 0<args.fix_number<10**9):
+        parser.error("--fix-number requires --once --stages fix --publish-drafts")
     if args.batch is not None and not 1 <= args.batch <= 100:
         parser.error("--batch must be between 1 and 100")
     if os.name == "posix":
@@ -652,6 +674,7 @@ def main():
         return
     config = json.loads(args.config.read_text(encoding="utf-8"))
     config["_provider"] = args.provider
+    config["_chosen_fix"] = args.fix_number
     try:
         team_providers.preflight(args.provider, args.model)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
