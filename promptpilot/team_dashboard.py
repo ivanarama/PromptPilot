@@ -112,6 +112,8 @@ class Panel:
                 if provider != "codex" and state == "quota unknown":
                     state = "Нет свежих данных. Для разового запуска подтвердите отсутствие проверки остатка."
                 info = "Остановлено" if state == "stopped" else worker.REASONS.get(state, state)
+                if state == "unresolved" and config.get("_fix_message"):
+                    info = config["_fix_message"]
                 self.message = (self.job + " · " if self.job else "") + info
                 self.notify(self.message)
                 if state != "submitted":
@@ -150,7 +152,7 @@ class Panel:
                 raise ValueError
             return dict(fixes=result.get("fixes",[]) if self.can_fix else [],used=result["used"], capacity=result["capacity"], reputation=result.get("reputation", []),
                         jobs=[dict(number=j["number"], stage=j["stage"], started=j["started"],
-                                   finished=j["finished"], revision=(j["revision"] or "")[:8],
+                                   finished=j["finished"], duration=worker.execution_time(j), revision=(j["revision"] or "")[:8],
                                    state=worker.STATES.get(j["state"], "неизвестно"), reason=worker.feedback(j))
                               for j in result["jobs"]])
         if name == "quota":
@@ -421,7 +423,7 @@ async function refresh(){
  el('jobs').replaceChildren();
  for(const j of d.jobs){const row=el('jobs').insertRow();
  for(const v of [new Date(j.started*1000).toLocaleString('ru'),j.stage.toUpperCase()+' #'+j.number,j.state,j.reason||'—',
- j.finished?(j.finished-j.started)+' с':'—',j.revision||'—'])row.insertCell().textContent=v}
+ j.duration||(j.finished?(j.finished-j.started)+' с':'—'),j.revision||'—'])row.insertCell().textContent=v}
  }catch{put('budget','Не удалось обновить историю. Проверьте соединение и доступ.')}finally{loading=false;if(refreshPending){refreshPending=false;refresh()}}
 }
 async function action(name,data={}){

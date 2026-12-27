@@ -71,6 +71,35 @@ def reputation(db, member):
     return result
 
 
+STOP_REASONS = {
+    "INSUFFICIENT_CONTEXT": "Недостаточно данных для исправления",
+    "CONFLICTING_REQUIREMENTS": "Требования противоречат друг другу",
+    "NEEDS_OWNER": "Нужно решение владельца",
+    "TEST_BLOCKED": "Невозможно подготовить регрессионный тест",
+    "OUT_OF_SCOPE": "Нужно изменение за пределами задачи",
+    "UNSAFE": "Небезопасное изменение",
+    "ALREADY_FIXED": "Дефект уже устранён по оценке модели",
+    "UNKNOWN": "Причина не указана или не распознана",
+}
+
+
+def fix_details(report):
+    """Parse only bounded machine fields. Never expose the raw worker report."""
+    text, sep, summary = (report or "").rpartition("\n")
+    times = {}
+    if sep and re.fullmatch(
+            r"phase=(?:prepare|codex|validate|publish) prepare=\d{1,6}\.\d{2}s"
+            r"(?: codex=\d{1,6}\.\d{2}s)?(?: validate=\d{1,6}\.\d{2}s)?"
+            r"(?: publish=\d{1,6}\.\d{2}s)? total=\d{1,6}\.\d{2}s", summary, re.ASCII):
+        times = dict(pair.split("=", 1) for pair in summary.split())
+    else:
+        text = report or ""
+    if text.startswith("Execution stopped: STOP "):
+        code = text.removeprefix("Execution stopped: STOP ")
+        return text, times, "stop:" + (code if code in STOP_REASONS else "UNKNOWN")
+    return text.removesuffix(" INVALID_PATCH"), times, ""
+
+
 def command_failure(report):
     match = re.fullmatch(r"Execution stopped: (command:(?:git clone|git fetch|gh api|codex exec|local command):-?[0-9]{1,10}:(?:rate|auth|network|disk|version|exit))", report or "")
     return match[1] if match else ""
@@ -155,6 +184,11 @@ class Team:
                     if details:
                         note = db.execute("SELECT reason FROM assessments WHERE job=?", (ident,)).fetchone()
                         reason = note[0] if note else ""
+                        stop_code = ""
+                        if job["stage"] == "fix":
+                            report, timer, stop_code = fix_details(report)
+                            if timer:
+                                item["timing"] = timer
                         if not reason and job["state"] in ("quarantine","cancelled"):
                             reason = "timeout" if (report or "").startswith("Execution stopped: TimeoutExpired") else (
                                 "outdated" if report == "Execution stopped: Outdated" else "interrupted")
@@ -170,6 +204,8 @@ class Team:
                                 reason = match[1]
                             elif report == "Execution stopped: ValueError":
                                 reason = "fix:legacy"
+                            if stop_code:
+                                reason = stop_code
                         item["reason"] = reason
                     items.append(item)
                 return dict(repo=m["repo"], reputation=reputation(db, who), stages=m["stages"], capacity=None if unlimited else m["capacity"],
