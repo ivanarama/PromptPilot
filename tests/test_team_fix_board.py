@@ -1,4 +1,6 @@
 import sqlite3
+from copy import deepcopy
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -49,6 +51,73 @@ def test_delivery(setup):
     assert not call('release',old)
     assert call('read')[0]['phase']=='taken'
     assert claim()['wait']=='unresolved'
+
+
+@pytest.fixture
+def stopped(setup, monkeypatch):
+    team,call,claim,_=setup
+    claim()
+    with sqlite3.connect(team.path) as db:
+        db.execute("UPDATE jobs SET state='quarantine',report='fix:stop' WHERE stage='fix'")
+    row=call('read')[0]
+    login=row['login']
+    fork=dict(id=42,full_name=login+'/onebase',fork=True,owner=dict(login=login),
+              parent=dict(full_name=board.REPO))
+    pr=dict(number=90,user=dict(login=login),state='open',draft=True,body='Fixes #12\n\nTests',
+            created_at=datetime.fromtimestamp(row['started']+30,timezone.utc).isoformat(),
+            base=dict(ref='main',repo=dict(full_name=board.REPO)),
+            head=dict(ref='fix/12-widget',repo=fork,sha='a'*40))
+    replies=dict(pulls=[pr],fresh=deepcopy(pr),sha='a'*40)
+    def api(path):
+        if path.startswith('pulls?'):
+            return replies['pulls']
+        if path=='pulls/90':
+            return replies['fresh']
+        assert path=='issues/12'
+        return dict(state='open',number=12,assignees=[],updated_at='after',
+                    labels=[dict(name=x) for x in ('ready-fix','bug','hold')])
+    monkeypatch.setattr(board,'api',api)
+    monkeypatch.setattr(board,'gh',lambda path: fork if path.endswith('/onebase')
+                        else dict(object=dict(sha=replies['sha'])))
+    return team,call,row,replies
+
+
+def test_verified_recovery_is_single_and_does_not_accept(stopped):
+    team,call,row,replies=stopped
+    assert board.recover(call,row)=='submitted'
+    assert board.recover(call,row)=='assignment_changed'
+    assert call('read')[0]['phase']=='taken'
+    with sqlite3.connect(team.path) as db:
+        state,pr,sha,report=db.execute('SELECT state,pr,revision,report FROM jobs WHERE id=?',
+                                      (row['job'],)).fetchone()
+    assert (state,pr,sha)==('submitted',90,'a'*40)
+    assert report.startswith('fix:stop') and report.count('Owner recovery')==1
+
+
+@pytest.mark.parametrize('case',['author','base','fork','ready','sha','ambiguous','missing',
+                                 'number','branch','old','hold','reassigned','excluded','revoked'])
+def test_unsafe_recovery_stays_quarantined(stopped,case):
+    team,call,row,r=stopped
+    p=r['pulls'][0]
+    if case=='author': p['user']['login']='other'
+    if case=='base': p['base']['ref']='dev'
+    if case=='fork': p['head']['repo']['owner']['login']='other'
+    if case=='ready': p['draft']=False
+    if case=='sha': r['fresh']['head']['sha']='b'*40
+    if case=='branch': r['sha']='c'*40
+    if case=='ambiguous': r['pulls'].append(deepcopy(p))
+    if case=='missing': r['pulls'].clear()
+    if case=='number': p['body']='Fixes #120'
+    if case=='old': p['created_at']='2000-01-01T00:00:00Z'
+    if case=='hold': row['hold_event']=123
+    with sqlite3.connect(team.path) as db:
+        if case=='reassigned': db.execute('UPDATE fix_board SET job=99')
+        if case=='excluded': db.execute("INSERT INTO team_exclusions VALUES(?,'fix',12,'owner')",(board.REPO,))
+        if case=='revoked': db.execute('UPDATE members SET revoked=1')
+    assert board.recover(call,row)!='submitted'
+    with sqlite3.connect(team.path) as db:
+        assert db.execute('SELECT state,pr,revision FROM jobs WHERE id=?',
+                          (row['job'],)).fetchone()==('quarantine',None,None)
 
 
 @pytest.mark.parametrize('changed',[True,False])

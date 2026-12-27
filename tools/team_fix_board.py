@@ -6,6 +6,7 @@ import re
 import sqlite3
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 REPO = 'ivanarama/onebase'
@@ -17,7 +18,11 @@ def transact(db, repo, action, data):
     with db:
         db.execute("BEGIN IMMEDIATE")
         if action == 'read':
-            return [dict(r) for r in db.execute("SELECT * FROM fix_board WHERE repo=?", (repo,))]
+            return [dict(r) for r in db.execute("""SELECT b.*,j.state AS job_state,j.started,m.login
+                FROM fix_board b LEFT JOIN jobs j ON j.id=b.job AND j.member=b.member
+                AND j.repo=b.repo AND j.number=b.number AND j.stage='fix'
+                LEFT JOIN members m ON m.id=j.member AND m.repo=b.repo AND m.revoked=0
+                WHERE b.repo=?""", (repo,))]
         n = data['number']
         args = (repo, n)
         if action == 'list':
@@ -29,6 +34,25 @@ def transact(db, repo, action, data):
         if not row or (row['phase'],row['requested'],row['member']) != (
                 data['phase'],data['requested'],data['member']):
             return False
+        if action == 'recover' and row['phase']=='taken':
+            import re
+            pr, sha = data['pr'], data['revision']
+            if (type(pr) is not int or not 0 < pr < 10**9 or not re.fullmatch('[0-9a-f]{40}',sha)
+                    or not row['hold_event'] or any(row[k]!=data[k] for k in ('job','hold_event','held_stamp'))):
+                return False
+            note = f'\nOwner recovery: verified Draft PR https://github.com/{repo}/pull/{pr} for #{n} at {sha}. Pending review.'
+            cursor=db.execute("""UPDATE jobs SET state='submitted',pr=?,revision=?,
+                    report=substr(coalesce(report,''),1,5700)||?
+                WHERE id=? AND repo=? AND number=? AND member=? AND started=? AND stage='fix'
+                AND state='quarantine' AND pr IS NULL AND revision IS NULL
+                AND EXISTS(SELECT 1 FROM members WHERE id=? AND repo=? AND login=?
+                    AND revoked=0 AND ','||stages||',' LIKE '%,fix,%')
+                AND NOT EXISTS(SELECT 1 FROM jobs WHERE repo=? AND (pr=? OR
+                    (stage='fix' AND number=? AND id<>? AND state!='cancelled')))
+                AND NOT EXISTS(SELECT 1 FROM team_exclusions WHERE repo=? AND number=?)""",
+                (pr,sha,note,row['job'],repo,n,row['member'],data['started'],row['member'],repo,
+                 data['login'],repo,pr,n,row['job'],repo,n))
+            return cursor.rowcount == 1
         if action == 'prepare' and row['phase']=='requested':
             m = db.execute("""SELECT login FROM members WHERE id=? AND repo=? AND revoked=0
                 AND expires>? AND credential IS NOT NULL AND ','||stages||',' LIKE '%,fix,%'""",
@@ -89,6 +113,65 @@ def event(n):
         raise RuntimeError('event history too long')
     changes=[r for r in rows if r['event'] in ('labeled','unlabeled') and r['label']['name']=='hold']
     return changes[-1] if changes else {}
+
+
+def candidate(row):
+    """Scan newest first. Partial or ambiguous results never release a job."""
+    n = row['number']
+    matches = []
+    for page in range(1, 6):
+        pulls = api(f'pulls?state=open&sort=created&direction=desc&per_page=30&page={page}')
+        if not isinstance(pulls, list):
+            return None
+        for p in pulls:
+            if re.search(rf'(?im)^\s*(?:fixes|closes|resolves) +#{n}\s*$',p.get('body') or ''):
+                matches.append(p)
+        if len(pulls)<30 or datetime.fromisoformat(pulls[-1]['created_at'].replace('Z','+00:00')).timestamp()<row['started']:
+            break
+    else:
+        return None
+    return matches[0] if len(matches)==1 else None
+
+
+def verify(row, p):
+    n, login = row['number'], row['login'].lower()
+    head, base = p['head'], p['base']
+    fork = head.get('repo')
+    return (p['state']=='open' and p['draft'] is True and p['user']['login'].lower()==login
+            and base['ref']=='main' and base['repo']['full_name'].lower()==REPO
+            and fork and fork['fork'] is True and fork['owner']['login'].lower()==login
+            and fork['full_name'].lower()==login+'/onebase'
+            and (head['ref']==f"pp-team/{n}-{row['job']}" or
+                 re.fullmatch(rf'fix/{n}(?:-[a-zA-Z0-9._-]+)?',head['ref']))
+            and re.fullmatch('[0-9a-f]{40}',head['sha'])
+            and datetime.fromisoformat(p['created_at'].replace('Z','+00:00')).timestamp()>=row['started']
+            and re.match(rf'(?i)^Fixes #{n}(?:\r?\n|$)',p.get('body') or ''))
+
+
+def recover(call, row):
+    n = row['number']
+    if (row['phase']!='taken' or row.get('job_state')!='quarantine'
+            or not re.fullmatch('[a-zA-Z0-9-]{1,39}',row.get('login') or '')):
+        return 'ineligible'
+    p = candidate(row)
+    if not p or not verify(row,p):
+        return 'no_unique_draft'
+    pr, sha = p['number'], p['head']['sha']
+    issue, ev = api(f'issues/{n}'), event(n)
+    if (issue['state']!='open' or issue['number']!=n or 'pull_request' in issue or issue['assignees']
+            or {v['name'] for v in issue['labels']}!={'bug','ready-fix','hold'}
+            or issue['updated_at']!=row['held_stamp'] or ev.get('id')!=row['hold_event']
+            or ev.get('event')!='labeled' or ev['actor']['login'].lower()!=REPO.split('/')[0]):
+        return 'hold_changed'
+    fork=gh(f"repos/{row['login']}/onebase")
+    if (fork['id']!=p['head']['repo']['id'] or fork['parent']['full_name'].lower()!=REPO
+            or gh(f"repos/{row['login']}/onebase/git/ref/heads/{p['head']['ref']}")['object']['sha']!=sha):
+        return 'fork_changed'
+    fresh=api(f'pulls/{pr}')
+    if (not verify(row,fresh) or fresh['number']!=pr or fresh['head']['sha']!=sha
+            or fresh['head']['ref']!=p['head']['ref'] or fresh['head']['repo']['id']!=fork['id']):
+        return 'draft_changed'
+    return 'submitted' if call('recover',dict(row,pr=pr,revision=sha)) else 'assignment_changed'
 
 
 def handle(call, row, allowed):
@@ -162,12 +245,21 @@ def main():
     if not re.fullmatch(r"[\w][\w.@-]*",args.host) or any(n<=0 for n in args.issues):
         parser.error('invalid host or issue')
     status=Path(__file__).with_suffix('.status.json')
-    retry=json.loads(status.read_text()).get('retry',{}) if status.exists() else {}
+    previous=json.loads(status.read_text()) if status.exists() else {}
+    retry=previous.get('retry',{})
+    recovery=previous.get('recovery',{})
     rows={r['number']:r for r in call('read',{})}
     errors={}
     for n in sorted(set(args.issues)|set(rows),key=lambda k:rows.get(k,{}).get('phase','open')=='open'):
         try:
-            if n in rows:
+            if n in rows and rows[n].get('job_state')=='quarantine' and rows[n]['phase']=='taken':
+                key=str(n)
+                last=recovery.get(key,{})
+                if last.get('job')!=rows[n]['job'] or time.time()>=last.get('next',0):
+                    entry=dict(job=rows[n]['job'],next=int(time.time())+300,result='retry')
+                    recovery[key]=entry
+                    entry['result']=recover(call,rows[n])
+            elif n in rows:
                 handle(call,rows[n],n in args.issues)
             elif time.time()>=retry.get(str(n),0):
                 item=eligible(n)
@@ -178,7 +270,7 @@ def main():
                     retry[str(n)]=int(time.time())+1800
         except Exception as e:
             errors[n]=type(e).__name__
-    result=dict(retry=retry,at=int(time.time()),errors=errors,board={r['number']:r['phase'] for r in call('read',{})})
+    result=dict(retry=retry,recovery=recovery,at=int(time.time()),errors=errors,board={r['number']:r['phase'] for r in call('read',{})})
     tmp=status.with_suffix('.tmp')
     tmp.write_text(json.dumps(result))
     tmp.replace(status)
