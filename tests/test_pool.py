@@ -18,6 +18,8 @@ def vector(n):
 
 
 @pytest.mark.parametrize("message, label", [
+    ("Required pipeline snapshot unavailable: refresh_blocked=checker_failed", "Сбой проверки очереди"),
+    ("Pool: waiting for available RAM", "Ожидание свободной ОЗУ"),
     ("Required pipeline snapshot unavailable: missing", "Нет свежего снимка"),
     ("Проверка окружения исполнителя не пройдена (exit 1)", "Проверка окружения"),
     ("GitHub API-бюджет ниже безопасного остатка", "Бюджет GitHub"),
@@ -35,6 +37,32 @@ def test_deferred_summary_omits_secrets_and_uses_later_deadline(message, label):
     assert "secret" not in summary
     task.next_run_at = None
     assert "00:10:00 UTC" in pool_worker.result_summary(task)
+
+
+def test_summary_distinguishes_integration_wait_from_empty():
+    from types import SimpleNamespace
+    from promptpilot.models import TaskStatus
+    task = SimpleNamespace(status=TaskStatus.COMPLETED, verdict="ПУСТО", result="ИТОГ: ПУСТО")
+    assert pool_worker.result_summary(task) == "ПУСТО"
+    task.result = "Pipeline preflight PromptPilot: single-flight owner is waiting for integration REVIEW\nprivate"
+    assert pool_worker.result_summary(task) == "MERGE ждёт интеграционного REVIEW"
+    task.status = TaskStatus.FAILED
+    task.error = "Execution timed out after 5400s private"
+    assert pool_worker.result_summary(task) == "Истекло время выполнения"
+
+
+def test_slow_ssh_heartbeat_only(monkeypatch):
+    from types import SimpleNamespace
+    client = pool_worker.Client(dict(url="http://127.0.0.1:8741", token="x", node="pc",
+                                     repository=REPO, ssh="test"))
+    calls = []
+    def run(cmd, **kwargs):
+        calls.append(kwargs["timeout"])
+        return SimpleNamespace(stdout=b'{"ok":true}')
+    monkeypatch.setattr(pool_worker.subprocess, "run", run)
+    for name in ("beat", "hello", "claim", "finish"):
+        assert client.call(name)["ok"]
+    assert calls == [25, 25, 16, 16]
 
 
 def offer(stage="fix", exact=True):

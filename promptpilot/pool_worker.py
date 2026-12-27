@@ -19,6 +19,12 @@ current = ContextVar("pool_attempt", default=None)
 
 def result_summary(task):
     """Report the local reason category only. Never forward raw stderr or task data."""
+    if task.status.value == "failed" and (task.error or "").startswith("Execution timed out after "):
+        return "Истекло время выполнения"
+    if (task.status.value == "completed" and task.verdict == "ПУСТО"
+            and (getattr(task, "result", None) or "").split("\n", 1)[0].rstrip() ==
+            "Pipeline preflight PromptPilot: single-flight owner is waiting for integration REVIEW"):
+        return "MERGE ждёт интеграционного REVIEW"
     if task.status.value not in {"pending", "rate_limited"}:
         return (task.verdict or "")[:160]
     error = task.error or ""
@@ -30,6 +36,10 @@ def result_summary(task):
         reason = "Бюджет GitHub API"
     elif error.startswith(("GitHub scan уже выполняется", "Required pipeline snapshot unavailable: refresh_blocked=scan_in_progress")):
         reason = "Идёт локальное сканирование GitHub"
+    elif error.startswith("Required pipeline snapshot unavailable: refresh_blocked=checker_failed"):
+        reason = "Сбой проверки очереди pipelinehealth"
+    elif error.startswith("Pool: waiting for available RAM"):
+        reason = "Ожидание свободной ОЗУ"
     elif error.startswith(("Required pipeline snapshot", "WIP: обновление снимка",
                            "WIP: свежий полный снимок", "WIP: нет полного снимка")):
         reason = "Нет свежего снимка очереди"
@@ -65,10 +75,13 @@ class Client:
         body = json.dumps(dict(params, node=config["node"], repository=config["repository"]))
         if self.ssh:
             envelope = {"action": action, "token": config["token"], "data": json.loads(body)}
+            # Allow a slow SSH startup within the 120s lease, without replaying claims.
+            timeout = 25 if action in ("beat", "hello") else 16
             result = subprocess.run(
                 ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
                  self.ssh, "python3 ~/.local/share/promptpilot-coordinator/pool.py exchange"],
-                input=json.dumps(envelope).encode() + b"\n", capture_output=True, timeout=16, check=True)
+                input=json.dumps(envelope).encode() + b"\n", capture_output=True, timeout=timeout, check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             return json.loads(result.stdout)
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
         try:
