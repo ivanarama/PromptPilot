@@ -120,7 +120,7 @@ class Panel:
             reason = type(exc).__name__
             if isinstance(exc, subprocess.TimeoutExpired):
                 reason = f"Тайм-аут {getattr(exc, 'operation', 'команды')} ({exc.timeout} с)"
-            elif isinstance(exc, worker.CommandFailed):
+            elif isinstance(exc, (worker.CommandFailed, worker.FixError)):
                 reason = worker.feedback({"reason": exc.reason})
             elif isinstance(exc, OSError):
                 # Never echo paths, URLs, tokens or raw subprocess messages into Telegram.

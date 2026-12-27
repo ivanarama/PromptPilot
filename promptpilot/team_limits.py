@@ -116,6 +116,10 @@ def quota_reason(policy, limits):
     return ""
 
 
+class WorkerBusy(SystemExit):
+    """The local budget lock is held by another invocation."""
+
+
 @contextmanager
 def single_worker(root):
     # One local budget for all invitations, even across concurrent processes.
@@ -129,7 +133,7 @@ def single_worker(root):
                 import fcntl
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise SystemExit("Another external worker is active") from None
+            raise WorkerBusy("Another external worker is active") from None
         yield
 
 

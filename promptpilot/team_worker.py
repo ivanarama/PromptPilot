@@ -151,12 +151,12 @@ def target(repo, n, stage):
                 and (not {"approved","plan-needed"} <= labels or "plan-in-review" in labels))):
         raise Outdated
     if stage == "fix":
-        require({"hold", "ready-fix"} <= labels and "in-work" not in labels)
+        fix_check({"hold", "ready-fix"} <= labels and "in-work" not in labels, "target")
         if repo == "ivanarama/onebase":
-            require(not obj.get("assignees") and not labels & {"plan-needed","plan-in-review"})
-            require(not api(f"repos/{repo}/git/matching-refs/heads/fix/{n}"))
+            fix_check(not obj.get("assignees") and not labels & {"plan-needed","plan-in-review"}, "target")
+            fix_check(not api(f"repos/{repo}/git/matching-refs/heads/fix/{n}"), "target")
         linked = api("search/issues", "-X", "GET", "-f", f"q=repo:{repo} is:pr is:open in:body #{n}")
-        require(linked["total_count"] == 0 and not linked.get("incomplete_results"))
+        fix_check(linked["total_count"] == 0 and not linked.get("incomplete_results"), "target")
     else:
         require("hold" not in labels)
     if review:
@@ -182,7 +182,7 @@ def cached_checkout(folder, url, base, cache):
         run([*git, "fetch", "--no-tags", "--depth=1", url, "+refs/heads/main:refs/heads/main"], timeout=600)
         if len(list((cache / "objects" / "pack").glob("*.pack"))) > 12:
             run([*git, "gc", "--prune=now"], timeout=600)
-    require(run([*git, "rev-parse", "refs/heads/main"]).strip() == base)
+    fix_check(run([*git, "rev-parse", "refs/heads/main"]).strip() == base, "cache")
     # file transport avoids hardlinks, alternates and sharing .git/config.
     run(["git", "clone", "--depth=1", "--single-branch", "--branch=main", "--no-tags",
          "--template=", cache.resolve().as_uri(), "."], folder, timeout=600)
@@ -219,7 +219,11 @@ def source_evidence(folder, text):
 def read_context(folder, repo, obj, stage, base):
     url = f"https://github.com/{repo}.git"
     cached_checkout(folder, url, base, Path.home()/".promptpilot-team"/"cache"/hashlib.sha256(url.encode()).hexdigest())
-    require(run(["git", "rev-parse", "HEAD"], folder).strip() == base)
+    checkout_ok = run(["git", "rev-parse", "HEAD"], folder).strip() == base
+    if stage == "fix":
+        fix_check(checkout_ok, "checkout")
+    else:
+        require(checkout_ok)
     if stage == "review":
         diff = run(["gh", "api", f"repos/{repo}/pulls/{obj['number']}", "-H", "Accept: application/vnd.github.diff"])
         require(len(diff) <= 120000)
@@ -267,53 +271,94 @@ def generate(folder, job, obj, diff, model, provider="codex"):
     cmd = ["codex", "exec", "--ephemeral", "--sandbox", "read-only", "--ignore-user-config",
            "--ignore-rules", "--output-last-message", str(output)]
     if model:
-        require(re.fullmatch("[a-zA-Z0-9_.-]{1,80}", model))
+        valid = re.fullmatch("[a-zA-Z0-9_.-]{1,80}", model)
+        if stage == "fix":
+            fix_check(valid, "model")
+        else:
+            require(valid)
         cmd.extend(["--model", model])
     run([*cmd, "-"], folder, stdin=prompt.encode(), timeout=3600, agent=True)
     return output.read_text(encoding="utf-8").strip()
 
 
+FIX_REASONS = {
+    "fork": "Нужен личный форк этого проекта под текущим аккаунтом GitHub",
+    "empty": "Codex не вернул исправление",
+    "stop": "Codex остановился без патча. Недостаточно данных или требуется решение",
+    "format": "Вместо патча diff --git получен другой формат ответа Codex",
+    "size": "Патч слишком большой (лимит 159999 символов)",
+    "files": "Недопустимый путь, расширение или число файлов в патче",
+    "test": "В патче OneBase отсутствует правка кода Go или регрессионный тест _test.go",
+    "mode": "В патче есть удаление или недопустимый режим файла",
+    "target": "Изменились условия резервирования задачи или обнаружены связанные изменения",
+    "cache": "Кэш main расходится с ожидаемой ревизией. Обновите данные проекта",
+    "checkout": "Не удалось подтвердить ревизию локальной копии",
+    "model": "Проверьте имя модели Codex",
+    "identity": "Сменился аккаунт GitHub перед отправкой ветки",
+    "changed": "Задача или main изменились до отправки ветки",
+    "pushed": "Ветка отправлена, но задача или main изменились. Нужна сверка с GitHub",
+    "draft": "GitHub не подтвердил параметры Draft PR. Не повторяйте публикацию до сверки",
+    "readback": "Draft PR создан, повторная проверка не прошла. Нужна сверка с GitHub",
+    "legacy": "Старая версия клиента не сохранила причину ошибки проверки FIX",
+}
+
+
+class FixError(ValueError):
+    def __init__(self, code):
+        super().__init__(FIX_REASONS[code])
+        self.reason = "fix:" + code
+
+
+def fix_check(condition, code):
+    if not condition:
+        raise FixError(code)
+
+
 def fork_name(repo, who):
-    require(who != repo.split("/")[0])
+    fix_check(who != repo.split("/")[0], "fork")
     fork = who + "/" + repo.split("/")[1]
     meta = api("repos/" + fork)
-    require(meta["fork"] and meta["parent"]["full_name"].lower() == repo
-            and meta["owner"]["login"].lower() == who and meta["full_name"].lower() == fork)
+    fix_check(meta["fork"] and meta["parent"]["full_name"].lower() == repo
+            and meta["owner"]["login"].lower() == who and meta["full_name"].lower() == fork, "fork")
     return fork
 
 
 def publish(folder, config, job, answer, base, obj, fence):
     repo, who, n = config["repo"], config["login"], job["number"]
-    require(answer.startswith("diff --git ") and len(answer) < 160000)
+    fix_check(answer, "empty")
+    fix_check(not re.match(r"^STOP\b", answer), "stop")
+    fix_check(answer.startswith("diff --git "), "format")
+    fix_check(len(answer) < 160000, "size")
     run(["git", "apply", "--cached", "--whitespace=error", "-"], folder, (answer + "\n").encode())
     files = run(["git", "diff", "--cached", "--name-only", "-z"], folder).strip("\0").split("\0")
-    require(0 < len(files) <= 20 and all(
+    fix_check(0 < len(files) <= 20 and all(
         re.fullmatch(r"(?:internal|cmd|docs|tests|pkg|examples)/[^\x00-\x1f\\:]+[.](?:go|md|ts|js|css|html|yaml|yml)", f)
         and all(not p.startswith(".") for p in f.split("/"))
-        and Path(f).name.lower() not in ("agents.md", "claude.md") for f in files))
+        and Path(f).name.lower() not in ("agents.md", "claude.md") for f in files), "files")
     if repo == "ivanarama/onebase":
-        require(any(f.endswith("_test.go") for f in files) and any(f.endswith(".go") and not f.endswith("_test.go") for f in files))
+        fix_check(any(f.endswith("_test.go") for f in files) and any(f.endswith(".go") and not f.endswith("_test.go") for f in files), "test")
     modes = run(["git", "diff", "--cached", "--raw", "--no-renames"], folder)
-    require(all(l.split()[1] == "100644" for l in modes.splitlines()))
+    fix_check(all(l.split()[1] == "100644" for l in modes.splitlines()), "mode")
     fork = fork_name(repo, who)
     branch = f"pp-team/{n}-{job['id']}"
     run(["git", "-c", "core.hooksPath=" + os.devnull, "commit", "-m", f"Proposed fix for #{n}",
          "-m", "Generated-with: Codex"], folder)
     revision = run(["git", "rev-parse", "HEAD"], folder).strip()
-    require(login() == who and target(repo, n, "fix")["updated_at"] == obj["updated_at"] and public_main(repo) == base)
+    fix_check(login() == who, "identity")
+    fix_check(target(repo, n, "fix")["updated_at"] == obj["updated_at"] and public_main(repo) == base, "changed")
     fence()
     run(["git", "push", f"https://github.com/{fork}.git", f"HEAD:refs/heads/{branch}",
          f"--force-with-lease=refs/heads/{branch}:"], folder)
-    require(target(repo, n, "fix")["updated_at"] == obj["updated_at"] and public_main(repo) == base)
+    fix_check(target(repo, n, "fix")["updated_at"] == obj["updated_at"] and public_main(repo) == base, "pushed")
     fence()
     body = f"Fixes #{n}\n\nAutomated proposal. Tests have not been run. Needs contributor verification before Ready."
     created = api(f"repos/{repo}/pulls", "-X", "POST", "-f", f"title=Proposed fix for #{n}",
                   "-f", f"head={who}:{branch}", "-f", "base=main", "-f", "body=" + body, "-F", "draft=true")
-    require(created["head"]["sha"] == revision and created["draft"] and created["user"]["login"].lower() == who)
+    fix_check(created["head"]["sha"] == revision and created["draft"] and created["user"]["login"].lower() == who, "draft")
     readback = api(f"repos/{repo}/pulls/{created['number']}")
-    require(readback["state"] == "open" and readback["draft"] and readback["head"]["sha"] == revision
+    fix_check(readback["state"] == "open" and readback["draft"] and readback["head"]["sha"] == revision
             and readback["head"]["repo"]["full_name"].lower() == fork
-            and readback["base"]["repo"]["full_name"].lower() == repo and readback["base"]["ref"] == "main")
+            and readback["base"]["repo"]["full_name"].lower() == repo and readback["base"]["ref"] == "main", "readback")
     return dict(pr=created["number"], revision=revision, report=body)
 
 def execute(config, job, model, drafts, fence):
@@ -331,9 +376,9 @@ def execute(config, job, model, drafts, fence):
         diff = read_context(folder, repo, obj, stage, base)
         fence()
         answer = generate(folder, job, obj, diff, model, config.get("_provider","codex"))
-        require(answer)
         if stage == "fix":
             return publish(folder, config, job, answer, base, obj, fence)
+        require(answer)
         current = target(repo, n, stage)
         require(current["updated_at"] == obj["updated_at"])
         if stage == "review":
@@ -387,6 +432,8 @@ def feedback(job):
     code = job.get("reason", "")
     if job.get("state") in ("accepted","rejected") and code in ("manual","stale","error","draft","disagree"):
         return "Решение владельца"
+    if code.startswith("fix:") and code[4:] in FIX_REASONS:
+        return FIX_REASONS[code[4:]]
     if code.startswith("command:"):
         _, operation, status, category = code.split(":")
         hint = {"rate":"признаки ограничения запросов", "auth":"проверьте вход",
@@ -506,7 +553,7 @@ def once(config, stages, model, drafts, charge=None):
             result = execute(config, job, model, drafts, fence)
         except Exception as exc:
             report = "Execution stopped: " + type(exc).__name__
-            if isinstance(exc, CommandFailed):
+            if isinstance(exc, (CommandFailed, FixError)):
                 report = "Execution stopped: " + exc.reason
             if isinstance(exc, subprocess.TimeoutExpired):
                 report += f" ({getattr(exc, 'operation', 'command')}, {exc.timeout}s)"
@@ -695,6 +742,14 @@ def main():
         try:
             state = team_limits.guarded(root, lambda charge: once(config, stages, args.model,
                                                                   args.publish_drafts, charge), args.provider, args.confirm_single)
+        except FixError as exc:
+            raise SystemExit(feedback({"reason": exc.reason})) from None
+        except team_limits.WorkerBusy:
+            if not args.auto or args.publish_drafts:
+                raise
+            print("Исполнитель занят. Авторежим повторит проверку через 30 секунд.", flush=True)
+            time.sleep(30)
+            continue
         except CommandFailed as exc:
             if not exc.retry_read or args.publish_drafts:
                 raise

@@ -511,3 +511,37 @@ def test_gh_recovers_before_repeating_job(monkeypatch):
     monkeypatch.setattr(worker,"run",get)
     monkeypatch.setattr(worker.time,"sleep",lambda _:None)
     assert worker.api("repos/a/b/issues/2688")=={"number":2688}
+
+
+@pytest.mark.parametrize("answer,reason", [("", "empty"), ("STOP private", "stop"), ("private", "format")])
+def test_fix_error_is_safe_in_history(broker, tmp_path, answer, reason):
+    token = join(broker, stages=["fix"])
+    offer(broker, stage="fix")
+    job = broker.call("claim", {"stages": ["fix"]}, bearer=token)
+    with pytest.raises(worker.FixError) as error:
+        worker.publish(tmp_path, dict(repo=REPO,login="helper"), job, answer, "", {}, None)
+    assert error.value.reason == "fix:" + reason
+    broker.call("fail", dict(lease=job["lease"],report="Execution stopped: " + error.value.reason), bearer=token)
+    row = broker.call("history", {"details": True}, bearer=token)["jobs"][0]
+    assert row["state"] == "quarantine"
+    assert row["reason"] == error.value.reason
+    assert worker.feedback(row) == worker.FIX_REASONS[reason]
+    assert "private" not in str(row)
+
+
+def test_auto_waits_for_manual_fix_without_claiming(tmp_path, monkeypatch):
+    profile = tmp_path / "test.json"
+    profile.write_text(json.dumps(dict(repo=REPO,login="helper",stages="review,fix")))
+    monkeypatch.setattr(worker.Path,"home",lambda: tmp_path)
+    monkeypatch.setattr(worker.sys,"argv",["team","--config",str(profile),"--auto"])
+    monkeypatch.setattr(worker,"login",lambda: "helper")
+    monkeypatch.setattr(worker.team_providers,"preflight",lambda *a: None)
+    waits = []
+    monkeypatch.setattr(worker.time,"sleep",waits.append)
+    def poll(*args):
+        if not waits:
+            raise worker.team_limits.WorkerBusy()
+        return "limit"
+    monkeypatch.setattr(worker.team_limits,"guarded",poll)
+    worker.main()
+    assert waits == [30]

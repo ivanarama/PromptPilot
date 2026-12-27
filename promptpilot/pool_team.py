@@ -164,6 +164,12 @@ class Team:
                             if report == "Execution stopped: RuntimeError":
                                 reason = "runtime"
                             reason = command_failure(report) or reason
+                        if job["stage"] == "fix" and not note:
+                            match = re.fullmatch(r"Execution stopped: (fix:[a-z]{2,16})",report or "")
+                            if match:
+                                reason = match[1]
+                            elif report == "Execution stopped: ValueError":
+                                reason = "fix:legacy"
                         item["reason"] = reason
                     items.append(item)
                 return dict(repo=m["repo"], reputation=reputation(db, who), stages=m["stages"], capacity=None if unlimited else m["capacity"],
