@@ -361,6 +361,12 @@ function overview(s){
    '<p><small>'+esc(n.repo)+' · '+(n.seen?Math.max(0,Math.floor((s.now-n.seen)/60))+' мин назад':'нет связи')+'</small></p>'+
    (f.merge_git==='unsupported'?'<p class="bad">MERGE недоступен · нужен Git 2.38+ с merge-tree --write-tree. Проверьте PP_GIT_BIN.</p>':'')+
    (f.merge_git==='config'?'<p class="bad">MERGE недоступен · проверьте файл конфигурации этапа.</p>':'')+
+   (f.ram_unknown?'<p class="bad">Нет данных ОЗУ · новые задания ждут</p>':'')+
+   (f.ram_total?'<p class="'+(f.ram_wait?'bad':'')+'">'+(f.cpu_pct!=null?'CPU '+f.cpu_pct+'% · ':'')+
+    'ОЗУ свободно '+(f.ram_mib/1024).toFixed(1)+' из '+(f.ram_total/1024).toFixed(1)+' ГиБ'+
+    (f.ram_wait?' · новые задания ждут '+(f.ram_resume/1024).toFixed(1)+' ГиБ':'')+'</p>':'')+
+   (f.cache_limit?'<p>Кэш Go · '+(f.cache_mib/1024).toFixed(1)+' / '+(f.cache_limit/1024).toFixed(1)+' ГиБ</p>':'')+
+   (f.quiet_min>=15?'<p class="bad">Дочерние процессы почти не используют CPU уже '+f.quiet_min+' мин · проверьте ожидание</p>':'')+
    (f.disk_floor?'<p class="'+(f.disk_mib<f.disk_floor?'bad':'')+'"><b>Диск · '+
     (f.disk_mib<0?'нет замера':(f.disk_mib/1024).toFixed(1)+' ГиБ свободно')+'</b>'+
     (f.disk_mib<f.disk_floor?' · FIX, REVIEW и MERGE ждут '+f.disk_floor/1024+' ГиБ':'')+'</p>':'')+
@@ -565,6 +571,7 @@ function activity(s,n,live){
  if(n.central_paused)return own?'Завершает '+own.stage.toUpperCase()+' · затем пауза':'Новые задачи приостановлены'
  if(!live)return 'Нет связи с исполнителем'
  if(own)return s.now-own.seen>s.stale?'Нет подтверждения выполнения':own.stage.toUpperCase()+(own.number?' #'+own.number:own.phase==='selecting'?' · выбор задачи':' · выполняется')
+ if(n.fleet?.ram_wait)return 'Новые задания ждут свободной памяти'
  if(n.fleet?.disk_mib<n.fleet?.disk_floor)return 'Недостаточно места или диск недоступен'
  if(n.outside)return 'Вне рабочего времени'
  if(n.state==='paused')return 'Локальная пауза'
@@ -597,6 +604,8 @@ function showResources(s){
  }
  for(const n of s.nodes){
   const f=n.fleet
+  if(s.now-n.seen<=s.stale&&f?.ram_wait)alerts.push(n.name+' · '+(f.ram_unknown?'нет замера ОЗУ':'мало свободной ОЗУ')+' · новые задания ждут')
+  if(s.now-n.seen<=s.stale&&f?.quiet_min>=15)alerts.push(n.name+' · проверьте дочерние процессы · '+f.quiet_min+' мин без заметной нагрузки')
   if(!f?.disk_floor||s.now-n.seen>s.stale||f.disk_mib>=f.disk_floor)continue
   alerts.push(n.name+' · '+(f.disk_mib<0?'диск недоступен':fmt(f.disk_mib*2**20)+' свободно')+
    ' · новые FIX, REVIEW и MERGE ждут '+f.disk_floor/1024+' ГиБ')

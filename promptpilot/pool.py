@@ -164,9 +164,17 @@ def fleet_info(raw, now):
                     and now-86400 <= at <= now+60 and now < reset <= now+int(key)*60+120):
                 limits[key] = sample
     disk = {}
+    for key in ("ram_mib", "ram_total", "ram_floor", "ram_resume", "cpu_pct",
+                "quiet_min", "cache_mib", "cache_limit"):
+        value = raw.get(key)
+        if type(value) is int and 0 <= value <= (100 if key == "cpu_pct" else 2**30):
+            disk[key] = value
+    for key in ("ram_wait", "ram_unknown"):
+        if raw.get(key) is True:
+            disk[key] = True
     free, floor = raw.get("disk_mib"), raw.get("disk_floor")
     if type(free) is int and -1 <= free < 2**50 and type(floor) is int and 0 < floor < 2**40:
-        disk = {"disk_mib": free, "disk_floor": floor}
+        disk.update(disk_mib=free, disk_floor=floor)
     if raw.get("merge_git") in ("ok", "unsupported", "config"):
         disk["merge_git"] = raw["merge_git"]
     usage = raw.get("tokens_day")

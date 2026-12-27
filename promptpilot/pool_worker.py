@@ -12,6 +12,7 @@ import threading
 import time
 
 from .pool import RESOURCES, STAGES, in_hours
+from . import pool_resources
 
 current = ContextVar("pool_attempt", default=None)
 
@@ -334,6 +335,10 @@ def announce(stop):
                     except Exception:
                         pass
                 info.update(disk)
+                info.update(pool_resources.snapshot(client.config, monitor=True))
+                if info.get("ram_wait"):
+                    ready.clear()
+                    watch = idle_login = None
                 if git_status:
                     info["merge_git"] = git_status
                 from .gh_meter import recent, window
@@ -365,6 +370,8 @@ def announce(stop):
                 for stage in reply["wake"]:
                     if stage in ready and not db.is_paused():
                         db.request_pipeline_series_wake(ready[stage])
+                if not any(row.get("next_status") == "running" for row in rows):
+                    pool_resources.maintain(client.config)
             except Exception as exc:
                 print(f"Pool heartbeat unavailable ({type(exc).__name__})", flush=True)
             stop.wait(30)
@@ -432,6 +439,9 @@ def acquire(task):
         return None, "unassigned project"
     _, profile, queue = match
     stage = queue["id"]
+    health = pool_resources.snapshot(client.config)
+    if health.get("ram_wait"):
+        return None, "waiting for available RAM" if not health.get("ram_unknown") else "RAM probe unavailable"
     if stage in HEAVY_STAGES:
         disk = disk_snapshot(getattr(task, "working_dir", None))
         if disk["disk_mib"] < disk["disk_floor"]:
