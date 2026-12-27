@@ -143,4 +143,23 @@ def test_waiting_for_ship_is_not_active_work():
     for stage in ("fix", "plan"):
         gate = queues[stage]["dispatch_gate"]["backpressure"]
         assert gate["max_active"] == 10
-        assert gate["active_fields"] == ["review_backlog", "merge_candidates"]
+        assert gate["active_fields"] == ["review_backlog"]
+
+
+def test_delivery_backlog_does_not_block_development():
+    from promptpilot.pipeline_insights import _backpressure_gate
+    from tools.install_onebase_release import ACTIVE_FIELDS
+    assert ACTIVE_FIELDS == ["review_backlog"]
+    delivery = [{"number": n, "head": "a"} for n in range(100, 133)]
+    gate = {"backpressure": {"max_active": 10, "active_fields": ACTIVE_FIELDS,
+                             "candidate_field": "plan_candidates", "allow_when_match": []}}
+    diag = {"review_backlog": [], "reviewed_waiting_ship": delivery,
+            "merge_candidates": delivery, "human_waiting": delivery,
+            "plan_candidates": [{"number": 42, "head": ""}]}
+    assert _backpressure_gate(gate, {"diagnostics": diag}) is None
+    diag["review_backlog"] = delivery[:9] + [delivery[0]]
+    assert _backpressure_gate(gate, {"diagnostics": diag}) is None
+    diag["review_backlog"].append(delivery[9])
+    assert _backpressure_gate(gate, {"diagnostics": diag})["action"] == "defer"
+    del diag["review_backlog"]
+    assert _backpressure_gate(gate, {"diagnostics": diag})["action"] == "defer"
