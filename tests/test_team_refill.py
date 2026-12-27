@@ -63,6 +63,7 @@ def test_demand_and_second_pass(tmp_path):
         db.execute("insert into assessments select id,'manual',42 from jobs")
         db.commit()
         assert team_second.select_job(db) is None
+        assert team_second.select_job(db,triage=True)["stage"]=="triage"
         db.execute("update jobs set stage='plan'")
         db.commit()
         job=team_second.select_job(db)
