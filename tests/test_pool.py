@@ -57,6 +57,8 @@ def test_slow_ssh_heartbeat_only(monkeypatch):
                                      repository=REPO, ssh="test"))
     calls = []
     def run(cmd, **kwargs):
+        if sys.platform == 'win32':
+            assert kwargs["creationflags"] & pool_worker.subprocess.NORMAL_PRIORITY_CLASS
         calls.append(kwargs["timeout"])
         return SimpleNamespace(stdout=b'{"ok":true}')
     monkeypatch.setattr(pool_worker.subprocess, "run", run)

@@ -18,7 +18,7 @@ def transact(db, repo, action, data):
     with db:
         db.execute("BEGIN IMMEDIATE")
         if action == 'read':
-            return [dict(r) for r in db.execute("""SELECT b.*,j.state AS job_state,j.started,m.login
+            return [dict(r) for r in db.execute("""SELECT b.*,j.state AS job_state,j.started,m.login,j.pr,j.revision
                 FROM fix_board b LEFT JOIN jobs j ON j.id=b.job AND j.member=b.member
                 AND j.repo=b.repo AND j.number=b.number AND j.stage='fix'
                 LEFT JOIN members m ON m.id=j.member AND m.repo=b.repo AND m.revoked=0
@@ -26,6 +26,10 @@ def transact(db, repo, action, data):
         n = data['number']
         args = (repo, n)
         if action == 'list':
+            if db.execute("""SELECT 1 FROM team_exclusions WHERE repo=? AND number=?
+                    UNION ALL SELECT 1 FROM jobs WHERE repo=? AND number=? AND stage='fix'
+                    AND state!='cancelled' LIMIT 1""", (*args,*args)).fetchone():
+                return False
             db.execute("""INSERT INTO fix_board(repo,number,title,stamp,valid) VALUES(?,?,?,?,?)
               ON CONFLICT(repo,number) DO UPDATE SET title=excluded.title,stamp=excluded.stamp,
               valid=excluded.valid WHERE phase='open'""", (*args,data['title'],data['stamp'],now+1800))
@@ -74,8 +78,9 @@ def transact(db, repo, action, data):
 
 
 def output(cmd, payload=None):
-    return json.loads(subprocess.check_output(cmd,input=payload,timeout=22,stderr=subprocess.PIPE,
-                      creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)))
+    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)|getattr(subprocess,'NORMAL_PRIORITY_CLASS',0)
+    return json.loads(subprocess.check_output(cmd,input=payload,timeout=50,stderr=subprocess.PIPE,
+                      creationflags=flags))
 
 
 def remote(host, action, data):
@@ -235,6 +240,16 @@ def handle(call, row, allowed):
         raise RuntimeError('manual hold check')
 
 
+def reserve_issues(rows, policy, retry, now):
+    reserve=policy.get('reserve',[])
+    target=policy.get('target',0)
+    if (type(target) is not int or not 0<=target<=10 or not isinstance(reserve,list)
+            or any(type(n) is not int or n<=0 for n in reserve)):
+        raise ValueError('invalid reserve')
+    ready=sum(r['phase']=='open' and r['valid']>now for r in rows.values())
+    return [n for n in dict.fromkeys(reserve) if n not in rows and now>=retry.get(str(n),0)][:max(0,target-ready)]
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host',required=True)
@@ -249,8 +264,12 @@ def main():
     retry=previous.get('retry',{})
     recovery=previous.get('recovery',{})
     rows={r['number']:r for r in call('read',{})}
+    path=Path(__file__).with_suffix('.policy.json')
+    policy=json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
+    allowed=set(args.issues)|set(policy.get('reserve',[]))
+    extra=reserve_issues(rows,policy,retry,time.time())
     errors={}
-    for n in sorted(set(args.issues)|set(rows),key=lambda k:rows.get(k,{}).get('phase','open')=='open'):
+    for n in sorted(set(args.issues)|set(rows)|set(extra),key=lambda k:rows.get(k,{}).get('phase','open')=='open'):
         try:
             if n in rows and rows[n].get('job_state')=='quarantine' and rows[n]['phase']=='taken':
                 key=str(n)
@@ -260,11 +279,10 @@ def main():
                     recovery[key]=entry
                     entry['result']=recover(call,rows[n])
             elif n in rows:
-                handle(call,rows[n],n in args.issues)
+                handle(call,rows[n],n in allowed)
             elif time.time()>=retry.get(str(n),0):
                 item=eligible(n)
-                if item:
-                    call('list',item)
+                if item and call('list',item):
                     retry.pop(str(n),None)
                 else:
                     retry[str(n)]=int(time.time())+1800

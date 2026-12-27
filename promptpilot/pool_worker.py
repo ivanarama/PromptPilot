@@ -81,7 +81,10 @@ class Client:
                 ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
                  self.ssh, "python3 ~/.local/share/promptpilot-coordinator/pool.py exchange"],
                 input=json.dumps(envelope).encode() + b"\n", capture_output=True, timeout=timeout, check=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                # Task Scheduler starts workers below normal. A short lease RPC
+                # should not be starved by unrelated builds on a busy desktop.
+                creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                               | getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0)))
             return json.loads(result.stdout)
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
         try:
