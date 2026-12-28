@@ -66,6 +66,20 @@ def test_fix_error_hold_requires_opt_in_and_fresh_measured_target(isolated_db, c
     assert not isolated_db.get_setting(holds.PREFIX + str(task.series_id))
 
 
+def test_ordinary_review_error_only_parks_measured_revision(isolated_db):
+    task = isolated_db.create_task(TaskCreate(prompt="review", recurrence="15m"))
+    queue = {"id": "review", "item_blockers": True, "item_error_holds": True}
+    data = snapshot()
+    item = {"number": 3028, "head": "b"*40, "stage": "review"}
+    data["diagnostics"] = {"review_candidates": [item, dict(item, number=33)]}
+    holds.prepare(task, queue, data)
+    isolated_db.mark_completed(task.id, "ИТОГ: НЕ СМОГ (#3028 — конфликт, нет CI)", verdict="НЕ СМОГ")
+    isolated_db.pause_pipeline_series_on_repeated_blocker(task.series_id, task.id)
+    assert holds.prepare(task, queue, data) == [3028]
+    item["head"] = "c"*40
+    assert holds.prepare(task, queue, data) == []
+
+
 def test_fix_error_hold_expires_and_run_now_can_retry(isolated_db, monkeypatch):
     task = isolated_db.create_task(TaskCreate(prompt="fix", recurrence="15m"))
     queue = {"id": "fix", "item_blockers": True, "item_error_holds": True}

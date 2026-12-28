@@ -40,6 +40,8 @@ def result_summary(task):
         reason = "Сбой проверки очереди pipelinehealth"
     elif error.startswith("Pool: waiting for available RAM"):
         reason = "Ожидание свободной ОЗУ"
+    elif error.startswith("Pool: workflow scope missing"):
+        reason = "MERGE ждёт права workflow в GitHub CLI"
     elif error.startswith(("Required pipeline snapshot", "WIP: обновление снимка",
                            "WIP: свежий полный снимок", "WIP: нет полного снимка")):
         reason = "Нет свежего снимка очереди"
@@ -444,6 +446,43 @@ def wait_for_local_scan(task, profile):
         time.sleep(min(3, remaining))
 
 
+def workflow_wait(task, repo):
+    """A previous diagnostic is only a hint. Confirm the refusal locally
+    before spending another provider turn on the same pending base sync."""
+    from . import db
+    if not getattr(task, "series_id", None) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        return False
+    with db._connect() as conn:
+        prev = conn.execute("""SELECT status,verdict,result FROM tasks
+            WHERE series_id=? AND id<? ORDER BY id DESC LIMIT 1""",
+            (task.series_id, task.id)).fetchone()
+    if not prev or prev["status"] != "completed" or prev["verdict"] != "НЕ СМОГ":
+        return False
+    details = db._pipeline_blocker_details(prev["verdict"], prev["result"])
+    reason = (details or {}).get("reason", "")
+    match = re.match(r"^#([1-9][0-9]{0,8})\b", reason)
+    if not match or not re.search(r"\bworkflow\b", reason, re.I) or not re.search(
+            r"\b403\b|oauth scope|отсутствует право|не хватает права", reason, re.I):
+        return False
+    number = int(match[1])
+    try:
+        raw = subprocess.check_output(
+            [os.environ.get("PP_GH_EXE") or "gh", "api", "--hostname", "github.com", "-i",
+             f"repos/{repo}/pulls/{number}"], stderr=subprocess.DEVNULL, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        headers, body = raw.replace(b"\r\n", b"\n").split(b"\n\n", 1)
+        scopes = re.findall(rb"(?im)^x-oauth-scopes:[ \t]*([^\n]+)$", headers)
+        if len(scopes) != 1 or b"repo" not in scopes[0].replace(b" ", b"").split(b","):
+            return False
+        pr = json.loads(body)
+        return (b"workflow" not in scopes[0].replace(b" ", b"").split(b",")
+                and pr["number"] == number and pr["state"] == "open" and not pr["draft"]
+                and pr["mergeable_state"] == "behind" and pr["base"]["ref"] == "main"
+                and {x["name"] for x in pr["labels"]} == {"ship", "reviewed"})
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return False
+
+
 def acquire(task):
     from . import pipeline_insights as pi
     from .config import DEFAULT_CLI, load_providers
@@ -485,6 +524,8 @@ def acquire(task):
     check = client.call("check", **params)
     if not check.get("ok"):
         return None, check.get("wait", "not admitted")
+    if stage == "merge" and workflow_wait(task, client.config["repository"]):
+        return None, "workflow scope missing"
     wait = wait_for_local_scan(task, profile)
     if wait:
         return None, wait

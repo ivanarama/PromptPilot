@@ -388,6 +388,16 @@ so a blocked rework cannot repeatedly occupy FIX or reopen ordinary intake.
 Other eligible reworks continue; no CI or mutation check is waived. The failed
 task and its diagnostics remain visible for operator repair.
 
+REVIEW can opt into the same behavior with both `item_blockers` and
+`item_error_holds`. Only ordinary review candidates measured by the checker
+qualify. Integration owners still require the full procedure.
+
+After a MERGE report identifies a workflow permission error, the pool worker
+checks the live PR and GitHub CLI scopes before requesting another agent.
+It defers MERGE only for an open, non-draft PR behind main with exactly
+`ship` and `reviewed` when the OAuth response shows `repo` without `workflow`.
+Other stages can continue. An inconclusive response leaves the normal checks in place.
+
 If another occurrence re-elects the same target, HEAD and stage while its hold
 is still live, the ordinary repeated-blocker guard decides whether to pause the
 series. Reprocessing the same occurrence does not extend the hold or trigger

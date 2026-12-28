@@ -67,6 +67,19 @@ def test_slow_ssh_heartbeat_only(monkeypatch):
     assert calls == [25, 25, 16, 16]
 
 
+def test_workflow_wait_requires_live_missing_scope(isolated_db, monkeypatch):
+    from types import SimpleNamespace
+    task = isolated_db.create_task(TaskCreate(prompt="merge", recurrence="15m"))
+    isolated_db.mark_completed(task.id, "ИТОГ: НЕ СМОГ (#2763 — отсутствует OAuth scope workflow)", verdict="НЕ СМОГ")
+    next_task = SimpleNamespace(id=task.id+1,series_id=task.series_id)
+    pr = dict(number=2763,state="open",draft=False,mergeable_state="behind",
+              base=dict(ref="main"),labels=[dict(name="ship"),dict(name="reviewed")])
+    for scopes, expected in [('repo', True), ('repo, workflow', False), ('', False)]:
+        raw = ("HTTP/2 200\r\nX-OAuth-Scopes: "+scopes+"\r\n\r\n"+json.dumps(pr)).encode()
+        monkeypatch.setattr(pool_worker.subprocess,"check_output",lambda *a,**kw: raw)
+        assert pool_worker.workflow_wait(next_task, REPO) is expected
+
+
 def offer(stage="fix", exact=True):
     return dict(attempt="123@now", model="demo", stage=stage, exact=exact,
                 cost=vector(10), remaining=vector(30), reserve=vector(5))
