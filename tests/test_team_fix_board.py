@@ -114,6 +114,58 @@ def test_unpublished_legacy_stop_releases_only_member(stopped,monkeypatch,case):
     assert after['job_state']==('cancelled' if case=='clear' else 'quarantine')
 
 
+@pytest.mark.parametrize('case',['late','owner_cancelled','other_job','expired','changed','no_pr','race','held'])
+def test_late_draft_requires_exact_released_stop(stopped,case):
+    team,call,row,replies=stopped
+    now=int(board.time.time())
+    with sqlite3.connect(team.path) as db:
+        db.execute("""UPDATE jobs SET state='cancelled',started=?,finished=?,report='Execution stopped: fix:stop'
+                      WHERE id=?""",(now-90000,now-(86500 if case=='expired' else 300),row['job']))
+    row=call('read')[0]
+    released={'owner_cancelled':None,'other_job':row['job']+1}.get(case,row['job'])
+    if case=='changed': replies['fresh']['head']['sha']='b'*40
+    if case=='held': row['hold_event']=555
+    if case=='no_pr': replies['pulls'].clear()
+    if case=='race':
+        with sqlite3.connect(team.path) as db:
+            db.execute("UPDATE jobs SET report='cancelled manually' WHERE id=?",(row['job'],))
+    result=board.recover(call,row,released_job=released)
+    after=call('read')[0]
+    assert after['phase']=='taken'
+    if case=='late':
+        assert result=='submitted'
+        assert (after['job_state'],after['pr'])==('submitted',90)
+        assert board.recover(call,row,released_job=released)=='assignment_changed'
+    else:
+        assert result!='submitted'
+        assert (after['job_state'],after['pr'])==('cancelled',None)
+
+
+def test_scheduler_tracks_only_its_own_releases(stopped,tmp_path,monkeypatch):
+    import json
+    import sys
+    team,call,row,replies=stopped
+    now=int(board.time.time())
+    with sqlite3.connect(team.path) as db:
+        db.execute("""UPDATE jobs SET started=?,finished=?,report='Execution stopped: fix:stop'
+                      WHERE id=?""",(now-450,now-300,row['job']))
+    clock=[now]
+    monkeypatch.setattr(board.time,'time',lambda:clock[0])
+    monkeypatch.setattr(board,'__file__',str(tmp_path/'board.py'))
+    monkeypatch.setattr(sys,'argv',['board','--host','local','--issues','12'])
+    monkeypatch.setattr(board,'remote',lambda host,action,data:call(action,data))
+    monkeypatch.setattr(board,'cancel_unpublished',lambda fn,r:
+                        'cancelled_unpublished' if fn('cancel_unpublished',r) else 'assignment_changed')
+    saved=replies['pulls'].pop()
+    for tick,expected in [(0,'cancelled_unpublished'),(301,'awaiting_draft'),(602,'submitted')]:
+        clock[0]=now+tick
+        if tick==602: replies['pulls'].append(saved)
+        assert not board.main()
+        entry=json.loads((tmp_path/'board.status.json').read_text())['recovery']['12']
+        assert entry['released_job']==row['job'] and entry['result']==expected
+    assert call('read')[0]['pr']==90
+
+
 def test_verified_recovery_is_single_and_does_not_accept(stopped):
     team,call,row,replies=stopped
     assert board.recover(call,row)=='submitted'

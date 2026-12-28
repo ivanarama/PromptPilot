@@ -53,9 +53,13 @@ def transact(db, repo, action, data):
                 AND NOT EXISTS(SELECT 1 FROM team_exclusions WHERE repo=? AND number=?)""",
                 (row['job'],repo,n,row['member'],data['started'],data['finished'],now-180,
                  data['login'],repo,n)).rowcount==1
-        if action == 'recover' and row['phase']=='taken':
+        if action in ('recover','recover_released') and row['phase']=='taken':
             import re
             pr, sha = data['pr'], data['revision']
+            released = action=='recover_released'
+            if released and (data.get('job_state')!='cancelled' or not data.get('legacy_stop')
+                             or not data.get('finished') or not now-86400<=data['finished']<=now-180):
+                return False
             if (type(pr) is not int or not 0 < pr < 10**9 or not re.fullmatch('[0-9a-f]{40}',sha)
                     or not row['hold_event'] or any(row[k]!=data[k] for k in ('job','hold_event','held_stamp'))):
                 return False
@@ -63,13 +67,15 @@ def transact(db, repo, action, data):
             cursor=db.execute("""UPDATE jobs SET state='submitted',pr=?,revision=?,
                     report=substr(coalesce(report,''),1,5700)||?
                 WHERE id=? AND repo=? AND number=? AND member=? AND started=? AND stage='fix'
-                AND state='quarantine' AND pr IS NULL AND revision IS NULL
+                AND state=? AND pr IS NULL AND revision IS NULL
+                AND (?=0 OR (finished=? AND report='Execution stopped: fix:stop'))
                 AND EXISTS(SELECT 1 FROM members WHERE id=? AND repo=? AND login=?
                     AND revoked=0 AND ','||stages||',' LIKE '%,fix,%')
                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE repo=? AND (pr=? OR
                     (stage='fix' AND number=? AND id<>? AND state!='cancelled')))
                 AND NOT EXISTS(SELECT 1 FROM team_exclusions WHERE repo=? AND number=?)""",
-                (pr,sha,note,row['job'],repo,n,row['member'],data['started'],row['member'],repo,
+                (pr,sha,note,row['job'],repo,n,row['member'],data['started'],
+                 'cancelled' if released else 'quarantine',int(released),data.get('finished'),row['member'],repo,
                  data['login'],repo,pr,n,row['job'],repo,n))
             return cursor.rowcount == 1
         if action == 'prepare' and row['phase']=='requested':
@@ -197,14 +203,21 @@ def cancel_unpublished(call, row):
     return 'cancelled_unpublished' if call('cancel_unpublished',row) else 'assignment_changed'
 
 
-def recover(call, row):
+def released_stop(row, released_job, now):
+    return bool(released_job and row.get('job')==released_job and row.get('job_state')=='cancelled'
+                and row.get('legacy_stop') and row.get('finished') and now-86400<=row['finished']<=now-180
+                and row.get('pr') is None and row.get('revision') is None)
+
+
+def recover(call, row, *, released_job=None):
     n = row['number']
-    if (row['phase']!='taken' or row.get('job_state')!='quarantine'
+    late=released_stop(row,released_job,time.time())
+    if (row['phase']!='taken' or (row.get('job_state')!='quarantine' and not late)
             or not re.fullmatch('[a-zA-Z0-9-]{1,39}',row.get('login') or '')):
         return 'ineligible'
     p = candidate(row)
     if p is False:
-        return cancel_unpublished(call,row)
+        return 'awaiting_draft' if late else cancel_unpublished(call,row)
     if not p or not verify(row,p):
         return 'no_unique_draft'
     pr, sha = p['number'], p['head']['sha']
@@ -222,7 +235,8 @@ def recover(call, row):
     if (not verify(row,fresh) or fresh['number']!=pr or fresh['head']['sha']!=sha
             or fresh['head']['ref']!=p['head']['ref'] or fresh['head']['repo']['id']!=fork['id']):
         return 'draft_changed'
-    return 'submitted' if call('recover',dict(row,pr=pr,revision=sha)) else 'assignment_changed'
+    action='recover_released' if late else 'recover'
+    return 'submitted' if call(action,dict(row,pr=pr,revision=sha)) else 'assignment_changed'
 
 
 def handle(call, row, allowed):
@@ -317,13 +331,20 @@ def main():
     errors={}
     for n in sorted(set(args.issues)|set(rows)|set(extra),key=lambda k:rows.get(k,{}).get('phase','open')=='open'):
         try:
-            if n in rows and rows[n].get('job_state')=='quarantine' and rows[n]['phase']=='taken':
-                key=str(n)
-                last=recovery.get(key,{})
+            key=str(n)
+            last=recovery.get(key,{})
+            released=last.get('released_job')
+            late=released_stop(rows.get(n,{}),released,time.time())
+            if n in rows and (rows[n].get('job_state')=='quarantine' or late) and rows[n]['phase']=='taken':
                 if last.get('job')!=rows[n]['job'] or time.time()>=last.get('next',0):
-                    entry=dict(job=rows[n]['job'],next=int(time.time())+300,result='retry')
+                    delay=1800 if late and time.time()-rows[n]['finished']>1800 else 300
+                    entry=dict(job=rows[n]['job'],next=int(time.time())+delay,result='retry')
+                    if late:
+                        entry['released_job']=released
                     recovery[key]=entry
-                    entry['result']=recover(call,rows[n])
+                    entry['result']=recover(call,rows[n],released_job=released)
+                    if entry['result']=='cancelled_unpublished':
+                        entry['released_job']=rows[n]['job']
             elif n in rows:
                 handle(call,rows[n],n in allowed)
             elif time.time()>=retry.get(str(n),0):
