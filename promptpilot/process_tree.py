@@ -215,6 +215,11 @@ class OwnedProcess:
         process = None
         try:
             flags = int(kwargs.pop("creationflags", 0)) | _CREATE_SUSPENDED
+            # Console-less workers can otherwise flash a console for cmd wrappers.
+            # Leave interactive launches and explicit console modes alone.
+            if (all(kwargs.get(stream) is not None for stream in ("stdin", "stdout", "stderr"))
+                    and not flags & (subprocess.CREATE_NEW_CONSOLE | subprocess.DETACHED_PROCESS)):
+                flags |= subprocess.CREATE_NO_WINDOW
             process = subprocess.Popen(args, creationflags=flags, **kwargs)
             _assign_windows_process(job, process.pid)
             _resume_windows_process(process.pid)
