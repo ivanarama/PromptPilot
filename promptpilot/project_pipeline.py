@@ -1888,6 +1888,28 @@ def parallel_content_candidates(config: dict, health: dict) -> list[dict]:
     return candidates
 
 
+def _legacy_review_conflict(gh, config, candidate, owner):
+    """Avoid launching the full third round on a known unpublishable revision."""
+    if (not os.environ.get("PP_POOL_CONFIG") or candidate.get("stage") != "review"
+            or candidate.get("number") == owner.get("number")
+            or config.get("review_completion_gate") != "target-v1"
+            or (config.get("fallback_handoff") == "target-v1"
+                and config.get("integration_only_handoff") is not True)
+            or type(candidate.get("review_depth")) is not int or candidate["review_depth"] < 2
+            or type(candidate.get("number")) is not int or candidate["number"] <= 0
+            or not re.fullmatch("[a-f0-9]{40}", str(candidate.get("head", "")))):
+        return None
+    number = candidate["number"]
+    pr = gh.json("api", f"repos/{config['repository']}/pulls/{number}")
+    if (pr["number"] == number and pr["state"] == "open" and pr["draft"] is False
+            and pr["head"]["sha"] == candidate["head"]
+            and pr["base"]["ref"] == config.get("base_branch", "main")
+            and pr.get("mergeable") is False and pr.get("mergeable_state") == "dirty"):
+        return {"action": "wait", "number": number,
+                "reason": f"REVIEW #{number} needs conflict resolution before another full audit"}
+    return None
+
+
 def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> dict:
     health = run_health(config, config_path=config_path)
     from .review_routing_policy import preflight as routing_preflight
@@ -1948,6 +1970,8 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
         if routing_policy["enabled"] and candidate.get("stage") == "review":
             return True
         fence = off_fence(gh, config, candidate["number"])
+        if fence is None:
+            fence = _legacy_review_conflict(gh, config, candidate, owner)
         if fence is None:
             return True
         if first_fence is None:

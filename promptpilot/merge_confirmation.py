@@ -22,6 +22,18 @@ class SourceChanged(pp.PipelineError):
     """A fresh election must rebind the published Source before sending."""
 
 
+def _needs_final_scan(latest, profile):
+    if pi._required_snapshot_state(latest, profile, "merge"):
+        return True
+    # Leave time for the second proof and independent scheduling gate. A
+    # nearly spent token cannot be renewed between them. Use the same single
+    # reserved scan as for an expired snapshot, never extend the token.
+    token = latest["cache"].get("token") or {}
+    issued = token.get("generated_at") if isinstance(token, dict) else None
+    return (type(issued) in (int, float)
+            and time.time() - issued >= pi._CACHE_TTL_SECONDS - 180)
+
+
 def execute(
     task,
     profile_id,
@@ -166,7 +178,7 @@ def execute(
         source_called = True
         native_fence()
         latest = pi.read_cached(profile_id, db.list_series())
-        if pi._required_snapshot_state(latest, profile, "merge"):
+        if _needs_final_scan(latest, profile):
             scan = pi._budget_policy_for_admission_priority(
                 pi._budget_policy_for_route(pi._with_shared_budget_floor(budget), "insights"),
                 task.priority,

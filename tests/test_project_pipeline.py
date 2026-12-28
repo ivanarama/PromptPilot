@@ -18,6 +18,33 @@ from promptpilot.models import TaskCreate
 HEAD = "a" * 40
 
 
+def test_pool_review_skips_dirty_third_round_but_never_restarts_unbound_fallback(monkeypatch):
+    from promptpilot import review_routing_policy
+    monkeypatch.setenv("PP_POOL_CONFIG", "pool.json")
+    first = dict(number=42, head=HEAD, stage="review", review_depth=2)
+    other = dict(first, number=43, review_depth=0)
+    health = dict(state="green", review_candidates=[first, other])
+    config = dict(repository="owner/repo", review_completion_gate="target-v1")
+    pr = dict(number=42, head=dict(sha=HEAD), base=dict(ref="main"),
+              state="open", draft=False, mergeable=False, mergeable_state="dirty")
+    gh = SimpleNamespace(json=lambda *args: pr)
+    monkeypatch.setattr(pp, "run_health", lambda *a, **kw: health)
+    monkeypatch.setattr(review_routing_policy, "off_fence", lambda *a: None)
+    monkeypatch.setattr(pp, "_dispatch_review", lambda g,c,item,*a,**kw:
+                        dict(action="audit",number=item["number"]))
+    assert pp.next_review(gh, config)["number"] == 43
+    monkeypatch.setattr(pp, "_dispatch_review", lambda *a, **kw: dict(action="fallback"))
+    assert pp.next_review(gh, config)["action"] == "wait"
+    config.update(fallback_handoff="target-v1", integration_only_handoff=True)
+    assert pp._legacy_review_conflict(gh,config,first,{})["number"] == 42
+    assert pp._legacy_review_conflict(gh,config,first,first) is None
+    pr["head"]["sha"] = "b"*40
+    assert pp._legacy_review_conflict(gh,config,first,{}) is None
+    pr["head"]["sha"] = HEAD
+    pr["mergeable"] = None
+    assert pp._legacy_review_conflict(gh,config,first,{}) is None
+
+
 def edge(cursor, kind, **values):
     return {"cursor": cursor, "node": {"__typename": kind, **values}}
 

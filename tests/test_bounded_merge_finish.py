@@ -220,7 +220,8 @@ def native_recovery(merge_dispatch, monkeypatch, capsys, tmp_path):
     return f, snapshot, project
 
 
-def test_long_preparation_refreshes_once_within_held_scan_lease(native_recovery, monkeypatch):
+@pytest.mark.parametrize("stale", [True, False])
+def test_long_preparation_refreshes_once_within_held_scan_lease(native_recovery, monkeypatch, stale):
     from promptpilot import merge_finish_proof, pipeline_source_refresh
     from tests.source_cost_fixtures import checker_receipt
 
@@ -247,7 +248,10 @@ def test_long_preparation_refreshes_once_within_held_scan_lease(native_recovery,
 
     def observed(gh, config, checkpoint, *, prepare_source, validate_attempt, **kwargs):
         seen.append(pi._scan_lease_context.lease.token)
-        snapshot["cache"]["stale"] = True
+        snapshot["cache"]["stale"] = stale
+        if not stale:
+            snapshot["cache"]["token"] = dict(profile_hash=pi._profile_fingerprint(f.profile),
+                                               epoch=0, revision=1, generated_at=time.time()-160)
         validate_attempt()
         prepare_source()
         assert len(seen) == 2 and seen[0] == seen[1]
