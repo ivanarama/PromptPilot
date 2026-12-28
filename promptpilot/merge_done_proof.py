@@ -656,10 +656,6 @@ def _history(gh, config, cp, pr, main, resolution):
     )
     info = pp.epoch(source, narrow.TRUSTED)
     pp.validate_epoch_safety(info, narrow.TRUSTED)
-    _need(
-        info["anchor_id"] == commits[old][0]["id"],
-        "source epoch was restarted or restored",
-    )
     proof = pp.proof(info, old, narrow.TRUSTED)
     _need(
         proof
@@ -683,6 +679,10 @@ def _history(gh, config, cp, pr, main, resolution):
         and (done is None or order[done["id"]] > order[saved["id"]]),
         "intent or receipt outside approved epoch",
     )
+    ids.extend(narrow._source_address_ids(
+        gh, number, nodes, old, info, proof, ship, saved["id"],
+        first_hop=previous == "none" and resolution is None,
+    ))
     if resolution is not None:
         ids.extend(
             _resolution_approvals(

@@ -187,6 +187,33 @@ def _comment_readback(gh, number, node, body):
     return value
 
 
+def _source_address_ids(gh, number, nodes, old, epoch, proof, ship, intent, *, first_hop):
+    """Address both the source commit and a trusted reset preceding its fresh review."""
+    commits = [n for n in nodes if n["__typename"] == "PullRequestCommit" and n["commit"]["oid"] == old]
+    _need(len(commits) == 1, "ambiguous source commit")
+    source_id = commits[0]["id"]
+    if source_id == epoch["anchor_id"]:
+        return []
+    order = {n["id"]: i for i, n in enumerate(nodes)}
+    reset = nodes[order[epoch["anchor_id"]]]
+    _need(
+        first_hop and reset["__typename"] == "IssueComment"
+        and reset["author"]["login"] == TRUSTED and reset["lastEditedAt"] is None
+        and pp.has_review_again(reset["body"]) and pp.comment_id(reset)
+        and order[source_id] < order[reset["id"]] < order[proof["review_node"]]
+        < order[proof["claim_node"]] < order[proof["completion_node"]] < order[ship] < order[intent],
+        "source review reset is not followed by a fresh reviewed and shipped transaction",
+    )
+    # A reset cannot conceal a force push, branch restore, delete, or another handoff.
+    before = nodes[order[source_id] + 1:order[reset["id"]]]
+    pp.validate_epoch_safety({"edges": [{"node": n} for n in before]}, TRUSTED)
+    for n in nodes[:order[reset["id"]] + 1]:
+        if n["__typename"] == "IssueComment":
+            _need("pp:base-sync-" not in n["body"], "prior sync protocol before review reset")
+    _comment_readback(gh, number, reset, reset["body"])
+    return [source_id]
+
+
 def _history(gh, config, checkpoint):
     number, old, base, head, intent = (checkpoint[k] for k in ("number", "from", "base", "to", "intent"))
     snap = pp.stable_timeline(gh, config, number)
@@ -257,13 +284,12 @@ def _history(gh, config, checkpoint):
         ship,
         saved["id"],
     ]
-    by_id = {n["id"]: n for n in nodes}
     order = [n["id"] for n in nodes]
     _need(
-        by_id[ids[0]]["__typename"] == "PullRequestCommit"
-        and order.index(saved["id"]) > max(order.index(ship), order.index(proof["completion_node"])),
+        order.index(saved["id"]) > max(order.index(ship), order.index(proof["completion_node"])),
         "intent outside reviewed epoch",
     )
+    ids.extend(_source_address_ids(gh, number, nodes, old, epoch, proof, ship, saved["id"], first_hop=True))
     if dones:
         done = dones[0]
         _need(
