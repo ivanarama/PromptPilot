@@ -22,7 +22,34 @@ def sample(db):
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fix_board'").fetchone():
             board=db.execute('''SELECT b.number,b.phase,b.claim_by,j.state FROM fix_board b
                 LEFT JOIN jobs j ON j.id=b.job WHERE b.repo=? AND (b.phase!='open' OR b.valid>?)''',(repo,now)).fetchall()
-        return dict(captured=now,fix_board=board,ready=ready,running=running,requests=checks)
+        deadline=db.execute("""SELECT min(created)+300 FROM jobs WHERE repo=? AND stage='review'
+            AND automatic=1 AND state='queued'""",(repo,)).fetchone()[0]
+        return dict(captured=now,fix_board=board,ready=ready,running=running,requests=checks,
+                    review_due=not deadline or deadline<=now+165)
+
+
+def wake(state, host):
+    empty={stage for d in state['requests'] if d['age']<150 and d['last']=='empty'
+           and not d['eligible'] for stage in d['requested']}
+    def start(task):
+        return subprocess.run(['schtasks.exe','/run','/tn','PromptPilot-Team-'+task],
+            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),timeout=10,capture_output=True).returncode
+    if 'fix' in empty and not any(row[1]=='open' for row in state['fix_board']):
+        state['board_wake']=start('FixBoard')
+    if not (root/'enable-prechecks').is_file():
+        return
+    log=root/'refill.log'
+    if 'triage' in empty and (not log.exists() or time.time()-log.stat().st_mtime>75):
+        state['refill']=start('Buffer')
+    if state['review_due'] or 'review' in empty:
+        try:
+            from team_refill import renew_reviews
+            from team_accept import github
+            state['renewed']=renew_reviews(host,github)
+        except Exception as exc:
+            state['renew_error']=type(exc).__name__
+
+
 if __name__=='__main__':
     import argparse,re
     parser=argparse.ArgumentParser()
@@ -33,9 +60,8 @@ if __name__=='__main__':
     src='import sqlite3,time,json\n'+inspect.getsource(sample)+"\nprint(json.dumps(sample(sqlite3.connect('file:/var/lib/promptpilot-team/team.sqlite?mode=ro',uri=True))))"
     try:
         state=json.loads(subprocess.check_output(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=7',args.host,'python3 -B -'],input=src.encode(),creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),timeout=18))
-        if args.wake_windows_buffer and any(d['age']<150 and d['last']=='empty' and not d['eligible'] and 'triage' in d['requested'] for d in state['requests']):
-            if (root/'enable-prechecks').is_file() and (not (root/'refill.log').exists() or time.time()-(root/'refill.log').stat().st_mtime>75):
-                state['refill']=subprocess.run(['schtasks.exe','/run','/tn','PromptPilot-Team-Buffer'],creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),timeout=10,capture_output=True).returncode
+        if args.wake_windows_buffer:
+            wake(state,args.host)
     except Exception as ex:
         state=dict(captured=int(time.time()),error=type(ex).__name__)
     tmp=root/'demand.tmp'

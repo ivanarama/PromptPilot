@@ -74,6 +74,62 @@ def has_source(item, comments):
     return any(re.search(r"\b(?:internal|cmd)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.(?:go|js):[1-9]\d{0,5}\b", t) for t in texts)
 
 
+def review_buffer(db, checked=None):
+    """A catalog nominates PRs. Only a fresh public GitHub read renews an offer."""
+    repo = 'ivanarama/onebase'
+    now = int(time.time())
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM feeds WHERE repo=? AND stage='review'", (repo,)).fetchone():
+            return []
+        row = db.execute("SELECT captured,entries FROM catalog WHERE repo=?", (repo,)).fetchone()
+        if not row or not now-21600 < row[0] <= now:
+            return []
+        candidates = json.loads(row[1]).get('review') or []
+        result = []
+        for n in candidates:
+            if type(n) is not int or not 0 < n < 10**9:
+                continue
+            if db.execute("""SELECT 1 FROM team_exclusions WHERE repo=? AND number=?
+                UNION ALL SELECT 1 FROM jobs WHERE repo=? AND number=? AND state!='cancelled'
+                AND NOT(stage='review' AND automatic=1 AND state='queued' AND member IS NULL AND created<=?)
+                UNION ALL SELECT 1 FROM jobs WHERE repo=? AND number=? AND member IS NOT NULL
+                AND state='cancelled' AND finished>?""",(repo,n,repo,n,now-135,repo,n,now-86400)).fetchone():
+                continue
+            if checked is None:
+                result.append(n)
+            elif n in checked[1] and now-90 < checked[0] <= now:
+                updated = db.execute("""UPDATE jobs SET created=? WHERE repo=? AND number=? AND stage='review'
+                    AND state='queued' AND automatic=1 AND member IS NULL""",(checked[0],repo,n)).rowcount
+                if not updated:
+                    db.execute("""INSERT INTO jobs(repo,stage,number,state,created,automatic)
+                        VALUES(?,'review',?,'queued',?,1)""",(repo,n,checked[0]))
+                result.append(n)
+        return result[:12]
+
+
+def renew_reviews(host, github):
+    def send(checked=None):
+        code = ("import sqlite3,time,json\n" + inspect.getsource(review_buffer) +
+                "\ndb=sqlite3.connect('file:/var/lib/promptpilot-team/team.sqlite?mode=rw',uri=True)\n"
+                "db.execute(\"ATTACH DATABASE 'file:/home/orangepi/.promptpilot-pool/pool.sqlite?mode=ro' AS pool\")\n"
+                "print(json.dumps(review_buffer(db,"+repr(checked)+")))\n")
+        return json.loads(subprocess.check_output(
+            ["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8",host,"python3 -B -"],
+            input=code.encode(),timeout=20,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)))
+    wanted = send()
+    if not wanted:
+        return []
+    stamp = int(time.time())
+    pulls = github("repos/"+REPO+"/pulls?state=open&per_page=100")
+    verified = [p['number'] for p in pulls if p['number'] in wanted and p['state']=='open'
+                and p['draft'] is False and p['base']['ref']=='main'
+                and p['base']['repo']['full_name']==REPO and p['base']['repo']['private'] is False
+                and p['head']['repo'] and p['head']['repo']['full_name']==REPO
+                and p['user']['login']==REPO.split('/')[0] and p['labels']==[]]
+    return send((stamp,verified)) if verified else []
+
+
 def refill(host, github):
     def send(candidates=None):
         code=("import sqlite3,time,json\n"+inspect.getsource(manage)+

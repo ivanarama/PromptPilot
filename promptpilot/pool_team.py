@@ -105,6 +105,33 @@ def command_failure(report):
     return match[1] if match else ""
 
 
+def supply(db, now):
+    """Owner-only counts. Poll gaps are not evidence that a person was waiting."""
+    rows = {}
+    for (repo,) in db.execute("SELECT DISTINCT repo FROM members WHERE revoked=0 AND expires>?", (now,)):
+        ready = dict(db.execute("""SELECT stage,count(*) FROM jobs j WHERE repo=? AND state='queued'
+            AND (automatic=0 OR created>?) AND NOT EXISTS (SELECT 1 FROM team_exclusions x
+            WHERE x.repo=j.repo AND x.stage=j.stage AND x.number=j.number) GROUP BY stage""",(repo,now-300)))
+        ready["fix"] = db.execute("""SELECT count(*) FROM fix_board b WHERE repo=? AND phase='open'
+            AND valid>? AND NOT EXISTS (SELECT 1 FROM team_exclusions WHERE repo=b.repo AND number=b.number)
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE repo=b.repo AND number=b.number
+              AND (state IN ('running','quarantine','queued') OR (stage='fix' AND state!='cancelled')))""",
+            (repo,now)).fetchone()[0]
+        waits = []
+        blocked = 0
+        for requested,checked,since,attempts,result,busy in db.execute("""SELECT d.requested,d.checked,
+            d.waiting_since,d.attempts,d.result,EXISTS(SELECT 1 FROM jobs WHERE member=m.id
+            AND state IN ('running','quarantine')) FROM members m JOIN team_demand d ON m.id=d.member
+            WHERE m.repo=? AND m.revoked=0 AND m.expires>? AND d.checked>?""", (repo,now,now-150)):
+            if busy:
+                blocked += int(result == 'unresolved')
+            elif result == 'empty' and since and attempts >= 2 and not any(
+                    ready.get(k) for k in requested.split(',')):
+                waits.append(max(0,checked-since))
+        rows[repo] = dict(ready=ready,waiting=len(waits),longest=max(waits,default=0),blocked=blocked)
+    return rows
+
+
 class Team:
     def __init__(self, path, *, public_repo=None, public_unlimited=False, advisory=False):
         if public_repo is not None:
@@ -360,6 +387,7 @@ class Team:
                 (SELECT count(*) FROM jobs WHERE member=m.id AND state='rejected') AS rejected,
                 (SELECT coalesce(sum(finished-started),0) FROM jobs WHERE member=m.id
                     AND state='accepted') AS seconds FROM members m ORDER BY id DESC""")],
+                supply=supply(db,now),
                 feeds=[dict(r) for r in db.execute("SELECT * FROM feeds")],
                 jobs=[dict(r) for r in db.execute("""SELECT id,repo,stage,number,state,member,started,finished,
                     (SELECT reason FROM assessments WHERE job=jobs.id) AS assessment,

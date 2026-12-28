@@ -4,6 +4,55 @@ from promptpilot import pool_team, team_worker
 from tools import team_refill as mod
 
 
+def test_wake_review_without_blocking_on_triage(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from tools import team_watch
+    monkeypatch.setattr(team_watch,'root',tmp_path)
+    monkeypatch.setitem(sys.modules,'team_refill',mod)
+    monkeypatch.setitem(sys.modules,'team_accept',SimpleNamespace(github=None))
+    monkeypatch.setattr(mod,'renew_reviews',lambda host, gh: [123])
+    state=dict(review_due=True,requests=[])
+    team_watch.wake(state,'host')
+    assert 'renewed' not in state
+    (tmp_path/'enable-prechecks').touch()
+    team_watch.wake(state,'host')
+    assert state['renewed']==[123]
+    state=dict(review_due=False,requests=[dict(age=5,last='empty',eligible=0,requested=['review'])])
+    team_watch.wake(state,'host')
+    assert state['renewed']==[123]
+
+
+def test_review_reserve_and_waits(tmp_path, monkeypatch):
+    import json
+    b = pool_team.Team(tmp_path/'db')
+    repo = mod.REPO
+    inv=b.call('invite',dict(repo=repo,login='helper',stages=['review'],capacity=4))
+    key=b.call('join',dict(login='helper'),bearer=inv['invitation'])['token']
+    b.call('feed',dict(repo=repo,stage='review',enabled=True))
+    now=int(mod.time.time())
+    with sqlite3.connect(b.path) as db:
+        db.execute('CREATE TABLE catalog(repo, captured, entries)')
+        db.execute('INSERT INTO catalog VALUES(?,?,?)',(repo,now-500,json.dumps(dict(review=[5,6,-7]))))
+        db.execute('INSERT INTO team_exclusions VALUES(?,?,?,?)',(repo,'review',6,'hold'))
+        db.commit()
+        assert mod.review_buffer(db)==[5]
+        assert not mod.review_buffer(db,(now-150,[5]))
+        for offset in [0,60]:
+            monkeypatch.setattr(mod.time,'time',lambda: now+offset)
+            assert b.call('claim',dict(stages=['review']),bearer=key)['wait']=='empty'
+        status=lambda: b.call('status',{})['supply'][repo]
+        assert status()['longest']==60 and status()['waiting']==1
+        assert mod.review_buffer(db,(now,[5,6]))==[5]
+        assert status()['waiting']==0 and status()['ready']['review']==1
+        assert not mod.review_buffer(db,(now,[5]))
+        monkeypatch.setattr(mod.time,'time',lambda: now+170)
+        assert mod.review_buffer(db,(now+170,[5]))==[5]
+        assert b.call('claim',dict(stages=['review']),bearer=key)['number']==5
+        assert not mod.review_buffer(db,(now+170,[5]))
+        assert db.execute('select count(*) from jobs').fetchone()[0]==1
+
+
 def test_managed_triage(tmp_path):
     b=pool_team.Team(tmp_path/"db")
     repo=mod.REPO

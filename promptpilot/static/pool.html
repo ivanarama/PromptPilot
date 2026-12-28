@@ -202,6 +202,7 @@ body.sharing #workFeed{display:block!important}
 <p hidden id="tsecret">Передайте ссылку участнику. Она действует 24 часа до подтверждения. Для доступа нужно подтвердить код устройства.<br>
 <input id="tcode" type="text" style="width:65%" readonly autocomplete="off" aria-label="Ссылка приглашения">
 <button id="tcopy">Копировать</button> <button class="subtle" id="tclear">Скрыть</button></p></details>
+<p id="tsupply" hidden></p>
 <div id="tmembers"></div>
 <details><summary>Выдача заданий</summary><p>Автоматически отправлять номера из свежей общей очереди для независимого анализа. Управляется отдельно от внутренних очередей.</p><div id="tfeeds"></div>
 <select id="tstage" aria-label="Тип задания"></select> <input id="tnum" type="number" min="1" placeholder="Номер" aria-label="Номер PR или issue">
@@ -498,6 +499,12 @@ async function teamView(s,time){
  if(repos.includes(prev))$('trepo').value=prev
  else $('trepo').value=repos.find(r=>!r.startsWith('example/'))||repos[0]||''
  const repo=$('trepo').value
+ const supply=t.supply?.[repo], summary=$('tsupply')
+ summary.hidden=!supply
+ summary.textContent=supply?'Свободно · '+['review','plan','triage','fix'].map(k=>k.toUpperCase()+' '+(supply.ready[k]||0)).join(' · ')+
+   ' | Ждут работы · '+supply.waiting+(supply.waiting?' · до '+Math.ceil(supply.longest/60)+' мин':'')+
+   ' | Заблокировано · '+supply.blocked:''
+ summary.title='Учитываются повторные запросы пустой очереди за последние 150 секунд. Время измеряется между запросами. FIX выбирается отдельно.'
  const act=async(a,d)=>{try{await ask('team-'+a,d);await update()}catch(e){$('error').textContent=e.message}}
  $('trepo').onchange=()=>{$('tclear').click();$('treport').textContent='';update()}
  $('tclear').onclick=()=>{$('tcode').value='';$('tsecret').hidden=true}
