@@ -87,6 +87,22 @@ def test_sync_requires_divergence_against_live_main(monkeypatch):
     assert not delivery.sync_required(pr,'main','head')
 
 
+@pytest.mark.skipif(delivery.os.name!='nt',reason='Windows owner timer')
+def test_windows_audit_waits_for_pool_resume_threshold(monkeypatch):
+    import ctypes
+    def probe(ptr):
+        status=ptr._obj
+        assert status.length==64
+        status.total=16*1024**3
+        status.free=2500*1024**2
+        return 1
+    monkeypatch.setattr(ctypes.windll.kernel32,'GlobalMemoryStatusEx',probe)
+    assert delivery.audit_memory(False)
+    assert not delivery.audit_memory(True)
+    monkeypatch.setattr(ctypes.windll.kernel32,'GlobalMemoryStatusEx',lambda _:0)
+    assert not delivery.audit_memory(False)
+
+
 def test_delayed_ci_bounds_new_syncs_but_not_permanently():
     jobs={1:dict(job=10),2:dict(job=20)}
     saved={'1-old':dict(job=10,sync_requested=1000),'2-old':dict(job=20,sync_requested=2000)}

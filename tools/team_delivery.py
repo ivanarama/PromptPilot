@@ -20,6 +20,27 @@ ROOT=Path(__file__).resolve().parent
 REQUIRED={'build','lint','postgres-integration','vuln','smoke','e2e','test-windows','launcher-webview-build'}
 
 
+def audit_memory(held):
+    """Apply the pool thresholds before launching a separate Codex process on Windows."""
+    if os.name!='nt':
+        return True
+    import ctypes
+    from ctypes import wintypes
+    if __package__:
+        from promptpilot.pool_resources import pressure
+    else:
+        from pool_resources import pressure
+    class Memory(ctypes.Structure):
+        _fields_=[('length',wintypes.DWORD),('load',wintypes.DWORD),
+                  ('total',ctypes.c_ulonglong),('free',ctypes.c_ulonglong),
+                  ('other',ctypes.c_ulonglong*5)]
+    mem=Memory()
+    mem.length=ctypes.sizeof(mem)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+        return False
+    return not pressure(mem.free//1048576,mem.total//1048576,held)[0]
+
+
 def green(data,sha):
     rows=data['check_runs']
     valid=[r for r in rows if r['name'] in REQUIRED]
@@ -152,6 +173,8 @@ def operate(row,trusted,call,read,save,entry,apply):
     if not behind:
         if not entry.get('audit'):
             check(not entry.get('audit_started'),'audit interrupted')
+            if not audit_memory(entry.get('state')=='memory_wait'):
+                return 'memory_wait'
             entry['audit_started']=int(time.time())
             save()
             answer=verdict(dict(issue=issue['body'],description=pr['body'],
@@ -249,7 +272,7 @@ def main():
             state=operate(row,trusted,call,lambda:rows().get(n),save,entry,args.apply)
         except Exception as exc:
             state=str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
-        delay=120 if state in ('sync_requested','verify_previous_request') else 1800
+        delay=120 if state in ('sync_requested','verify_previous_request','memory_wait') else 1800
         entry.update(state=state,at=now,next=now+delay)
         save()
         if args.apply and phase(n) in ('audit','sync') and state in {
