@@ -32,6 +32,19 @@ def test_allow_only_bound_run(monkeypatch):
     monkeypatch.setattr(ci.board,'event',lambda n:dict(id=7,event='labeled',actor=dict(login='ivanarama')))
     monkeypatch.setattr(ci.board,'gh',lambda url:dict(type='file',sha=ci.WORKFLOW_BLOB))
     assert ci.inspect(row,trusted,lambda:row)=='eligible'
+    for where in ('/alice/','ref=main','ref='+base['sha']):
+        monkeypatch.setattr(ci.board,'gh',lambda url:dict(type='file',
+            sha=ci.PREVIOUS_FORK_BLOB if where in url else ci.WORKFLOW_BLOB))
+        if where=='/alice/':
+            assert ci.inspect(row,trusted,lambda:row)=='eligible'
+        else:
+            with pytest.raises(ValueError,match='workflow changed'):
+                ci.inspect(row,trusted,lambda:row,True)
+    monkeypatch.setattr(ci.board,'gh',lambda url:dict(type='file',
+        sha='c'*40 if '/alice/' in url else ci.WORKFLOW_BLOB))
+    with pytest.raises(ValueError,match='workflow changed'):
+        ci.inspect(row,trusted,lambda:row,True)
+    monkeypatch.setattr(ci.board,'gh',lambda url:dict(type='file',sha=ci.WORKFLOW_BLOB))
     for obj,key,val in [(run,'event','pull_request_target'),(run,'actor',dict(id=3)),(run,'head_sha','d'*40),
                         (pr,'draft',False),(pr,'labels',[{}]),(files[0],'filename','.github/workflows/ci.yml'),
                         (files[0],'patch','+import "os/exec"'),(run,'pull_requests',[dict(number=2)])]:

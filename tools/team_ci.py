@@ -13,7 +13,10 @@ else:
 
 WORKFLOW = '.github/workflows/ci.yml'
 WORKFLOW_ID = 265454103
-WORKFLOW_BLOB = '71b450d9f2735c0b3b5ebd003abd04f010f80fad'
+WORKFLOW_BLOB = 'bc23f28b22e43d3ab1ae8843ed61807be5468c96'
+# Before #2763 the same read-only CI ran without a separate pipelinehealth
+# shard. Only the contributor's fork can lag, never main or the live PR base.
+PREVIOUS_FORK_BLOB = '71b450d9f2735c0b3b5ebd003abd04f010f80fad'
 BASE_ID = 1219160058
 PATH = re.compile(r'internal/(?:query|dsl/interpreter|widget|ui|cli)/[a-zA-Z0-9_]+\.go|internal/i18n/locales/(?:ru|en)\.json')
 
@@ -72,7 +75,8 @@ def inspect(row, trusted, reread, apply=False):
     for repo, ref in [(board.REPO,'main'),(board.REPO,pr['base']['sha']),
                       (row['login']+'/onebase',sha)]:
         obj=board.gh(f'repos/{repo}/contents/{WORKFLOW}?ref={ref}')
-        check(obj['type']=='file' and obj['sha']==WORKFLOW_BLOB, 'workflow changed')
+        allowed=(WORKFLOW_BLOB,) if repo==board.REPO else (WORKFLOW_BLOB,PREVIOUS_FORK_BLOB)
+        check(obj['type']=='file' and obj['sha'] in allowed, 'workflow changed')
     issue=board.api(f"issues/{row['number']}")
     ev=board.event(row['number'])
     check(issue['state']=='open' and {l['name'] for l in issue['labels']}=={'bug','ready-fix','hold'}
