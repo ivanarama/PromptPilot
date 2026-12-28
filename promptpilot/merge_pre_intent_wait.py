@@ -61,7 +61,8 @@ def observe(conn, task, lease, gate, profile_id, profile, data, base, *, prepare
         state, token = merge_checkpoint._bound_source_state(conn, records, lease, profile_id, profile, data)
         if data["diagnostics"].get("integration_owner") is not None:
             raise ValueError("integration recovery has its own Source protocol")
-        if prepare_local and data["diagnostics"]["merge_executable"][0].get("base_ref_oid") not in (None, base):
+        from .pool_sync import elected_base
+        if prepare_local and elected_base(data["diagnostics"],target) not in (None, base):
             raise ValueError("protected base changed before local MERGE preparation")
         if state in (None, "stale"):
             # A task-bound final refresh can return busy before the sampler
@@ -116,10 +117,11 @@ def prepared_state(conn, task, lease, gate, args, profile, data, ledger, *, clai
     reason, token = merge_checkpoint._bound_source_state(conn, records, lease, args.profile, profile, data)
     health = data["diagnostics"]
     owner = health.get("integration_owner")
+    from .pool_sync import elected_base
     if (resuming and (not initial_attempt and owner is None
                       or merge_checkpoint.recovery_history(data, lease) is not None)
             or not resuming and owner is not None
-            or health["merge_executable"][0].get("base_ref_oid") not in (None, args.base)):
+            or elected_base(health,target) not in (None, args.base)):
         raise ValueError("prepared MERGE owner or protected base changed")
     published = token.get("generated_at")
     if type(published) not in (int, float) or not 0 <= time.time() - published:

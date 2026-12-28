@@ -2819,7 +2819,8 @@ def next_merge(gh: GitHub, config: dict, *, config_path: str | None = None) -> d
         # merge_executable; the signed handoff then fails after an expensive
         # provider attempt (or loops on preflight). Keep the REST read as an
         # exact fresh-state cross-check, not a competing queue.
-        executable = health.get("merge_executable") or []
+        from .pool_sync import eligible
+        executable = eligible(health)
         if not executable:
             if not queue:
                 return {"action": "empty", "verdict": "ПУСТО",

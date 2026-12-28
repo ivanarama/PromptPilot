@@ -56,5 +56,20 @@ def test_allow_only_bound_run(monkeypatch):
     with pytest.raises(ValueError):
         ci.inspect(row,trusted,lambda:None,True)
     assert not called
+    run['actor']=dict(login='ivanarama',id=83814559)
+    with pytest.raises(ValueError,match='run changed'):
+        ci.inspect(row,trusted,lambda:row,True)
+    row.update(sync_previous='e'*40,sync_base=base['sha'])
+    monkeypatch.setattr(ci.board,'api',lambda path,*args:
+        dict(sha=sha,parents=[dict(sha=row['sync_previous']),dict(sha=row['sync_base'])])
+        if path.startswith('commits/') else api(path,*args))
+    assert ci.inspect(row,trusted,lambda:row)=='eligible'
+    monkeypatch.setattr(ci.board,'api',lambda path,*args:
+        dict(sha=sha,parents=[]) if path.startswith('commits/') else api(path,*args))
+    with pytest.raises(ValueError,match='sync parents'):
+        ci.inspect(row,trusted,lambda:row,True)
+    assert not called
+    run['actor']=user
+    monkeypatch.setattr(ci.board,'api',api)
     assert ci.inspect(row,trusted,lambda:row,True)=='approved'
     assert called==[('actions/runs/4/approve',('-X','POST'))]

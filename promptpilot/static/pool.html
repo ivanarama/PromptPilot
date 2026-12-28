@@ -328,12 +328,29 @@ function showFlow(s){
   const blocked=(s.fix_cooldowns||[]).filter(i=>i.repo===x.repo)
   const stamp=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
   const waiting=x.ready.map(link).join(', ')
+    const e=x.external,sync=x.sync,groups=e?.groups||{},out=e?.outcomes||{}
+    const labels={approval:'Проверить допуск CI',ci:'Проверки GitHub',sync:'Обновить из main',failure:'Ошибка CI',
+     conflict:'Конфликт',revision:'Замечания автору',audit:'Независимая проверка',review:'Основное ревью',
+     owner:'Нужна проверка сопровождающего',changed:'Новый коммит',verify:'Сверить PR',unknown:'Нет свежих данных',hold:'Приостановлено'}
+    const missing=s.nodes.filter(n=>n.repo===x.repo&&s.now-n.seen<180&&n.fleet?.ram_wait).length
+    const warnings=[x.stalled?'3 часа без слияний при наличии кандидатов с ship':'',missing?'Узлов в ожидании памяти · '+missing:'',
+      e&&e.slots===0?'Внешняя очередь FIX пуста':''].filter(Boolean)
+    const notice=warnings.length?'<div role="status" style="background:#fff1d7;color:#703c05;padding:10px 14px;border-radius:8px;margin:10px 0">'+warnings.join(' · ')+'</div>':''
+    const split='<div class="flow-grid">'+
+      '<div><small>SYNC · обновить / конфликт</small><strong>'+(sync?sync.BEHIND.length+' / '+sync.DIRTY.length:'—')+'</strong>PR с ship и reviewed</div>'+
+      '<div><small>Отложено на входе</small><strong>'+(c.intake||0)+'</strong>Запусков FIX и PLAN</div>'+
+      '<div><small>Отчёты участников за сутки</small><strong>'+(e?Object.values(out).reduce((a,v)=>a+v,0):'—')+'</strong>'+(e?'Из них FIX · '+(out.fix||0)+' · доступно ещё '+e.slots:'')+'</div>'+
+      '<div><small>Токены без кэша / слияние</small><strong>'+(samples.length&&d.merged?fmt((sum(1)-sum(2))/d.merged):'—')+'</strong>По узлам на связи</div></div>'
+    const details=(title,lines)=>lines.length?'<div style="margin:8px 0"><b>'+title+'</b>'+lines.join('')+'</div>':''
+    const list=(title,ns)=>'<div style="line-height:1.8">'+esc(title)+' · '+ns.map(link).join(', ')+'</div>'
+    const waitingFor=details('Внешние PR',Object.keys(labels).filter(k=>groups[k]?.length).map(k=>list(labels[k],groups[k])))+
+      (sync?details('Синхронизация веток',[['Обновить',sync.BEHIND],['Конфликты',sync.DIRTY]].filter(x=>x[1].length).map(x=>list(...x))):'')
   return '<article><div class="line"><b>'+esc(x.repo)+' · последние 24 часа</b><small>'+(x.merged==null?'Нет полной истории GitHub':'Снимок GitHub · '+stamp(x.captured))+'</small></div>'+
    '<div class="flow-grid"><div><small>Влито в main</small><strong>'+(x.merged??'—')+'</strong>'+(latest?link(latest[1])+' · '+stamp(latest[0]):'')+'</div>'+
    '<div><small>Все узлы свободны</small><strong>'+x.idle['24']+'%</strong>За 6 часов · '+x.idle['6']+'%</div>'+
    '<div><small>Отложено из-за GitHub API</small><strong>'+(c.budget||0)+'</strong>Из '+(c.total||0)+' завершённых запусков</div>'+
    '<div><small>Причины остановок</small>Пусто · '+(c.empty||0)+'<br>Ошибка · '+(c.failed||0)+'<br>Нет снимка · '+(c.snapshot||0)+'</div></div>'+
-   results+consumption+
+     notice+results+split+consumption+waitingFor+
    (g?'<div>Ждут ship · '+(g.waiting||0)+' (из них CLEAN с зелёным CI · '+(g.clean||0)+') · ship со стоп-метками · '+(g.blocked||0)+'</div>':'')+
    '<div>Кандидаты MERGE по данным GitHub · '+(waiting||'—')+' &nbsp; Нужен человек · '+(c.human||0)+' запусков</div>'+
    (blocked.length?'<div>Временная пауза FIX · '+blocked.map(i=>'#'+i.number+' до '+stamp(i.until)).join(', ')+'</div>':'')+'</article>'

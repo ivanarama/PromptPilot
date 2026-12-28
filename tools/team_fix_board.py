@@ -17,11 +17,32 @@ def transact(db, repo, action, data):
     now = int(time.time())
     with db:
         db.execute("BEGIN IMMEDIATE")
+        if action=='attention':
+            db.execute("""CREATE TABLE IF NOT EXISTS team_attention(
+                       job INTEGER PRIMARY KEY,revision TEXT,phase TEXT,checked INTEGER)""")
+            if data['phase'] not in ('sync','audit'):
+                return False
+            return db.execute("""INSERT OR REPLACE INTO team_attention
+                SELECT j.id,j.revision,d.phase,? FROM jobs j JOIN team_delivery d
+                ON d.job=j.id AND d.revision=j.revision AND d.pr=j.pr AND d.phase=?
+                WHERE j.repo=? AND j.stage='fix' AND j.state='submitted'
+                AND j.id=? AND j.revision=? AND j.pr=? AND d.checked BETWEEN ? AND ?""",
+                (now,data['phase'],repo,data['job'],data['revision'],data['pr'],now-1800,now)).rowcount==1
+        if action=='phases':
+            return [dict(r) for r in db.execute("""SELECT d.job,d.pr,d.revision,d.phase FROM team_delivery d
+                     JOIN jobs j ON j.id=d.job AND j.revision=d.revision AND j.pr=d.pr
+                     WHERE j.repo=? AND j.stage='fix' AND j.state='submitted' AND d.checked BETWEEN ? AND ?""",
+                    (repo,now-1800,now))]
         if action == 'read':
+            db.execute("""CREATE TABLE IF NOT EXISTS team_sync_history(
+                       job INTEGER,previous TEXT,head TEXT,base TEXT,observed INTEGER,
+                       PRIMARY KEY(job,previous))""")
             return [dict(r) for r in db.execute("""SELECT b.*,j.state AS job_state,j.started,m.login,j.pr,j.revision,
-                j.finished,j.report='Execution stopped: fix:stop' AS legacy_stop
+                j.finished,j.report='Execution stopped: fix:stop' AS legacy_stop,
+                s.previous AS sync_previous,s.base AS sync_base
                 FROM fix_board b LEFT JOIN jobs j ON j.id=b.job AND j.member=b.member
                 AND j.repo=b.repo AND j.number=b.number AND j.stage='fix'
+                LEFT JOIN team_sync_history s ON s.job=j.id AND s.head=j.revision
                 LEFT JOIN members m ON m.id=j.member AND m.repo=b.repo AND m.revoked=0
                 WHERE b.repo=?""", (repo,))]
         n = data['number']
@@ -39,6 +60,25 @@ def transact(db, repo, action, data):
         if not row or (row['phase'],row['requested'],row['member']) != (
                 data['phase'],data['requested'],data['member']):
             return False
+        if action == 'sync_head' and row['phase']=='taken':
+            import re
+            previous=data['revision']
+            head=data['updated_head']
+            if (not row['hold_event'] or any(row[k]!=data[k] for k in ('job','hold_event','held_stamp'))
+                    or not all(re.fullmatch('[0-9a-f]{40}',s) for s in (head,previous,data['base']))
+                    or head==previous or not data.get('pr') or not data.get('login')):
+                return False
+            # Never replace an assignment or erase the contributor's original SHA.
+            changed=db.execute("""UPDATE jobs SET revision=? WHERE repo=? AND id=? AND stage='fix'
+                AND number=? AND member=? AND state='submitted' AND revision=? AND pr=?
+                AND EXISTS(SELECT 1 FROM members m WHERE m.id=jobs.member AND m.repo=jobs.repo
+                   AND m.login=? AND m.revoked=0 AND m.expires>? AND ','||stages||',' LIKE '%,fix,%')
+                AND NOT EXISTS(SELECT 1 FROM team_exclusions WHERE repo=? AND number=?)""",
+                (head,repo,row['job'],n,row['member'],previous,data['pr'],data['login'],now,repo,n))
+            if changed.rowcount!=1:
+                return False
+            db.execute("INSERT INTO team_sync_history VALUES (?,?,?,?,?)",(row['job'],previous,head,data['base'],now))
+            return True
         if action == 'cancel_unpublished' and row['phase']=='taken':
             # Keep the issue on hold and the board slot taken. Release only
             # the exact stopped attempt, never accept it or reoffer the fix.

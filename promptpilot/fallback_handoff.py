@@ -202,8 +202,12 @@ def health_gate(health: dict, stage: str, target: dict, *, election: bool) -> No
     # first slot while the elected task is running does not invalidate its
     # exact HEAD/ship/proof gates. Integration targets still own a single-flight
     # lane and must remain the sole first candidate.
+    first=actual[0]
+    if election and stage=="merge" and expected["stage"]=="merge" and owner is None:
+        from .pool_sync import eligible
+        first=identity(eligible(health)[0])
     if expected not in actual or ((election or expected["stage"] in INTEGRATION_STAGES)
-                              and actual[0] != expected):
+                              and first != expected):
         raise PipelineError("fallback target no longer matches the exact executable candidate")
     if expected["stage"] in INTEGRATION_STAGES:
         if owner != expected or actual != [expected]:

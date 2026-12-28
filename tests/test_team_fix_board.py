@@ -82,6 +82,22 @@ def stopped(setup, monkeypatch):
     return team,call,row,replies
 
 
+def test_sync_only_rebinds_the_verified_submission_once(stopped):
+    team,call,row,_=stopped
+    with sqlite3.connect(team.path) as db:
+        db.execute("UPDATE jobs SET state='submitted',revision=?,pr=90 WHERE id=?",('a'*40,row['job']))
+    data=dict(call('read')[0],updated_head='b'*40,base='c'*40)
+    for key,value in [('member',None),('hold_event',0),('job',None),('held_stamp','other'),
+                      ('revision','f'*40),('pr',91),('updated_head','a'*40),('base','?')]:
+        assert not call('sync_head',dict(data,**{key:value}))
+    assert call('sync_head',data)
+    assert not call('sync_head',data)
+    fresh=call('read')[0]
+    assert fresh['revision']=='b'*40 and fresh['job_state']=='submitted'
+    assert (fresh['sync_previous'],fresh['sync_base'])==('a'*40,'c'*40)
+    assert fresh['hold_event']==row['hold_event']
+
+
 @pytest.mark.parametrize('case', ['clear','recent','changed','branch','ambiguous','partial','hold','race'])
 def test_unpublished_legacy_stop_releases_only_member(stopped,monkeypatch,case):
     team,call,row,replies=stopped

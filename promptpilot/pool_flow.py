@@ -82,7 +82,48 @@ def bottlenecks(source):
     return dict(groups)
 
 
-def report(db, now, mirror, stale):
+def external(path,repo,now):
+    """Aggregate project results only. No handles, reports, credentials or device identifiers."""
+    if not path:
+        return None
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=.3)) as db:
+            outcomes=dict(db.execute("""SELECT stage,count(*) FROM jobs WHERE repo=?
+                AND state IN ('submitted','accepted','rejected') AND finished BETWEEN ? AND ?
+                GROUP BY stage""",(repo,now-86400,now)))
+            slots=db.execute("""SELECT count(*) FROM fix_board b WHERE repo=? AND phase='open' AND valid>?
+                AND NOT EXISTS (SELECT 1 FROM team_exclusions WHERE repo=b.repo AND number=b.number)
+                AND NOT EXISTS (SELECT 1 FROM jobs WHERE repo=b.repo AND number=b.number
+                    AND (state IN ('running','quarantine','queued') OR (stage='fix' AND state!='cancelled')))""",
+                (repo,now)).fetchone()[0]
+            rows=db.execute("""SELECT j.pr,d.phase FROM jobs j LEFT JOIN team_delivery d ON
+                d.job=j.id AND d.pr=j.pr AND d.revision=j.revision AND d.checked BETWEEN ? AND ?
+                WHERE j.repo=? AND j.state='submitted' AND j.stage='fix' AND j.pr IS NOT NULL ORDER BY j.pr""",
+                (now-1800,now,repo)).fetchall()
+            grouped={}
+            for pr,phase in rows:
+                grouped.setdefault(phase or 'unknown',[]).append(pr)
+            return dict(outcomes=outcomes,slots=slots,groups=grouped)
+    except (sqlite3.Error,OSError):
+        return None
+
+
+def separation(source,now):
+    if __package__:
+        from .pool_sync import plan
+    else:
+        from pool_sync import plan
+    snapshot=plan(source,now)
+    if not snapshot:
+        return None
+    return {state:sorted(n for n,_,_,s in snapshot['rows'] if s==state)
+            for state in ('CLEAN','BEHIND','DIRTY')}
+
+
+def report(db, now, mirror, stale, team_path=None):
     results = []
     for repo, in db.execute("SELECT DISTINCT repo FROM queue"):
         source = mirror if mirror and mirror["repo"] == repo else None
@@ -105,6 +146,8 @@ def report(db, now, mirror, stale):
             if not r["finished"]:
                 continue
             result = r["result"] or ""
+            if result.startswith('Ограничение приёма задач'):
+                counts['intake']+=1
             if result.startswith(("Бюджет GitHub API", "shared GitHub budget")):
                 counts["budget"] += 1
             elif result.startswith("Нет свежего снимка"):
@@ -124,7 +167,11 @@ def report(db, now, mirror, stale):
         outcome = (source or {}).get("delivery") or {}
         if not 0 <= now-outcome.get("at", -2000) <= 1800:
             outcome = {}
+        sync=separation(source,now)
+        stalled=bool(sync and (sync['CLEAN'] or sync['BEHIND']) and history
+                     and history["cutoff"]<=now-10800 and not any(at>now-10800 for at,_ in history['events']))
         results.append(dict(repo=repo, delivery=outcome, gates=bottlenecks(source) if fresh else None, idle=windows, counts=dict(counts),
+                            external=external(team_path,repo,now), sync=sync, stalled=stalled,
                             merged=sum(at > now-86400 for at, _ in events) if complete else None,
                             latest=events[0] if events and events[0][0] >= history["cutoff"] else None,
                             ready=[n for n, _ in candidates(source, now)],

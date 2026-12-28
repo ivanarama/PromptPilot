@@ -372,7 +372,13 @@ def announce(stop):
                     watch = None
                 reply = client.call("hello", filters=filters, fleet=info, activity=window(), models=", ".join(sorted(models))[:500],
                                     available=list(ready), paused=db.is_paused(), merge_watch=bool(watch),
-                                    idle_meter=bool(idle_login))
+                                    idle_meter=bool(idle_login), sync=(pi.DB_DIR/'pool-sync.enabled').is_file())
+                if 'sync' in reply:
+                    from .pool_sync import save
+                    try:
+                        save(pi.DB_DIR,reply['sync'])
+                    except OSError:
+                        print("SYNC snapshot unavailable",flush=True)
                 if idle_login and reply.get("sample_at"):
                     threading.Thread(target=sample_idle, args=(client, idle_login, reply["sample_at"]),
                                      daemon=True, name="pp-idle-meter").start()

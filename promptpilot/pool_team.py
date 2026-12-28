@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS team_exclusions(
  repo TEXT,stage TEXT,number INTEGER,reason TEXT,PRIMARY KEY(repo,stage,number));
 CREATE TABLE IF NOT EXISTS assessments(
  job INTEGER PRIMARY KEY, reason TEXT NOT NULL, checked INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS team_delivery(
+ job INTEGER PRIMARY KEY,pr INTEGER,revision TEXT,phase TEXT,checked INTEGER);
 CREATE TABLE IF NOT EXISTS fix_board(
  repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, stamp TEXT NOT NULL,
  valid INTEGER NOT NULL, phase TEXT NOT NULL DEFAULT 'open', member INTEGER,
@@ -234,6 +236,12 @@ class Team:
                             if stop_code:
                                 reason = stop_code
                         item["reason"] = reason
+                        if job["stage"]=="fix" and job["state"]=="submitted" and job["pr"]:
+                            delivery=db.execute("""SELECT phase FROM team_delivery WHERE job=? AND pr=?
+                                 AND revision=? AND checked BETWEEN ? AND ?""",
+                                 (ident,job["pr"],job["revision"],now-1800,now)).fetchone()
+                            if delivery:
+                                item["delivery"]=delivery[0]
                     items.append(item)
                 return dict(repo=m["repo"], reputation=reputation(db, who), stages=m["stages"], capacity=None if unlimited else m["capacity"],
                             used=total, jobs=items, fixes=[

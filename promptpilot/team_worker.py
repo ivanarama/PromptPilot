@@ -509,6 +509,23 @@ def execution_time(job):
 
 
 def feedback(job):
+    if job.get('stage')=='fix' and job.get('state')=='submitted' and type(job.get('pr')) is int:
+        hint={
+            'verify':'Проверяем статус PR',
+            'owner':'Нужна проверка сопровождающего. Повторно запускать задание не нужно',
+            'hold':'Нужно решение сопровождающего',
+            'approval':'Ожидает запуска CI владельцем',
+            'ci':'Выполняются проверки GitHub',
+            'changed':'Новый коммит, проверяем привязку',
+            'audit':'Ожидает независимой проверки',
+            'sync':'Нужно обновить ветку из main и повторить CI',
+            'review':'В очереди основного ревью',
+            'conflict':'Конфликт с main. Можно продолжить в том же PR',
+            'revision':'Есть замечания. Можно исправить в том же PR',
+            'failure':'CI не прошёл. Проверьте Checks и при необходимости исправьте в том же PR'
+        }.get(job.get('delivery'))
+        if hint:
+            return f"PR #{job['pr']} · {hint}"
     code = job.get("reason", "")
     if job.get("state") in ("accepted","rejected") and code in ("manual","stale","error","draft","disagree"):
         return "Решение владельца"

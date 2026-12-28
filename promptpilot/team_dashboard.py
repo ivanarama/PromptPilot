@@ -150,10 +150,11 @@ class Panel:
             result = worker.call(self.cfg, "history", details=True)
             if result["repo"] != self.cfg["repo"]:
                 raise ValueError
-            return dict(fixes=result.get("fixes",[]) if self.can_fix else [],used=result["used"], capacity=result["capacity"], reputation=result.get("reputation", []),
+            return dict(repo=self.cfg["repo"],fixes=result.get("fixes",[]) if self.can_fix else [],used=result["used"], capacity=result["capacity"], reputation=result.get("reputation", []),
                         jobs=[dict(number=j["number"], stage=j["stage"], started=j["started"],
                                    finished=j["finished"], duration=worker.execution_time(j), revision=(j["revision"] or "")[:8],
-                                   state=worker.STATES.get(j["state"], "неизвестно"), reason=worker.feedback(j))
+                                   state=worker.STATES.get(j["state"], "неизвестно"), reason=worker.feedback(j),
+                                   pr=j.get('pr'),delivery=j.get('delivery'))
                               for j in result["jobs"]])
         if name == "quota":
             provider = data.get("provider","codex")
@@ -423,7 +424,12 @@ async function refresh(){
  el('jobs').replaceChildren();
  for(const j of d.jobs){const row=el('jobs').insertRow();
  for(const v of [new Date(j.started*1000).toLocaleString('ru'),j.stage.toUpperCase()+' #'+j.number,j.state,j.reason||'—',
- j.duration||(j.finished?(j.finished-j.started)+' с':'—'),j.revision||'—'])row.insertCell().textContent=v}
+ j.duration||(j.finished?(j.finished-j.started)+' с':'—'),j.revision||'—'])row.insertCell().textContent=v
+ if(Number.isSafeInteger(j.pr)&&j.pr>0){
+ const a=document.createElement('a');a.target='_blank';a.rel='noopener noreferrer';
+ a.href='https://github.com/'+d.repo+'/pull/'+j.pr+(j.delivery==='failure'?'/checks':'');
+ a.textContent=j.delivery==='failure'?'Проверить CI':j.delivery==='revision'?'Посмотреть замечания':'Открыть PR';
+ row.cells[3].append(' · ',a)}}
  }catch{put('budget','Не удалось обновить историю. Проверьте соединение и доступ.')}finally{loading=false;if(refreshPending){refreshPending=false;refresh()}}
 }
 async function action(name,data={}){

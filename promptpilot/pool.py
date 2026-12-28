@@ -351,6 +351,12 @@ class Coordinator:
                             and db.execute("SELECT 1 FROM refill WHERE repo=?", (node["repo"],)).fetchone()):
                         self.refill(db, node, now, wake)
                 reply = {"stages": assigned, "wake": wake}
+                if data.get('sync') is True and 'merge' in assigned:
+                    if __package__:
+                        from .pool_sync import plan
+                    else:
+                        from pool_sync import plan
+                    reply['sync']=plan(pool_meter.cache(now,node['repo']),now)
                 if (data.get("idle_meter") is True and enabled and not data.get("paused") and not wake
                         and not db.execute("SELECT 1 FROM runs WHERE finished IS NULL").fetchone()
                         and not db.execute("""SELECT 1 FROM core_observation WHERE repo=? AND
@@ -1040,7 +1046,8 @@ class Coordinator:
                     "team_enabled": self.team is not None,
                     "economy": pool_meter.metrics(db, now),
                     "github": pool_meter.overview(now),
-                    "throughput": pool_flow.report(db, now, pool_meter.cache(now), STALE),
+                    "throughput": pool_flow.report(db, now, pool_meter.cache(now), STALE,
+                                                   getattr(self.team,'path',None)),
                     "quota": rows("""SELECT name,stage,remaining,checked,reset FROM quota_samples
                                      WHERE reset>%d ORDER BY checked DESC LIMIT 1""" % now),
                     "usage": rows("""SELECT m.*,r.repo,r.node,r.stage,r.started,r.finished FROM rest_meter m

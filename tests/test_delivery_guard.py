@@ -1,0 +1,134 @@
+from copy import deepcopy
+import sqlite3
+import pytest
+from tools import pool_dispatch as dispatch, team_delivery as delivery, release_guard as release
+from promptpilot import team_worker
+
+
+def test_external_disposition_is_per_head_and_never_accepts():
+    db=sqlite3.connect(':memory:')
+    db.execute("CREATE TABLE jobs(id,pr,revision,stage,state,repo)")
+    db.execute("INSERT INTO jobs VALUES(1,42,'a','fix','submitted',?)",(dispatch.REPO,))
+    p=dict(pr=True,head='a',ci='SUCCESS',draft=True,merge_state='BEHIND',labels=[])
+    data=dict(mode='app',repo=dispatch.REPO,captured=100,rows={'42':p})
+    for fields,phase in [({},'sync'),({'ci':'FAILURE'},'failure'),({'ci':'PENDING'},'ci'),
+                         ({'review':'CHANGES_REQUESTED'},'revision'),({'ci':None},'approval'),
+                         ({'merge_state':'DIRTY'},'conflict'),({'head':'b'},'changed'),
+                         ({'labels':['hold']},'hold'),({'draft':False},'review')]:
+        data['rows']['42']=dict(p,**fields)
+        assert dispatch.project(db,data,101)=={42:phase}
+    assert dispatch.project(db,data,1600)=={}
+    assert db.execute('SELECT state FROM jobs').fetchone()==('submitted',)
+    assert 'Checks' in team_worker.feedback(dict(pr=42,stage='fix',state='submitted',delivery='failure'))
+
+
+def test_live_dashboard_groups_only_matching_current_assignment(tmp_path):
+    from promptpilot import pool_flow, pool_team
+    path=tmp_path/'team.sqlite'
+    pool_team.Team(path)
+    with sqlite3.connect(path) as db:
+        db.execute("""INSERT INTO jobs(id,repo,stage,number,state,pr,revision,finished)
+                      VALUES(2,?,'fix',1,'submitted',42,'head',9950)""",(dispatch.REPO,))
+        db.execute("INSERT INTO team_delivery VALUES (2,42,'head','failure',9990)")
+    grouped=pool_flow.external(path,dispatch.REPO,10000)
+    assert grouped==dict(outcomes={'fix':1},slots=0,groups={'failure':[42]})
+    assert not pool_flow.external(path,'example/other',10000)['groups']
+    assert pool_flow.external(path,dispatch.REPO,12000)['groups']=={'unknown':[42]}
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE jobs SET revision='other'")
+    assert pool_flow.external(path,dispatch.REPO,10000)['groups']=={'unknown':[42]}
+
+
+def test_attention_is_time_limited_and_cannot_hide_new_ci_or_revision(monkeypatch):
+    db=sqlite3.connect(':memory:')
+    db.execute("CREATE TABLE jobs(id,pr,revision,stage,state,repo)")
+    db.execute("INSERT INTO jobs VALUES(1,42,'a','fix','submitted',?)",(dispatch.REPO,))
+    p=dict(pr=True,head='a',ci='SUCCESS',draft=True,merge_state='BEHIND',labels=[])
+    data=dict(mode='app',repo=dispatch.REPO,captured=100,rows={'42':p})
+    monkeypatch.setattr(dispatch.board.time,'time',lambda:101)
+    assert dispatch.project(db,data,101)=={42:'sync'}
+    def attention(rev):
+        return dispatch.board.transact(db,dispatch.REPO,'attention',dict(job=1,pr=42,revision=rev,phase='sync'))
+    assert not attention('b')
+    assert attention('a')
+    assert dispatch.project(db,data,102)=={42:'owner'}
+    p['ci']='FAILURE'
+    assert dispatch.project(db,data,103)=={42:'failure'}
+    p['ci']='SUCCESS'
+    assert dispatch.project(db,dict(data,captured=4000),4001)=={42:'sync'}
+
+
+def test_required_checks_are_exact():
+    checks=[dict(name=n,head_sha='a',app=dict(id=15368,slug='github-actions'),status='completed',
+                 conclusion='success') for n in delivery.REQUIRED]
+    run=dict(check_runs=checks,total_count=len(checks))
+    assert delivery.green(run,'a')
+    assert not delivery.green(run,'b')
+    for field,value in [('app',{'id':1}),('status','queued'),('conclusion','failure')]:
+        changed=deepcopy(run)
+        changed['check_runs'][0][field]=value
+        assert not delivery.green(changed,'a')
+    assert not delivery.green(dict(run,total_count=len(checks)+1),'a')
+    assert not delivery.green(dict(run,check_runs=checks+[checks[0]],total_count=len(checks)+1),'a')
+
+
+def test_sync_requires_divergence_against_live_main(monkeypatch):
+    relation=dict(base_commit={'sha':'main'},ahead_by=1,behind_by=14,status='diverged')
+    pr=dict(base={'sha':'old'},mergeable_state='behind')
+    monkeypatch.setattr(delivery.b,'api',lambda path:relation if path=='compare/main...head?per_page=1' else {})
+    assert delivery.sync_required(pr,'main','head')
+    relation.update(behind_by=0,status='ahead')
+    with pytest.raises(ValueError):
+        delivery.sync_required(pr,'main','head')
+    pr.update(mergeable_state='clean')
+    with pytest.raises(ValueError):
+        delivery.sync_required(pr,'main','head')
+    pr['base']['sha']='main'
+    assert not delivery.sync_required(pr,'main','head')
+
+
+def test_delayed_ci_bounds_new_syncs_but_not_permanently():
+    jobs={1:dict(job=10),2:dict(job=20)}
+    saved={'1-old':dict(job=10,sync_requested=1000),'2-old':dict(job=20,sync_requested=2000)}
+    phase={1:'ci',2:'approval'}
+    assert not delivery.sync_capacity(saved,jobs,phase.get,3500)
+    phase[2]='audit'
+    assert delivery.sync_capacity(saved,jobs,phase.get,3500)
+    assert not delivery.sync_capacity(saved,jobs,phase.get,2500)
+    phase.pop(2)
+    assert not delivery.sync_capacity(saved,jobs,phase.get,3500)
+    assert delivery.sync_capacity(saved,jobs,phase.get,9000)
+
+
+def test_independent_decision_requires_verifiable_added_line():
+    files=[dict(filename='main.go',patch='+func TestExportFile(t *testing.T) {')]
+    answer=dict(file='main.go',outcome='ready',reason='tested',quote=files[0]['patch'])
+    assert delivery.supported(answer,files)
+    assert not delivery.supported(dict(answer,quote='+invented'),files)
+    assert not delivery.supported(dict(answer,outcome='manual'),files)
+    c=dict(sha='c',parents=[dict(sha='a'),dict(sha='b')])
+    assert delivery.verify_parents(c,'c','a','b')
+    assert not delivery.verify_parents(c,'c','b','a')
+
+
+def test_publishing_never_repeats_partial_build_or_wrong_run(tmp_path,monkeypatch):
+    names={**{n:'success' for n in release.BUILDS},release.GATE:'failure',
+           'Dev Pre-Release':'skipped','Create GitHub Release':'skipped'}
+    def ok(**changes):
+        return release.recoverable([dict(name=n,conclusion=v) for n,v in dict(names,**changes).items()])
+    assert ok() and ok(**{'Build darwin/arm64':'cancelled'})
+    assert not ok(**{'Build linux/amd64':'failure'})
+    assert not ok(**{'Dev Pre-Release':'failure'})
+    assert not ok(**{'Create GitHub Release':'success'})
+    writes=[]
+    monkeypatch.setattr(release,'decide',lambda sha:('retry',{'id':7}))
+    monkeypatch.setattr(release,'gh',lambda path:{'login':'ivanarama'})
+    def api(path,*args):
+        if args:
+            writes.append((path,args))
+        return dict(sha='a'*40)
+    monkeypatch.setattr(release,'api',api)
+    assert release.check(tmp_path)['state']=='retry' and not writes
+    assert release.check(tmp_path,True)['state']=='requested'
+    assert release.check(tmp_path,True)['state']=='verify_previous_request'
+    assert writes==[('actions/runs/7/rerun',('-X','POST'))]
