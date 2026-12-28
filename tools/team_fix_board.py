@@ -18,7 +18,8 @@ def transact(db, repo, action, data):
     with db:
         db.execute("BEGIN IMMEDIATE")
         if action == 'read':
-            return [dict(r) for r in db.execute("""SELECT b.*,j.state AS job_state,j.started,m.login,j.pr,j.revision
+            return [dict(r) for r in db.execute("""SELECT b.*,j.state AS job_state,j.started,m.login,j.pr,j.revision,
+                j.finished,j.report='Execution stopped: fix:stop' AS legacy_stop
                 FROM fix_board b LEFT JOIN jobs j ON j.id=b.job AND j.member=b.member
                 AND j.repo=b.repo AND j.number=b.number AND j.stage='fix'
                 LEFT JOIN members m ON m.id=j.member AND m.repo=b.repo AND m.revoked=0
@@ -38,6 +39,20 @@ def transact(db, repo, action, data):
         if not row or (row['phase'],row['requested'],row['member']) != (
                 data['phase'],data['requested'],data['member']):
             return False
+        if action == 'cancel_unpublished' and row['phase']=='taken':
+            # Keep the issue on hold and the board slot taken. Release only
+            # the exact stopped attempt, never accept it or reoffer the fix.
+            if not row['hold_event'] or any(row[k]!=data[k] for k in ('job','hold_event','held_stamp')):
+                return False
+            return db.execute("""UPDATE jobs SET state='cancelled' WHERE id=? AND repo=? AND number=?
+                AND stage='fix' AND member=? AND started=? AND finished=? AND finished<=?
+                AND state='quarantine' AND pr IS NULL AND revision IS NULL
+                AND report='Execution stopped: fix:stop'
+                AND EXISTS(SELECT 1 FROM members m WHERE m.id=jobs.member AND m.repo=jobs.repo
+                    AND m.login=? AND m.revoked=0)
+                AND NOT EXISTS(SELECT 1 FROM team_exclusions WHERE repo=? AND number=?)""",
+                (row['job'],repo,n,row['member'],data['started'],data['finished'],now-180,
+                 data['login'],repo,n)).rowcount==1
         if action == 'recover' and row['phase']=='taken':
             import re
             pr, sha = data['pr'], data['revision']
@@ -135,6 +150,8 @@ def candidate(row):
             break
     else:
         return None
+    if not matches:
+        return False  # Complete history with no matching publication.
     return matches[0] if len(matches)==1 else None
 
 
@@ -153,12 +170,41 @@ def verify(row, p):
             and re.match(rf'(?i)^Fixes #{n}(?:\r?\n|$)',p.get('body') or ''))
 
 
+def cancel_unpublished(call, row):
+    if (not row.get('legacy_stop') or not row.get('finished') or row['finished']>time.time()-180
+            or row.get('pr') is not None or row.get('revision') is not None):
+        return 'no_unique_draft'
+    n,login=row['number'],row['login'].lower()
+    slot=eligible(n, held=True)
+    if not slot or not row.get('held_stamp') or slot['stamp']!=row['held_stamp']:
+        return 'hold_changed'
+    ev=event(n)
+    if (ev.get('id')!=row['hold_event'] or ev.get('event')!='labeled'
+            or ev['actor']['login'].lower()!=REPO.split('/')[0]):
+        return 'hold_changed'
+    lookup=gh(f'search/issues?q=repo:{REPO}+is:pr+in:body+%23{n}')
+    if lookup['incomplete_results'] is not False or lookup['total_count']!=0:
+        return 'possible_publication'
+    path=f'repos/{login}/onebase'
+    for prefix in (f'fix/{n}',f'pp-team/{n}-'):
+        if gh(f'{path}/git/matching-refs/heads/{prefix}')!=[]:
+            return 'fork_branch'
+    fork=gh(path)
+    if (fork['fork'] is not True or fork['owner']['login'].lower()!=login
+            or fork['full_name'].lower()!=login+'/onebase' or fork['parent']['full_name'].lower()!=REPO
+            or datetime.fromisoformat(fork['pushed_at'].replace('Z','+00:00')).timestamp()>=row['started']):
+        return 'fork_changed'
+    return 'cancelled_unpublished' if call('cancel_unpublished',row) else 'assignment_changed'
+
+
 def recover(call, row):
     n = row['number']
     if (row['phase']!='taken' or row.get('job_state')!='quarantine'
             or not re.fullmatch('[a-zA-Z0-9-]{1,39}',row.get('login') or '')):
         return 'ineligible'
     p = candidate(row)
+    if p is False:
+        return cancel_unpublished(call,row)
     if not p or not verify(row,p):
         return 'no_unique_draft'
     pr, sha = p['number'], p['head']['sha']

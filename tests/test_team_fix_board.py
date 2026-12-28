@@ -82,6 +82,38 @@ def stopped(setup, monkeypatch):
     return team,call,row,replies
 
 
+@pytest.mark.parametrize('case', ['clear','recent','changed','branch','ambiguous','partial','hold','race'])
+def test_unpublished_legacy_stop_releases_only_member(stopped,monkeypatch,case):
+    team,call,row,replies=stopped
+    now=int(board.time.time())
+    with sqlite3.connect(team.path) as db:
+        db.execute("""UPDATE jobs SET started=?,finished=?,report='Execution stopped: fix:stop'
+                       WHERE id=?""",(now-400,now-(2 if case=='recent' else 200),row['job']))
+    row=call('read')[0]
+    fork=replies['pulls'][0]['head']['repo']
+    fork['pushed_at']=datetime.fromtimestamp(now-(20 if case=='changed' else 900),timezone.utc).isoformat()
+    if case=='ambiguous':
+        replies['pulls']*=2
+    else:
+        replies['pulls'].clear()
+    def github(path):
+        if path.startswith('search/'):
+            return dict(incomplete_results=case=='partial',total_count=0)
+        if 'matching-refs' in path:
+            return [{}] if case=='branch' else []
+        return fork
+    monkeypatch.setattr(board,'gh',github)
+    if case=='hold':
+        row['hold_event']=555
+    if case=='race':
+        with sqlite3.connect(team.path) as db:
+            db.execute("UPDATE jobs SET report='new report' WHERE id=?",(row['job'],))
+    board.recover(call,row)
+    after=call('read')[0]
+    assert after['phase']=='taken'
+    assert after['job_state']==('cancelled' if case=='clear' else 'quarantine')
+
+
 def test_verified_recovery_is_single_and_does_not_accept(stopped):
     team,call,row,replies=stopped
     assert board.recover(call,row)=='submitted'
