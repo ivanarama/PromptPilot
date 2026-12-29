@@ -149,6 +149,56 @@ def test_detects_unassigned_macos_only_with_github_evidence(monkeypatch):
     assert not release.macos_capacity(jobs,7)
 
 
+def test_capacity_retry_checks_pin_tag_attempt_and_commit_again(tmp_path,monkeypatch):
+    sha='a'*40
+    run=dict(id=7,status='completed',conclusion='failure',run_attempt=1,run_number=1782)
+    ci=dict(status='completed',conclusion='success')
+    monkeypatch.setattr(release,'current',lambda s,w: run if w==release.RELEASE else ci)
+    monkeypatch.setattr(release,'gh',lambda path:{'login':'ivanarama'})
+    jobs=[dict(name=n,conclusion='success') for n in release.BUILDS|{release.GATE}]
+    jobs.extend(dict(name=n,conclusion='skipped') for n in ('Dev Pre-Release','Create GitHub Release'))
+    for i,job in enumerate(jobs):
+        if job['name'].startswith('Build darwin/'):
+            job.update(id=40+i,run_id=7,run_attempt=1,conclusion='cancelled',
+                       labels=['macos-latest'],runner_name='',runner_id=0,steps=[])
+    replies={'commits/main':dict(sha=sha),'actions/runs/7/jobs?per_page=100':dict(total_count=len(jobs),jobs=jobs),
+             'contents/.github/workflows/release.yml?ref='+sha:dict(sha=release.WORKFLOW),
+             'git/matching-refs/tags/build-1782':[]}
+    writes=[]
+    heads=[]
+    def api(path,*args):
+        if args:
+            writes.append((path,args))
+            return {}
+        if path=='commits/main' and heads:
+            return {'sha':heads.pop(0)}
+        if path.startswith('check-runs/'):
+            return [dict(message='The job was not acquired by Runner of type hosted even after multiple attempts'),
+                    dict(message='Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.')]
+        return replies[path]
+    monkeypatch.setattr(release,'api',api)
+    assert release.check(tmp_path)['state']=='retry'
+    ci['conclusion']='failure'
+    assert release.check(tmp_path,True)['state']=='ci_failed'
+    ci['conclusion']='success'
+    replies['git/matching-refs/tags/build-1782']=['existing']
+    assert release.check(tmp_path,True)['state']=='tag_exists'
+    replies['git/matching-refs/tags/build-1782']=[]
+    monkeypatch.setattr(release,'WORKFLOW','other')
+    assert release.check(tmp_path,True)['state']=='workflow_changed'
+    monkeypatch.setattr(release,'WORKFLOW',replies['contents/.github/workflows/release.yml?ref='+sha]['sha'])
+    heads.extend([sha,'b'*40])
+    with pytest.raises(ValueError,match='changed'):
+        release.check(tmp_path,True)
+    assert not list(tmp_path.glob('*.intent'))
+    assert not writes
+    assert release.check(tmp_path,True)['state']=='requested'
+    assert release.check(tmp_path,True)['state']=='verify_previous_request'
+    run['run_attempt']=2
+    assert release.check(tmp_path,True)['state']=='inspect'
+    assert writes==[('actions/runs/7/rerun',('-X','POST'))]
+
+
 def test_publishing_never_repeats_partial_build_or_wrong_run(tmp_path,monkeypatch):
     names={**{n:'success' for n in release.BUILDS},release.GATE:'failure',
            'Dev Pre-Release':'skipped','Create GitHub Release':'skipped'}

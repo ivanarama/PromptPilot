@@ -74,8 +74,10 @@ def decide(sha):
     jobs=api(f"actions/runs/{release['id']}/jobs?per_page=100")
     if jobs['total_count']!=len(jobs['jobs']):
         return 'inspect',release
-    if not recoverable(jobs['jobs']):
-        return ('macos_capacity' if macos_capacity(jobs['jobs'],release['id']) else 'inspect'),release
+    # Either interruption must pass the same pinned workflow, unpublished tag
+    # and current main checks before the single full rerun can be requested.
+    if not (recoverable(jobs['jobs']) or macos_capacity(jobs['jobs'],release['id'])):
+        return 'inspect',release
     if api(f'contents/.github/workflows/release.yml?ref={sha}')['sha']!=WORKFLOW:
         return 'workflow_changed',release
     tag=f"build-{int(release['run_number'])}"
