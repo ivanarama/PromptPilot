@@ -161,7 +161,7 @@ def sync_required(pr,main,sha):
 
 def failed_leaf(data,run):
     jobs=data['jobs']
-    check(len(jobs)==data['total_count']<100 and all(j.get('run_attempt')==1
+    check(len(jobs)==data['total_count']<100 and all(j.get('run_attempt')==run.get('run_attempt',1)
           and j.get('status')=='completed' and j.get('run_id')==run['id']
           and j.get('head_sha')==run['head_sha'] for j in jobs),'ambiguous jobs')
     failed=[j for j in jobs if j['conclusion'] not in ('skipped','success','neutral')]
@@ -211,12 +211,14 @@ def diagnose(row,trusted,call,read,apply):
     runs=b.api(f'actions/workflows/{ci.WORKFLOW_ID}/runs?event=pull_request&head_sha={sha}')
     check(runs['total_count']==len(runs['workflow_runs'])==1,'ambiguous run')
     run=runs['workflow_runs'][0]
-    ci.check_run(row,pr,run,trusted,failed=True)
     url=f"actions/runs/{int(run['id'])}"
-    job=failed_leaf(b.api(url+'/jobs?filter=all&per_page=100'),run)
+    approval=b.api(url+'/attempts/1') if run['run_attempt']==2 else None
+    ci.check_run(row,pr,run,trusted,failed=True,approval=approval)
+    jobs=('/attempts/2/jobs?per_page=100' if approval else '/jobs?filter=all&per_page=100')
+    job=failed_leaf(b.api(url+jobs),run)
     notes=b.api(f"check-runs/{job['id']}/annotations?per_page=100")
     kind=classify_failure(job,notes,files)
-    if not kind:
+    if not kind or (approval and kind=='runner'):
         return 'CI needs inspection'
     if not apply:
         return 'eligible retry' if kind=='runner' else 'eligible CI feedback'
@@ -226,7 +228,7 @@ def diagnose(row,trusted,call,read,apply):
     check(inspect(row,trusted,fresh,sha,False)[1]==files and fresh['base']['sha']==pr['base']['sha']
           and fresh['updated_at']==pr['updated_at'] and fresh['head']['ref']==pr['head']['ref'],'target changed')
     again=b.api(url)
-    ci.check_run(row,fresh,again,trusted,failed=True)
+    ci.check_run(row,fresh,again,trusted,failed=True,approval=approval)
     check(again['id']==run['id'] and read()==row,'assignment changed')
     if kind=='runner':
         return retry_once(job,sha)
@@ -391,10 +393,13 @@ def main():
                 and entry.get('audit',{}).get('outcome') not in ('revise','manual')
                 and not sync_capacity(saved,jobs,phase,now)):
             continue
-        if not args.pr and entry.get('phase')==phase(n) and entry.get('next',0)>now:
+        retry_diagnosis=(phase(n)=='failure' and entry.get('state')=='run changed'
+                         and not entry.get('checked_approval'))
+        if not args.pr and entry.get('phase')==phase(n) and entry.get('next',0)>now and not retry_diagnosis:
             continue
         try:
             if phase(n)=='failure':
+                entry['checked_approval']=True
                 state=diagnose(row,trusted,call,lambda:rows().get(n),args.apply)
             else:
                 state=operate(row,trusted,call,lambda:rows().get(n),save,entry,args.apply)

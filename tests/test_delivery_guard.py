@@ -69,6 +69,45 @@ def test_retry_only_unassigned_single_job_once_even_on_timeout(monkeypatch,tmp_p
     assert len(sent)==1 and sent[0][-1].endswith('/jobs/11/rerun')
 
 
+def test_post_approval_feedback_never_retries_or_combines_attempts(monkeypatch):
+    sha='a'*40
+    row=dict(revision=sha,pr=42)
+    run=dict(id=5,run_attempt=2,head_sha=sha)
+    job=dict(id=11,head_sha=sha,run_id=5,run_attempt=2,status='completed',conclusion='failure',
+             name='lint',runner_id=0,runner_name='',steps=[],labels=['ubuntu-latest'])
+    first=dict(id=5,run_attempt=1,conclusion='action_required')
+    files=[dict(filename='internal/query/query.go')]
+    pr=dict(updated_at='now',head=dict(ref='branch'),base=dict(sha='b'*40))
+    notes=[dict(message='The job was not acquired by Runner of type hosted even after multiple attempts')]
+    def api(path):
+        if path.startswith('actions/workflows/'):
+            return dict(total_count=1,workflow_runs=[run])
+        return {'pulls/42':pr,'actions/runs/5':run,'actions/runs/5/attempts/1':first,
+                'actions/runs/5/attempts/2/jobs?per_page=100':dict(total_count=1,jobs=[job]),
+                'check-runs/11/annotations?per_page=100':notes}[path]
+    def validate(*args,failed,approval):
+        assert failed and approval==first
+    monkeypatch.setattr(delivery.b,'api',api)
+    monkeypatch.setattr(delivery.b,'gh',lambda path:dict(login='ivanarama'))
+    monkeypatch.setattr(delivery,'inspect',lambda *args:({},files))
+    monkeypatch.setattr(delivery.ci,'check_run',validate)
+    monkeypatch.setattr(delivery.ci,'check_workflows',lambda *args:None)
+    monkeypatch.setattr(delivery,'retry_once',lambda *_:pytest.fail("unexpected rerun"))
+    changes=[]
+    def diagnose():
+        return delivery.diagnose(row,{},lambda action,data:changes.append((action,data)) or True,
+                                 lambda:row,True)
+    assert diagnose()=='CI needs inspection' and not changes
+    notes[:]=[dict(annotation_level='failure',path=files[0]['filename'],start_line=99)]
+    job['run_attempt']=1
+    with pytest.raises(ValueError):
+        diagnose()
+    job['run_attempt']=2
+    assert diagnose()=='revision'
+    assert len(changes)==1 and changes[0][1]['decision']=='ci_fix'
+    assert 'query.go:99' in changes[0][1]['note']
+
+
 def test_external_disposition_is_per_head_and_never_accepts():
     db=sqlite3.connect(':memory:')
     db.execute("CREATE TABLE jobs(id,pr,revision,stage,state,repo)")

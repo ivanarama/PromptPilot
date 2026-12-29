@@ -19,6 +19,16 @@ def test_allow_only_bound_run(monkeypatch):
              run_attempt=1,status='completed',conclusion='action_required',repository=repo,actor=user,
              head_repository=fork,head_sha=sha,head_branch=head['ref'],pull_requests=[],created_at=created)
     files=[dict(filename='internal/query/query.go',status='modified',patch='+ok',additions=1)]
+    failed=dict(run,run_attempt=2,conclusion='failure')
+    ci.check_run(row,pr,failed,trusted,failed=True,approval=run)
+    for previous in (None,dict(run,conclusion='failure'),dict(run,id=55),dict(run,head_sha='c'*40),
+                     dict(run,run_attempt=2),dict(run,actor=dict(id=999))):
+        with pytest.raises(ValueError):
+            ci.check_run(row,pr,failed,trusted,failed=True,approval=previous)
+    with pytest.raises(ValueError):
+        ci.check_run(row,pr,dict(failed,run_attempt=3),trusted,failed=True,approval=run)
+    with pytest.raises(ValueError):
+        ci.check_run(row,pr,dict(failed,conclusion='action_required'),trusted,approval=run)
     called=[]
     def api(path,*args):
         if args:

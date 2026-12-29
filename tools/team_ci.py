@@ -46,7 +46,14 @@ def check_files(pr, files):
                             '\n'.join(added)), 'manual inspection')
 
 
-def check_run(row, pr, run, trusted, *, failed=False):
+def check_run(row, pr, run, trusted, *, failed=False, approval=None):
+    # A fork approval may consume attempt 1 without executing any checks.
+    # Accept that lineage for failure diagnosis only, never to approve a rerun.
+    if approval is not None:
+        check(failed and type(run.get('id')) is int and run['id']>0
+              and approval.get('id')==run['id'] and approval['actor']['id']==run['actor']['id'],
+              'approval mismatch')
+        check_run(row,pr,approval,trusted)
     actor=run['actor']
     owner_sync=(actor.get('login','').lower()=='ivanarama' and actor['id']==83814559
                 and row.get('sync_previous') and row.get('sync_base'))
@@ -55,7 +62,7 @@ def check_run(row, pr, run, trusted, *, failed=False):
         check(commit['sha']==row['revision'] and [p['sha'] for p in commit['parents']]==
               [row['sync_previous'],row['sync_base']], 'sync parents')
     check(run['event']=='pull_request' and run['path']==WORKFLOW and run['workflow_id']==WORKFLOW_ID
-          and run['run_attempt']==1 and run['status']=='completed'
+          and run['run_attempt']==(2 if approval is not None else 1) and run['status']=='completed'
           and (run['conclusion'] in ('failure','cancelled') if failed else run['conclusion']=='action_required')
           and run['repository']['id']==BASE_ID and run['head_sha']==row['revision']
           and run['head_repository']['id']==trusted['fork'] and (actor['id']==trusted['user'] or owner_sync)
