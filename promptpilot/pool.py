@@ -393,6 +393,18 @@ class Coordinator:
                             and db.execute("SELECT 1 FROM refill WHERE repo=?", (node["repo"],)).fetchone()):
                         self.refill(db, node, now, wake)
                 reply = {"stages": assigned, "wake": wake}
+                attempts = data.get("paused_fix")
+                if (attempts and "fix" in assigned and not data.get("paused")
+                        and not self.node_paused(db, name) and in_hours(self.hours.get(name), now)
+                        and self.routing.get(node["repo"], {}).get("adaptive")
+                        and db.execute("SELECT 1 FROM queue WHERE repo=? AND stage='fix' AND enabled",
+                                       (node["repo"],)).fetchone()):
+                    rid = pool_routing.repeated_issue(db, node, attempts, pool_meter.cache(now, node["repo"]), now)
+                    if rid:
+                        for blocked in self.fix_cooldowns(db, now):
+                            if blocked["run_id"] == rid:
+                                reply["isolated_fix"] = dict(blocked, attempts=attempts)
+                                break
                 if data.get('sync') is True and 'merge' in assigned:
                     if __package__:
                         from .pool_sync import plan
@@ -638,9 +650,11 @@ class Coordinator:
                   AND finished>? AND phase='done' AND status='completed'
             )
             SELECT a.repo,a.number,a.finished+14400 AS until,a.id AS run_id,a.revision,e.ci
-            FROM recent a JOIN recent b USING(repo,number,revision)
+            FROM recent a JOIN recent b USING(repo,number)
             LEFT JOIN fix_evidence e ON e.run=a.id
             WHERE a.seq=1 AND b.seq=2 AND a.finished+14400>?
+              AND (a.revision=b.revision OR EXISTS
+                   (SELECT 1 FROM fix_repeat t WHERE t.run=a.id AND t.previous=b.id))
               AND coalesce(e.cleared,0)=0
               AND a.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
               AND b.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')

@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS companion_wake(
  repo TEXT PRIMARY KEY, owner INTEGER NOT NULL, node TEXT NOT NULL, sent INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS fix_evidence(
  run INTEGER PRIMARY KEY, ci TEXT, cleared INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS fix_repeat(
+ run INTEGER PRIMARY KEY, previous INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS intake_signature(
  repo TEXT, node TEXT, stage TEXT, run INTEGER, signature TEXT,
  PRIMARY KEY(repo,node,stage));
@@ -159,6 +161,43 @@ def changed_target(row, revision, finished, now, previous_ci):
         except (KeyError, ValueError, AttributeError):
             pass
     return False
+
+
+def repeated_issue(db, node, attempts, mirror, now):
+    """Confirm two matching, worker-reported automatic stops across an issue decision."""
+    if not isinstance(attempts, list) or len(attempts) != 2 or not all(
+            isinstance(a, str) and 0 < len(a) < 120 for a in attempts):
+        return None
+    repo = node["repo"]
+    rows = db.execute("""SELECT id,attempt,number,revision,result,started,finished FROM runs
+        WHERE repo=? AND node=? AND stage='fix' AND exact=1 AND number IS NOT NULL
+        AND finished>? AND phase='done' AND status='completed' ORDER BY id DESC LIMIT 2""",
+        (repo, node["name"], now-86400)).fetchall()
+    if len(rows) != 2:
+        return None
+    last, prev = rows
+    if (attempts != [prev["attempt"], last["attempt"]] or attempts[0] == attempts[1]
+            or prev["number"] != last["number"] or last["finished"] + 14400 <= now
+            or last["result"] != "НУЖЕН ЧЕЛОВЕК" or prev["result"] != last["result"]
+            or db.execute("""SELECT 1 FROM runs WHERE repo=? AND number=? AND stage='fix'
+                AND id>? AND id<>?""", (repo,last["number"],prev["id"],last["id"])).fetchone()
+            or db.execute("SELECT 1 FROM fix_recovery WHERE repo=? AND number=?",
+                          (repo,last["number"])).fetchone()):
+        return None
+    if last["revision"] != prev["revision"]:
+        row = target(mirror, repo, last["number"], now)
+        if (row.get("pr") is not False or "approved" not in row.get("labels", [])
+                or set(row["labels"]) & {"manual", "hold", "needs-decision", "plan-needed", "plan-in-review"}):
+            return None
+        try:
+            updated = datetime.fromisoformat(row["updated"].replace("Z", "+00:00"))
+            if not updated.tzinfo or not prev["finished"] < updated.timestamp() < last["started"]:
+                return None
+        except (AttributeError, TypeError, ValueError, KeyError, OverflowError):
+            return None
+        db.execute("DELETE FROM fix_repeat WHERE run IN (SELECT id FROM runs WHERE finished<=?)", (now-14400,))
+        db.execute("INSERT OR IGNORE INTO fix_repeat VALUES(?,?)", (last["id"],prev["id"]))
+    return last["id"]
 
 
 def intake_key(mirror, repo, now, excluded):

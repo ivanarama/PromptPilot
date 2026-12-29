@@ -328,6 +328,47 @@ def merge_git_status(queue, task):
     return "ok"
 
 
+def paused_fix(client, rows):
+    """Share attempt IDs only, never local reports or the text of a human decision."""
+    if not client.config.get("fix_config"):
+        return None
+    from . import db, pipeline_insights as pi
+    for row in rows:
+        if not row["paused"] or row["ended"]:
+            continue
+        try:
+            record = json.loads(db.get_setting(db._pipeline_repeat_blocker_pause_key(row["id"]), "{}"))
+            if record.get("kind") != "repeated_blocker":
+                continue
+            attempts = []
+            for key in ("previous_task_id", "current_task_id"):
+                task = db.get_task(record[key])
+                if (not task or not task.started_at or task.series_id != row["id"]
+                        or task.status.value != "completed" or task.verdict != "НУЖЕН ЧЕЛОВЕК"):
+                    break
+                match = pi._matching_queue(task)
+                if (not match or match[2]["id"] != "fix"
+                        or match[1]["repository"].lower() != client.config["repository"]):
+                    break
+                attempts.append(f"{task.id}@{task.started_at.isoformat()}")
+            if len(attempts) == 2:
+                return row["id"], record["current_task_id"], attempts
+        except (KeyError, AttributeError, ValueError, TypeError):
+            continue
+    return None
+
+
+def resume_isolated_fix(client, paused, reply):
+    from . import db
+    isolated = reply.get("isolated_fix") or {}
+    if (paused and isolated.get("repo") == client.config["repository"]
+            and isolated.get("attempts") == paused[2] and isolated.get("until", 0) > time.time()
+            and db.resume_resolved_pipeline_blocker(paused[0], paused[1])):
+        print(f"Pool FIX resumed with #{isolated['number']} temporarily excluded", flush=True)
+        return True
+    return False
+
+
 def announce(stop):
     from . import db, pipeline_insights as pi
     client = Client.local()
@@ -409,10 +450,14 @@ def announce(stop):
                         info.get("balance") and any(info.get(k, [0])[0] >= 90 for k in ("300", "10080"))):
                     ready.clear()
                     watch = None
+                paused = paused_fix(client, rows)
                 reply = client.call("hello", filters=filters, fleet=info, activity=window(), models=", ".join(sorted(models))[:500],
+                                    **({"paused_fix": paused[2]} if paused else {}),
                                     available=list(ready), paused=db.is_paused(), merge_watch=bool(watch),
                                     paired_review=client.config.get("signed_review") is True,
                                     idle_meter=bool(idle_login), sync=(pi.DB_DIR/'pool-sync.enabled').is_file())
+                if paused:
+                    resume_isolated_fix(client, paused, reply)
                 if 'sync' in reply:
                     from .pool_sync import save
                     try:

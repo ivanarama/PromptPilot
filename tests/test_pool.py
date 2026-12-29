@@ -1805,6 +1805,59 @@ def test_pool_fix_cooldown_follows_revision_across_nodes(hub, next_revision, mon
     assert not request(0, "claim", **offer())["excluded"]
 
 
+@pytest.mark.parametrize("fault", ["ok","late","stale","before","hold","pr","replay","wrong_node","disabled"])
+def test_fix_repeat_across_decision_isolates_only_rechecked_issue(hub, monkeypatch, fault):
+    from datetime import datetime, timezone
+    server, _, req = hub
+    server.routing[REPO] = dict(order={}, max_parallel=3, adaptive=True)
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    for i, rev in enumerate("ab"):
+        ticket = req(0, "claim", **dict(offer(),attempt=f"{i}@time"))["ticket"]
+        req(0, "bind", ticket=ticket, number=72, revision=rev*40)
+        assert req(0, "finish", ticket=ticket, status="completed",result="НУЖЕН ЧЕЛОВЕК")=={"ok":True}
+        now += 30
+    changed = now - dict(late=5,before=90).get(fault,45)
+    row = dict(number=72,pr=fault=="pr",labels=["approved"],comments=2,updated=datetime.fromtimestamp(
+        changed, timezone.utc).isoformat())
+    if fault=="hold":
+        row["labels"].append("hold")
+    if fault=="disabled":
+        req(None,"schedule",repo=REPO,stage="fix",enabled=False,cooldown=0)
+    mirror = dict(repo=REPO,mode="app",scanned=1,generation=2 if fault=="stale" else 1,
+                  captured=now,rows={"72":row},last_event=now)
+    monkeypatch.setattr(pool.pool_meter,"cache",lambda *args:mirror)
+    attempts=["0@time","1@time" if fault!="replay" else "0@time"]
+    who = 1 if fault=="wrong_node" else 0
+    reply=req(who,"hello",available=[],paused_fix=attempts)
+    if fault!="ok":
+        assert "isolated_fix" not in reply and not req(None,"status")["fix_cooldowns"]
+        return
+    assert reply["isolated_fix"]["number"]==72 and reply["isolated_fix"]["attempts"]==attempts
+    assert req(0,"hello",available=[],paused_fix=attempts)["isolated_fix"]==reply["isolated_fix"]
+    mirror["generation"]=2
+    assert req(1,"claim",**offer())["excluded"]==[72]
+    row["updated"]=datetime.fromtimestamp(now,timezone.utc).isoformat()
+    mirror["scanned"]=2
+    assert not req(None,"status")["fix_cooldowns"]
+    assert "isolated_fix" not in req(0,"hello",available=[],paused_fix=attempts)
+
+
+def test_automatic_fix_resume_requires_current_matching_receipt(monkeypatch):
+    from types import SimpleNamespace
+    from promptpilot import db
+    client=SimpleNamespace(config=dict(repository=REPO))
+    seen=[]
+    monkeypatch.setattr(db,"resume_resolved_pipeline_blocker",lambda s,t: seen.append((s,t)) or True)
+    paused=(3,87,["85@1","87@2"])
+    proof=dict(repo=REPO,attempts=paused[2],until=int(time.time())+1000,number=72)
+    for bad in [dict(repo="another/repo"),dict(attempts=["85@1","87@3"]),dict(until=0)]:
+        assert not pool_worker.resume_isolated_fix(client,paused,dict(isolated_fix=dict(proof,**bad)))
+    assert not seen
+    assert pool_worker.resume_isolated_fix(client,paused,dict(isolated_fix=proof))
+    assert seen==[(3,87)]
+
+
 @pytest.mark.parametrize("event", ["approved", "head", "ci"])
 def test_fresh_change_withdraws_only_matching_fix_penalty(hub, monkeypatch, event):
     from datetime import datetime, timezone
