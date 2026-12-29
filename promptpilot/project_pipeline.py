@@ -2004,7 +2004,12 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
             return result
         # Only a confirmed, unbound third round may yield to independent
         # content. Never bypass a reservation, recovery or integration gate.
-        if (not os.getenv("PP_POOL_CONFIG") or routing_policy["enabled"] or owner
+        from .fallback_handoff import INTEGRATION_MERGE_STAGES
+        # A validated MERGE owner lives outside the executable content
+        # queue. It does not reserve unrelated signed reviews.
+        independent = (config.get("fallback_handoff") == "target-v1"
+                       and owner.get("stage") in INTEGRATION_MERGE_STAGES)
+        if (not os.getenv("PP_POOL_CONFIG") or routing_policy["enabled"] or (owner and not independent)
                 or reservation is not None or parallel_selected or item.get("stage") != "review"
                 or config.get("review_completion_gate") != "target-v1"
                 or result != {"action": "fallback",

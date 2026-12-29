@@ -689,8 +689,9 @@ def _parallel_optin_config(tmp_path, monkeypatch, replicas):
 
 @pytest.mark.parametrize("excluded", [True, False])
 @pytest.mark.parametrize("with_next", [True, False])
+@pytest.mark.parametrize("merging", [False, True])
 def test_pool_escalation_after_skipped_head_requires_exact_review(
-        tmp_path, monkeypatch, excluded, with_next):
+        tmp_path, monkeypatch, excluded, with_next, merging):
     monkeypatch.setattr("promptpilot.review_routing_policy.off_fence", lambda *_: None)
     config = _parallel_optin_config(tmp_path, monkeypatch, 1)
     config["integration_only_handoff"] = True
@@ -703,6 +704,10 @@ def test_pool_escalation_after_skipped_head_requires_exact_review(
         items.append(ordinary)
     health = dict(state="green", findings=[], integration_owner=None, review_candidates=items,
                   content_review_candidates=items, merge_executable=[])
+    if merging:
+        owner = dict(number=99, head="b"*40, stage="integration-merge-recovery")
+        health.update(state="yellow", integration_owner=owner, merge_executable=[owner],
+                      findings=[dict(code="single_flight_barrier", severity="yellow", pr=99)])
     monkeypatch.setattr(pp, "run_health", lambda *_args, **_kwargs: health)
     checked = []
 
