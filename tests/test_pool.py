@@ -464,6 +464,75 @@ def test_routing_drain_for_ready_merge_and_keep_other_repositories_unchanged(hub
     assert call(2, "hello", available=["merge"])["wake"] == ["merge"]
 
 
+@pytest.mark.parametrize("case", [
+    "green", "changed", "hold", "pending", "other-sha", "stale", "partial", "paused",
+    "already-reviewed", "unconfirmed", "manual", "disabled", "other-repo", "dirty",
+])
+def test_base_sync_wakes_review_once_for_fresh_green_head(hub, monkeypatch, case):
+    server, _, req = hub
+    enable_dispatch(server)
+    now = int(pool.time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    req(None, "idle-dispatch", repo=REPO, enabled=case != "manual")
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=900, enabled=case != "disabled")
+    if case == "paused":
+        req(None, "node-pause", node="second", paused=True)
+    head = "a"*40
+    item = dict(number=42, pr=True, draft=False, head=head, ci="SUCCESS",
+                labels=["ship", "reviewed"], merge_state="CLEAN")
+    snapshot = dict(repo=REPO, mode="app", generation=2, scanned=2, captured=now,
+                    rows={"42": item}, last_event=now)
+    if case == "changed":
+        snapshot["changed"] = [42]
+    elif case == "hold":
+        item["labels"].append("hold")
+    elif case == "pending":
+        item["ci"] = "PENDING"
+    elif case == "other-sha":
+        item["head"] = "b"*40
+    elif case == "stale":
+        snapshot["captured"] -= 300
+    elif case == "partial":
+        snapshot["scanned"] = 1
+    elif case == "other-repo":
+        snapshot["repo"] = "other/repo"
+    elif case == "dirty":
+        item["merge_state"] = "DIRTY"
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *a, **kw: snapshot)
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE queue SET due=? WHERE stage='review'", (now+800,))
+        db.execute("""INSERT INTO merge_observations(repo,number,head,created,confirmed,ready)
+                      VALUES(?,42,?,?,?,1)""", (REPO,head,now-500,case != "unconfirmed"))
+        if case == "already-reviewed":
+            db.execute("""INSERT INTO runs(id,repo,token,stage,number,revision,started,finished)
+                          VALUES(1,?,'old','review',42,?,?,?)""", (REPO,head,now-400,now-100))
+            db.execute("INSERT INTO bound_integration VALUES(1)")
+    assert req(1, "hello", available=["review"])["wake"] == (["review"] if case=="green" else [])
+    with sqlite3.connect(server.db) as db:
+        assert db.execute("SELECT due,cooldown FROM queue WHERE stage='review'").fetchone() == (
+            now if case=="green" else now+800, 900)
+        assert db.execute("SELECT count(*) FROM integration_notice").fetchone()[0] == int(case=="green")
+        db.execute("DELETE FROM requests")
+        db.execute("UPDATE queue SET due=? WHERE stage='review'", (now+600,))
+    assert not req(1, "hello", available=["review"])["wake"]
+
+
+def test_integration_completion_advances_existing_merge_timer(hub):
+    server, _, req = hub
+    enable_dispatch(server)
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=900, enabled=True)
+    req(None, "schedule", repo=REPO, stage="merge", cooldown=300, enabled=True)
+    req(None, "idle-dispatch", repo=REPO, enabled=True)
+    ticket = req(1,"claim",**offer("review",False),signed_review=True)["ticket"]
+    req(1,"bind",ticket=ticket,integration=True,number=42,revision="a"*40)
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE queue SET due=? WHERE stage='merge'", (int(pool.time.time())+250,))
+    req(1,"finish",ticket=ticket,status="completed",result="ГОТОВО")
+    assert req(0,"hello",available=["merge"])["wake"] == ["merge"]
+
+
 def test_integration_wait_wakes_review_before_another_merge(hub, monkeypatch):
     server, _, call = hub
     enable_dispatch(server)

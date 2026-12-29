@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS queue (
  cooldown INTEGER DEFAULT 900, PRIMARY KEY(repo,stage));
 CREATE TABLE IF NOT EXISTS merge_priority (
  repo TEXT PRIMARY KEY, signature TEXT NOT NULL, sent INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS integration_notice (
+ repo TEXT, number INTEGER, head TEXT, sent INTEGER NOT NULL, PRIMARY KEY(repo,number,head));
 CREATE TABLE IF NOT EXISTS requests (
  repo TEXT, stage TEXT, queued INTEGER, notified_until INTEGER DEFAULT 0, PRIMARY KEY(repo,stage));
 CREATE TABLE IF NOT EXISTS runs (
@@ -333,6 +335,9 @@ class Coordinator:
                 wake = []
                 if not data.get("paused") and not db.execute(
                         "SELECT 1 FROM runs WHERE node=? AND finished IS NULL", (name,)).fetchone():
+                    if ("review" in assigned and "review" in enabled
+                            and self.routing.get(node["repo"], {}).get("adaptive")):
+                        self.ready_integration(db, node["repo"], now)
                     reviewing = node["repo"] in self.routing and pool_routing.waiting_review(db, node["repo"], now, STALE)
                     if reviewing:
                         self.wake_stage(db, node["repo"], "review", now)
@@ -509,6 +514,8 @@ class Coordinator:
                         and db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (run["repo"],)).fetchone()):
                     # Remember the handoff even while another node is finishing FIX.
                     # A wake requests normal MERGE election, never approval of a PR.
+                    if self.routing.get(run["repo"], {}).get("adaptive"):
+                        self.advance_poll(db, run["repo"], "merge", now)
                     self.wake_stage(db, run["repo"], "merge", now)
                 if status == "pending" and result.startswith("Бюджет GitHub API"):
                     # Avoid repeating a full scan on this node after the execution
@@ -824,6 +831,45 @@ class Coordinator:
             db.execute("UPDATE observations SET skips=skips+1 WHERE repo=?", (repo,))
         db.execute("UPDATE observations SET owner=NULL,ticket=NULL,expires=0,due=? WHERE repo=?", (due, repo))
         return {"wait": max(1, due-now)}
+
+    @staticmethod
+    def advance_poll(db, repo, stage, now):
+        # Shorten only the normal inter-poll delay. No change to cooldown, node
+        # backoff, quotas, enabled stages, existing tickets or election rules.
+        db.execute("""UPDATE queue SET due=? WHERE repo=? AND stage=? AND enabled
+                      AND due>? AND due<=?+cooldown""", (now, repo, stage, now, now))
+
+    def ready_integration(self, db, repo, now):
+        """A fresh green base sync can wake one REVIEW without another MERGE probe."""
+        row = db.execute("""SELECT m.number,m.head,m.created FROM merge_observations m
+            JOIN idle_dispatch i USING(repo) JOIN queue q USING(repo)
+            WHERE m.repo=? AND q.stage='review' AND q.enabled AND m.ready AND m.confirmed
+              AND m.created BETWEEN ? AND ?
+              AND NOT EXISTS (SELECT 1 FROM runs WHERE repo=m.repo AND finished IS NULL)
+            ORDER BY m.created DESC, m.rowid DESC LIMIT 1""", (repo, now-86400, now)).fetchone()
+        if not row:
+            return
+        key = repo, row["number"], row["head"]
+        if db.execute("""SELECT 1 FROM integration_notice WHERE repo=? AND number=? AND head=?
+                UNION ALL SELECT 1 FROM runs r JOIN bound_integration b ON b.run=r.id
+                  WHERE r.repo=? AND r.number=? AND r.revision=? AND r.started>=? LIMIT 1""",
+                      (*key, *key, row["created"])).fetchone():
+            return
+        snapshot = pool_meter.cache(now, repo)
+        if (not snapshot or snapshot.get("mode") != "app" or snapshot.get("failure")
+                or snapshot.get("repo") != repo or snapshot.get("generation") is None
+                or snapshot["generation"] != snapshot.get("scanned")
+                or not max(row["created"], now-299) <= snapshot.get("captured", 0) <= now
+                or row["number"] in snapshot.get("changed", [])):
+            return
+        item = snapshot.get("rows", {}).get(str(row["number"]))
+        if (not item or item.get("review") == "CHANGES_REQUESTED"
+                or [row["number"], row["head"]] not in pool_flow.candidates(snapshot, now)):
+            return
+        db.execute("DELETE FROM integration_notice WHERE sent<?", (now-86400,))
+        db.execute("INSERT INTO integration_notice VALUES(?,?,?,?)", (*key, now))
+        self.advance_poll(db, repo, "review", now)
+        self.wake_stage(db, repo, "review", now)
 
     def prioritize_merge(self, db, node, now):
         repo = node["repo"]
