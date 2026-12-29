@@ -106,8 +106,9 @@ def test_pool_delay_only_uses_checker_allowlist(monkeypatch):
     monkeypatch.setattr(routing,"preflight",lambda *a:dict(enabled=False))
     monkeypatch.setattr(routing,"off_fence",lambda *a:None)
     monkeypatch.setattr(ci,"wait_for_ci",lambda *a:"CI failure")
-    monkeypatch.setattr(p,"_dispatch_review",lambda gh,c,item,*args,**kw:dict(number=item["number"],parallel=kw["parallel_selected"]))
+    monkeypatch.setattr(p,"_dispatch_review",lambda gh,c,item,*args,**kw:dict(
+        action="audit",number=item["number"],parallel=kw["parallel_selected"]))
     assert p.next_review(None,cfg)["action"]=="wait"
     health["parallel_review_candidates"]=[independent]
-    assert p.next_review(None,cfg)==dict(number=11,parallel=True)
+    assert p.next_review(None,cfg)==dict(action="audit",number=11,parallel=True)
     assert health["review_candidates"]==[owner] and not health["merge_executable"]

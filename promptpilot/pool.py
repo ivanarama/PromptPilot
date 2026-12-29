@@ -338,11 +338,18 @@ class Coordinator:
                         self.wake_stage(db, node["repo"], "review", now)
                     elif "merge" in assigned and "merge" in enabled:
                         self.prioritize_merge(db, node, now)
+                    if ("fix" in enabled and "fix" in assigned and node["repo"] in self.routing
+                            and db.execute("""SELECT 1 FROM runs WHERE repo=? AND stage='fix'
+                                AND finished>? AND result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК') LIMIT 1""",
+                                           (node["repo"], now-14400)).fetchone()):
+                        self.fix_cooldowns(db, now)
                     for row in db.execute("""SELECT r.stage,
                             EXISTS (SELECT 1 FROM runs WHERE repo=r.repo AND finished IS NULL) AS busy
                         FROM requests r JOIN queue q USING(repo,stage)
                         WHERE r.repo=? AND q.enabled AND r.notified_until<=? AND q.due<=?
-                        ORDER BY (r.stage='merge') DESC,r.queued""", (node["repo"], now, now)):
+                        ORDER BY (r.stage='merge') DESC,
+                            CASE WHEN ? THEN CASE r.stage WHEN 'review' THEN 1 WHEN 'fix' THEN 2 ELSE 3 END END,
+                            r.queued""", (node["repo"], now, now, bool(self.routing.get(node["repo"],{}).get("adaptive")))):
                         stage = row["stage"]
                         if reviewing and stage != "review":
                             continue
@@ -558,25 +565,44 @@ class Coordinator:
     @staticmethod
     def fix_cooldowns(db, now):
         """Two consecutive terminal blockers on a bound target, across all nodes."""
-        return [dict(row) for row in db.execute("""
+        rows = db.execute("""
             WITH recent AS (
                 SELECT repo,number,revision,finished,result,id,
                        row_number() OVER (PARTITION BY repo,number ORDER BY id DESC) AS seq
                 FROM runs WHERE stage='fix' AND exact=1 AND number IS NOT NULL
                   AND finished>? AND phase='done' AND status='completed'
             )
-            SELECT a.repo,a.number,a.finished+14400 AS until,a.id AS run_id
+            SELECT a.repo,a.number,a.finished+14400 AS until,a.id AS run_id,a.revision,e.ci
             FROM recent a JOIN recent b USING(repo,number,revision)
+            LEFT JOIN fix_evidence e ON e.run=a.id
             WHERE a.seq=1 AND b.seq=2 AND a.finished+14400>?
+              AND coalesce(e.cleared,0)=0
               AND a.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
               AND b.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
               AND NOT EXISTS (SELECT 1 FROM fix_recovery f
                               WHERE f.repo=a.repo AND f.number=a.number)
             ORDER BY a.repo,a.number
-        """, (now-86400, now))]
+        """, (now-86400, now)).fetchall()
+        mirror = pool_meter.cache(now) if rows else None
+        pending = []
+        for repo, number, until, rid, revision, ci in rows:
+            row = pool_routing.target(mirror, repo, number, now)
+            if pool_routing.changed_target(row, revision, until-14400, now, ci):
+                db.execute("INSERT OR REPLACE INTO fix_evidence VALUES(?,?,?)", (rid,ci,now))
+                if db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (repo,)).fetchone():
+                    Coordinator.wake_stage(db, repo, "fix", now)
+            else:
+                pending.append(dict(repo=repo, number=number, until=until, run_id=rid))
+        return pending
 
     def finish_receipt(self, db, run, now):
         if run["stage"] == "fix" and run["exact"] and run["number"]:
+            if not run["finished"]:
+                row = pool_routing.target(pool_meter.cache(now), run["repo"], run["number"], now)
+                ci = row.get("ci") if row.get("head") == run["revision"] else None
+                db.execute("INSERT OR IGNORE INTO fix_evidence(run,ci) VALUES(?,?)", (run["id"], ci))
+                db.execute("DELETE FROM fix_evidence WHERE run IN (SELECT id FROM runs WHERE finished<?)",
+                           (now-86400,))
             for item in self.fix_cooldowns(db, now):
                 if item["run_id"] == run["id"]:
                     return {"ok": True, "fix_cooldown": item}
@@ -994,6 +1020,11 @@ class Coordinator:
         db.execute("DELETE FROM budget_wait WHERE name=?", (node["name"],))
         rid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
         if rule:
+            if rule["adaptive"] and stage in ("fix", "plan") and not recovery:
+                key = pool_routing.intake_key(mirror, repo, now, set(cooldowns) | {p["number"] for p in peers})
+                if key:
+                    db.execute("INSERT OR REPLACE INTO intake_signature VALUES(?,?,?,?,?)",
+                               (repo, node["name"], stage, rid, key))
             db.execute("DELETE FROM dispatch_wait WHERE repo=? AND stage=?", (repo, stage))
             db.execute("DELETE FROM dispatch_denied WHERE run IN (SELECT id FROM runs WHERE finished IS NOT NULL)")
             if denied:

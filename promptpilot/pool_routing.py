@@ -1,8 +1,15 @@
 """Optional scheduler preferences. Hints only narrow a worker's live election."""
+from datetime import datetime
+import hashlib
 import json
 import re
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS fix_evidence(
+ run INTEGER PRIMARY KEY, ci TEXT, cleared INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS intake_signature(
+ repo TEXT, node TEXT, stage TEXT, run INTEGER, signature TEXT,
+ PRIMARY KEY(repo,node,stage));
 CREATE TABLE IF NOT EXISTS dispatch_wait(
  repo TEXT, stage TEXT, preferred TEXT, started INTEGER, notified INTEGER,
  PRIMARY KEY(repo,stage));
@@ -80,6 +87,48 @@ def fresh(mirror, now):
                 and mirror.get("scanned") == mirror.get("generation"))
 
 
+def target(mirror, repo, number, now):
+    if (not fresh(mirror, now) or mirror.get("repo") != repo
+            or number in mirror.get("changed", [])):
+        return {}
+    row = mirror.get("rows", {}).get(str(number), {})
+    return row if row.get("number") == number else {}
+
+
+def changed_target(row, revision, finished, now, previous_ci):
+    # Only withdraw the scheduling penalty. The skill still validates the decision and HEAD.
+    labels = set(row.get("labels", []))
+    if labels & {"hold", "manual", "needs-decision"}:
+        return False
+    if row.get("pr") is True:
+        head = row.get("head") or ""
+        return bool(re.fullmatch("[0-9a-f]{40}", head) and (
+            head != revision or (previous_ci in ("PENDING", "FAILURE", "ERROR", "EXPECTED")
+                                 and row.get("ci") == "SUCCESS")))
+    if row.get("pr") is False and labels & {"approved", "ready-fix"}:
+        try:
+            updated = datetime.fromisoformat(row["updated"].replace("Z", "+00:00"))
+            return updated.tzinfo is not None and finished < updated.timestamp() <= now
+        except (KeyError, ValueError, AttributeError):
+            pass
+    return False
+
+
+def intake_key(mirror, repo, now, excluded):
+    if not fresh(mirror, now) or mirror.get("repo") != repo or mirror.get("changed"):
+        return None
+    # CI events on unrelated PRs cannot create room under a work-in-progress cap.
+    data = []
+    for key, item in mirror.get("rows", {}).items():
+        labels = sorted(item.get("labels", []))
+        if item.get("pr"):
+            data.append((key, labels, item.get("draft"), item.get("review"),
+                         item.get("head") if "changes-requested" in labels else None))
+        elif set(labels) & {"approved", "ready-fix", "queue:p0", "ready-plan"}:
+            data.append((key, labels, item.get("updated")))
+    return hashlib.sha256(json.dumps([sorted(data), sorted(excluded)]).encode()).hexdigest()
+
+
 def waiting_review(db, repo, now, ttl):
     """One bounded handoff after the MERGE preflight identifies its prerequisite."""
     row = db.execute("""SELECT stage,result,finished FROM runs WHERE repo=? AND stage IN ('merge','review')
@@ -93,7 +142,7 @@ def waiting_review(db, repo, now, ttl):
 
 def queued_review_due(db, repo, stage, now, ttl):
     """Give a due review one heartbeat window when a whole-repo job releases the pool."""
-    if stage not in ("triage", "plan", "tail"):
+    if stage not in ("triage", "plan", "tail", "fix"):
         return False
     row = db.execute("""SELECT r.queued, q.due, r.notified_until,
             (SELECT MAX(finished) FROM runs WHERE repo=r.repo AND finished>=r.queued)
@@ -197,8 +246,26 @@ def select(db, node, stage, now, peers, excluded, mirror, adaptive, requested):
         full = block["active"] >= (limit(block, mirror, now) if adaptive else block["limit"])
         mask = 2 if full else 1
         eligible = {abs(n) for n, _, flags, _ in block["items"] if flags & mask}
+        if stage == "fix" and adaptive and not requested:
+            # Prefer a live correction over opening yet another PR. Never suppress a
+            # higher-priority issue, and restore normal order after a missed election.
+            rework = [p for n, p, flags, _ in block["items"]
+                      if n > 0 and n not in excluded and flags & mask
+                      and "changes-requested" in mirror["rows"].get(str(n), {}).get("labels", [])]
+            if rework and (not last or last["number"] or now-last["finished"] >= 1200):
+                denied.update(-n for n, p, _, _ in block["items"] if n < 0 and p >= min(rework))
         if full and stage == "fix":
             denied.update(-n for n, _, flags, _ in block["items"] if n < 0 and not flags & mask)
+        if full and adaptive and not requested and not eligible - excluded:
+            key = intake_key(mirror, repo, now, excluded)
+            if key and db.execute("""SELECT 1 FROM intake_signature s JOIN runs r ON r.id=s.run
+                    WHERE s.repo=? AND s.node=? AND s.stage=? AND s.signature=?
+                    AND r.finished BETWEEN ? AND ? AND r.number IS NULL
+                    AND r.result LIKE 'Ограничение приёма задач%'
+                    AND NOT EXISTS(SELECT 1 FROM runs newer WHERE newer.repo=s.repo
+                                   AND newer.stage=s.stage AND newer.id>s.run)""",
+                    (repo, node["name"], stage, key, now-1800, now)).fetchone():
+                return "intake at capacity", denied
         # A changed input, an explicit wake, or expiry always gets a fresh scan.
         if (not requested and block["items"] and not eligible - excluded
                 and mirror["last_event"] <= report["captured"] and now-report["captured"] < 900):

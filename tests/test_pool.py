@@ -1538,6 +1538,80 @@ def test_pool_fix_cooldown_follows_revision_across_nodes(hub, next_revision, mon
     assert not request(0, "claim", **offer())["excluded"]
 
 
+@pytest.mark.parametrize("event", ["approved", "head", "ci"])
+def test_fresh_change_withdraws_only_matching_fix_penalty(hub, monkeypatch, event):
+    from datetime import datetime, timezone
+    _, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    row = dict(number=72, pr=event!="approved", head="a"*40, ci="FAILURE", labels=[], comments=1)
+    mirror = dict(mode="app", repo=REPO, generation=1, scanned=1, captured=now,
+                  rows={"72": row}, last_event=now)
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    for who in (0, 1):
+        ticket = req(who, "claim", **offer())["ticket"]
+        req(who, "bind", ticket=ticket, number=72, revision="a"*40)
+        req(who, "finish", ticket=ticket, status="completed", result="НЕ СМОГ")
+    assert req(None, "status")["fix_cooldowns"]
+    now += 2
+    if event == "approved":
+        row.update(updated=datetime.fromtimestamp(now, timezone.utc).isoformat(), labels=["approved"])
+    elif event == "head":
+        row["head"] = "b"*40
+    else:
+        row["ci"] = "SUCCESS"
+    mirror.update(generation=2)
+    assert req(None, "status")["fix_cooldowns"]
+    mirror.update(scanned=2, captured=now)
+    row["labels"].append("hold")
+    assert req(None, "status")["fix_cooldowns"]
+    row["labels"].remove("hold")
+    assert not req(None, "status")["fix_cooldowns"]
+    mirror["generation"] += 1
+    assert not req(None, "status")["fix_cooldowns"]
+
+
+def test_capacity_repeat_beside_review_expires_when_peer_leaves(hub,monkeypatch):
+    server,_,req=hub
+    now=int(time.time())
+    monkeypatch.setattr(pool.time,"time",lambda:now)
+    server.routing[REPO]=dict(order={},max_parallel=2,adaptive=True)
+    req(None,"assign",node="second",stages=["review"])
+    req(None,"schedule",repo=REPO,stage="review",cooldown=0,enabled=True)
+    ticket=req(1,"claim",**dict(offer("review",False),signed_review=True))["ticket"]
+    req(1,"bind",ticket=ticket,number=22,revision="a"*40)
+    mirror=dict(mode="app",repo=REPO,generation=2,scanned=2,captured=now,last_event=now,rows={})
+    monkeypatch.setattr(pool.pool_meter,"cache",lambda *a:mirror)
+    report=dict(captured=now-2,remaining=999,reset=now+300,
+                stages={"fix":dict(active=12,limit=10,flags=0,pool=850,local=2050,full=2650,
+                                   items=[[-1900,1,0,0]])})
+    req(0,"intake",report=report)
+    first=req(0,"claim",**offer())["ticket"]
+    req(0,"finish",ticket=first,status="pending",result="Ограничение приёма задач")
+    now+=2
+    mirror.update(last_event=now,captured=now,generation=3,scanned=3)
+    assert req(0,"check",**offer())["wait"]=="intake at capacity"
+    req(1,"finish",ticket=ticket,status="completed",result="ГОТОВО")
+    assert req(0,"check",**offer())["ok"]
+
+
+def test_intake_key_ignores_unrelated_ci_but_tracks_eligibility():
+    row = dict(pr=True, draft=True, head="first", labels=[], ci="PENDING")
+    mirror = dict(mode="app", repo=REPO, generation=2, scanned=2, captured=100,
+                  rows={"7":row,"8":dict(pr=False,labels=["approved"],updated="before")})
+    key = lambda: pool.pool_routing.intake_key(mirror, REPO, 101, [])
+    original = key()
+    row.update(ci="SUCCESS",head="second")
+    assert original and key() == original
+    row.update(draft=False)
+    assert key() != original
+    row.update(draft=True)
+    mirror["rows"]["8"]["updated"]="new decision"
+    assert key() != original
+    mirror["generation"] += 1
+    assert key() is None
+
+
 def test_flow_uses_github_and_union_of_overlapping_intervals(hub, monkeypatch):
     coordinator, _, req = hub
     now = int(time.time())
