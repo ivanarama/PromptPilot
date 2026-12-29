@@ -3,7 +3,6 @@ import argparse
 import inspect
 import json
 import re
-import sqlite3
 import time
 from pathlib import Path
 

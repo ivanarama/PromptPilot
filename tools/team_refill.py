@@ -4,7 +4,6 @@ import json
 import re
 import subprocess
 import time
-import sqlite3
 
 REPO = "ivanarama/onebase"
 

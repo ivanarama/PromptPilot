@@ -1,4 +1,4 @@
-import subprocess,time,json,inspect,sqlite3
+import subprocess,time,json,inspect
 from pathlib import Path
 root=Path(__file__).resolve().parent
 def sample(db):
