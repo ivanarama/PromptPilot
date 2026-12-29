@@ -38,6 +38,30 @@ def recoverable(jobs):
             and all(by_name[b] in ('success','cancelled') for b in BUILDS))
 
 
+def macos_capacity(jobs, run):
+    """Distinguish never-assigned hosted Macs from manual cancellations and failed steps."""
+    by_name={j['name']:j for j in jobs}
+    if (len(jobs)!=len(by_name) or set(by_name)!=BUILDS|{GATE,'Dev Pre-Release','Create GitHub Release'}
+            or by_name[GATE]['conclusion']!='success'
+            or any(by_name[n]['conclusion']!='skipped' for n in ('Dev Pre-Release','Create GitHub Release'))):
+        return False
+    missing=[by_name[n] for n in BUILDS if by_name[n]['conclusion']!='success']
+    if not missing:
+        return False
+    for j in missing:
+        if (j['name'] not in ('Build darwin/amd64','Build darwin/arm64')
+                or j['conclusion']!='cancelled' or j.get('steps')!=[] or j.get('runner_id')!=0
+                or j.get('runner_name')!='' or j.get('labels')!=['macos-latest']
+                or j.get('run_id')!=run or j.get('run_attempt')!=1 or type(j.get('id')) is not int):
+            return False
+        notes=api(f"check-runs/{j['id']}/annotations")
+        messages={a.get('message') for a in notes}
+        if not {'The job was not acquired by Runner of type hosted even after multiple attempts',
+                'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.'} <= messages:
+            return False
+    return True
+
+
 def decide(sha):
     release=current(sha,RELEASE)
     if release['status']!='completed' or release['conclusion']=='success':
@@ -48,8 +72,10 @@ def decide(sha):
     if ci['status']!='completed' or ci['conclusion']!='success':
         return 'ci_failed' if ci['status']=='completed' else 'ci_pending',release
     jobs=api(f"actions/runs/{release['id']}/jobs?per_page=100")
-    if jobs['total_count']!=len(jobs['jobs']) or not recoverable(jobs['jobs']):
+    if jobs['total_count']!=len(jobs['jobs']):
         return 'inspect',release
+    if not recoverable(jobs['jobs']):
+        return ('macos_capacity' if macos_capacity(jobs['jobs'],release['id']) else 'inspect'),release
     if api(f'contents/.github/workflows/release.yml?ref={sha}')['sha']!=WORKFLOW:
         return 'workflow_changed',release
     tag=f"build-{int(release['run_number'])}"

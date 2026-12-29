@@ -127,6 +127,28 @@ def test_independent_decision_requires_verifiable_added_line():
     assert not delivery.verify_parents(c,'c','b','a')
 
 
+def test_detects_unassigned_macos_only_with_github_evidence(monkeypatch):
+    jobs=[dict(name=n,conclusion='success') for n in release.BUILDS|{release.GATE}]
+    jobs.extend(dict(name=n,conclusion='skipped') for n in ('Dev Pre-Release','Create GitHub Release'))
+    job=next(j for j in jobs if j['name']=='Build darwin/amd64')
+    job.update(id=42,run_id=7,run_attempt=1,conclusion='cancelled',labels=['macos-latest'],
+               runner_name='',runner_id=0,steps=[])
+    notes=[dict(message='The job was not acquired by Runner of type hosted even after multiple attempts')]
+    def api(path):
+        assert path=='check-runs/42/annotations'
+        return notes
+    monkeypatch.setattr(release,'api',api)
+    assert not release.macos_capacity(jobs,7)
+    notes.append(dict(message='Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.'))
+    assert release.macos_capacity(jobs,7)
+    assert not release.macos_capacity(jobs,8)
+    for change in (dict(steps=[{}]),dict(runner_id=1),dict(run_attempt=2),dict(conclusion='failure')):
+        assert not release.macos_capacity([dict(j,**change) if j is job else j for j in jobs],7)
+    assert not release.macos_capacity(jobs+[job],7)
+    jobs[-1]['conclusion']='success'
+    assert not release.macos_capacity(jobs,7)
+
+
 def test_publishing_never_repeats_partial_build_or_wrong_run(tmp_path,monkeypatch):
     names={**{n:'success' for n in release.BUILDS},release.GATE:'failure',
            'Dev Pre-Release':'skipped','Create GitHub Release':'skipped'}
