@@ -120,6 +120,15 @@ def test_empty_integrating_catalog_only_offers_current_public_advisories(tmp_pat
         assert not calls
         assert mod.coordinator_reviews(db,github,src,mirror)==[1]
         assert db.execute("select stage,number,state from jobs").fetchall()==[('review',1,'queued')]
+        with sqlite3.connect(src) as p:
+            p.executemany("insert into runs values(?,?,null)", [(repo,n) for n in (1,12,13)])
+        db.execute("""insert into jobs(repo,stage,number,state,created,automatic)
+                    values(?,'review',12,'queued',?,0),(?,'review',13,'running',?,1)""",
+                   (repo,now,repo,now))
+        db.commit()
+        assert not mod.coordinator_reviews(db,github,src,mirror)
+        assert db.execute("select number,state from jobs order by number").fetchall()==[
+            (1,'cancelled'),(12,'queued'),(13,'running')]
 
 
 def test_managed_triage(tmp_path):

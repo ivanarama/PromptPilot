@@ -100,6 +100,12 @@ def review_buffer(db, checked=None, *, coordinator=False, advisory=None):
             # The timer attaches the coordinator's catalog read-only.
             occupied = {r[0] for r in db.execute(
                 "SELECT number FROM pool.runs WHERE repo=? AND finished IS NULL", (repo,))}
+            # A signed reviewer may have bound since the previous refresh.
+            # Withdraw only unclaimed automatic offers. Never interrupt a contributor.
+            db.execute("""UPDATE jobs SET state='cancelled', finished=?
+                WHERE repo=? AND stage='review' AND state='queued' AND automatic=1
+                AND member IS NULL AND number IN (SELECT number FROM pool.runs
+                    WHERE repo=? AND finished IS NULL AND number IS NOT NULL)""", (now,repo,repo))
         else:
             occupied = set()
             if (checked is None and db.execute("""SELECT 1 FROM sqlite_master
