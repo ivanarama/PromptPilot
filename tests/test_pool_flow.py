@@ -37,17 +37,26 @@ def test_slice_drafts_require_ordered_steps():
 def test_delivery_outcomes_not_task_verdicts():
     def fetch(path, body):
         if path == "graphql":
+            assert "week_merged:search" in body["query"]
             return {"data": {**{k: {"issueCount": n} for n, k in enumerate(
-                ["issues_in", "issues_out", "prs_in", "prs_out"])},
+                ["issues_in", "issues_out", "prs_in", "prs_out","week_in","week_out","week_merged","pr_open"])},
                 "merged": {"issueCount": 1, "nodes": [
                     dict(createdAt="2026-12-01T00:00:00Z", mergedAt="2026-12-01T02:30:00Z")]}}}
         return dict(total_count=2, workflow_runs=[dict(status="completed", conclusion=c,
                     created_at="2026-12-01T00:00:00Z") for c in ("success", "failure")])
     result = flow.delivery("org/repo", 1796086800, fetch)
     assert result["median_h"] == 2.5 and result["prs_out"] == 3
+    assert result["week_merged"] == 6 and result["pr_open"] == 7
     assert result["releases"] == 2 and result["successful"] == 1
     with pytest.raises(ValueError):
         flow.delivery("org/repo", 1796086800, lambda *_: {"errors": ["unavailable"]})
+
+
+def test_utilization_clips_at_day_and_does_not_count_active_or_failed_as_done():
+    run=dict(node='pc',started=0,finished=13700,status='completed',phase='done',result='ГОТОВО')
+    runs=[run,dict(run,started=13700,finished=13800,result='Ограничение приёма задач'),
+          dict(run,started=99900,seen=99925,finished=None,phase='running')]
+    assert flow.utilization(runs,100000,60)=={'pc':dict(busy=225,done=100,intake=100)}
 
 
 def test_blocked_ship_is_not_ready():

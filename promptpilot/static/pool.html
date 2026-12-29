@@ -65,6 +65,17 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 .flow-grid strong{display:block;font-size:26px;color:#193149}
 .flow-grid small{display:block;margin-bottom:4px}
 #flow article{margin:0 0 18px;overflow-wrap:anywhere}#flow a{color:#145398}
+#rates{margin:0 0 14px;background:#fff;padding:10px 16px;border:1px solid #d6e0ec;border-radius:12px}
+#rates .line{justify-content:flex-start;margin-top:12px;gap:18px;flex-wrap:wrap}
+#rates input{width:110px}
+#flow .pace{background:#f3f7fb;border-radius:10px;padding:14px;margin:12px 0}
+#flow .pace strong{font-size:22px}
+#flow .load{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(225px,100%),1fr));gap:12px;margin:14px 0}
+#flow .load>div{padding:12px;border:1px solid #dce4eb;border-radius:10px}
+#flow .load small{display:block;line-height:1.6}
+#flow .load .meter{height:6px;border-radius:4px;background:#ecf0f6;margin:8px 0;overflow:hidden}
+#flow .meter span{display:block;height:100%;background:#92b8d8}
+#flow .meter span span{background:#087d77}
 .meterPlot{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));align-items:end;gap:3px;height:56px;border-bottom:1px solid #c8d7e7;margin:8px 0 3px}
 .meterPlot span{display:flex;align-items:end;height:100%;background:#eef3fa;border-radius:3px 3px 0 0}
 .meterPlot i{display:block;width:100%;border-radius:3px 3px 0 0}
@@ -154,7 +165,13 @@ body.sharing #workFeed{display:block!important}
 <div class="workRow workHead"><span>Задание</span><span>Этап</span><span>Исполнитель</span><span>Состояние</span><span class="timeCol">Длительность</span><span class="timeCol">Начало</span></div>
 <div id="workRows"></div>
 <div class="note line"><span id="workNote"></span><button class="subtle" id="moreWork">Показать ещё</button></div>
-</div></div><div id="metrics"></div><div id="flow"></div>
+</div></div><div id="metrics"></div>
+<details id="rates"><summary>Оценка стоимости слияния</summary>
+<div class="line"><label>Вход без кэша и выход, $ за 1 млн <input id="normalRate" type="number" min="0" step="any" placeholder="Средняя"></label>
+<label>Чтение кэша, $ за 1 млн <input id="cachedRate" type="number" min="0" step="any" placeholder="Ставка"></label></div>
+<small>Укажите средние ставки для своих моделей. Оценка по телеметрии за сутки, без внешних устройств и отдельных проверок ACCEPT. Ставки сохраняются в этом браузере. Расход лимитов подписки может отличаться.</small>
+</details>
+<div id="flow"></div>
 <div class="line"><h2 id="devices">Устройства</h2></div>
 <div id="cards"></div><div id="observations"></div>
 <section id="decisions">
@@ -228,7 +245,7 @@ if(remote){
 }
 $('logout').onclick=()=>location.reload()
 const tabs=[
- ['Обзор конвейера',['metrics','flow','devices','cards','observations']],
+ ['Обзор конвейера',['metrics','rates','flow','devices','cards','observations']],
  ['Задачи',['catalogs','observations']],['Решения владельца',['decisions']],['Симулятор',['sim']],['Этапы',['queues','recoveryPanel']],
  ['Команда',['team']],['GitHub API',['api']],['Запуски',['runs']],['Общая лента',['workFeed']]
 ]
@@ -309,16 +326,49 @@ function tab(i){
 }
 $('nav').onclick=e=>{if(e.target.dataset.tab)tab(+e.target.dataset.tab)}
 tab(remote?8:0)
+for(const id of ['normalRate','cachedRate']){
+ const input=$(id)
+ try{input.value=localStorage.getItem('pp.flow.'+id)??''}catch{}
+ input.oninput=()=>{
+  try{localStorage.setItem('pp.flow.'+id,input.value)}catch{}
+  if(simState)showFlow(simState)
+ }
+}
+function costPerMerge(total,cached,merged,rate,read){
+ if(!merged||!total||cached>total||![rate,read].every(v=>Number.isFinite(v)&&v>=0))return null
+ const estimate=((total-cached)*rate+cached*read)/1e6/merged
+ return Number.isFinite(estimate)?estimate:null
+}
 function showFlow(s){
  const expanded=new Set(Array.from($('flow').querySelectorAll('details[open]'),e=>e.dataset.repo))
  const scope=$('scope').value
  const items=(s.throughput||[]).filter(x=>scope==='*'?s.nodes.some(n=>n.repo===x.repo)&&!x.repo.startsWith('example/'):x.repo===scope)
  $('flow').innerHTML=items.map(x=>{
   const c=x.counts, latest=x.latest, d=x.delivery||{}, g=x.gates
-  const samples=s.nodes.filter(n=>n.repo===x.repo&&s.now-n.seen<180&&n.fleet?.tokens_day?.[0]).map(n=>n.fleet.tokens_day)
+  const machines=s.nodes.filter(n=>n.repo===x.repo&&(s.now-n.seen<=s.stale||x.utilization?.[n.name]))
+  const samples=machines.filter(n=>s.now-n.seen<180&&n.fleet?.tokens_day?.[0]).map(n=>n.fleet.tokens_day)
   const sum=i=>samples.reduce((a,b)=>a+b[i],0)
   const delta=(a,b)=>a>b?'+'+(a-b):String(a-b)
   const fmt=n=>Math.round(n).toLocaleString('ru-RU')
+  const cost=costPerMerge(sum(1),sum(2),d.merged,$('normalRate').valueAsNumber,$('cachedRate').valueAsNumber)
+  const quality=x.participation, accepted=quality?.accepted||0, judged=accepted+(quality?.rejected||0)
+  const week=d.week_merged!=null
+  const trend=d.week_in-d.week_out
+  const pace='<div class="flow-grid pace">'+
+    '<div><small>PR открыто / влито · сутки</small><strong>'+(d.at?d.prs_in+' / '+d.merged:'—')+'</strong>В main</div>'+
+    '<div><small>PR открыто / влито · 7 дней</small><strong>'+(week?d.week_in+' / '+d.week_merged:'—')+'</strong>'+(week?'В среднем '+(d.week_merged/7).toFixed(1)+' слияний в день':'Ждём снимок GitHub')+'</div>'+
+    '<div><small>Открытых PR через неделю</small><strong>'+(week?'≈ '+Math.max(0,d.pr_open+trend):'—')+'</strong>'+(week?'Сейчас '+d.pr_open+' · при балансе '+delta(d.week_in,d.week_out)+' за 7 дней':'Недостаточно данных')+'</div>'+
+    '<div><small>Оценка за слияние · сутки</small><strong>'+(cost==null?'—':cost.toLocaleString('ru-RU',{style:'currency',currency:'USD',maximumFractionDigits:4}))+'</strong>'+
+    (!samples.length?'Нет данных о токенах':!d.merged?'Нет данных о слияниях':cost==null?'Задайте ставки выше':'Узлов с данными '+samples.length+' из '+machines.length)+'</div></div>'
+  const pct=seconds=>Math.min(100,Math.round(seconds/864))
+  const load='<div class="load">'+machines.map(n=>{
+    const u=x.utilization?.[n.name]||{busy:0,done:0,intake:0}
+    return '<div><b>'+esc(n.name)+'</b><small>'+esc(activity(s,n,s.now-n.seen<=s.stale))+'</small>'+
+      '<div class="meter"><span style="width:'+pct(u.busy)+'%"><span style="width:'+(u.busy?Math.min(100,100*u.done/u.busy):0)+'%"></span></span></div>'+
+      '<small>Занят '+pct(u.busy)+'% суток · «Готово» '+pct(u.done)+'% суток<br>Лимит приёма · '+fmt(u.intake/60)+' мин</small></div>'
+  }).join('')+'</div>'
+  const acceptance=quality?'<div>Отчёты участников за 7 дней · принято '+accepted+' из '+judged+' с решением'+
+    (judged?' ('+Math.round(100*accepted/judged)+'%)':'')+' · без решения '+(quality.submitted||0)+'</div>':''
   const results=d.at?'<div class="flow-grid">'+
     '<div><small>Открыто / закрыто PR</small><strong>'+d.prs_in+' / '+d.prs_out+'</strong>Баланс '+delta(d.prs_in,d.prs_out)+'</div>'+
     '<div><small>Открыто / закрыто issues</small><strong>'+d.issues_in+' / '+d.issues_out+'</strong>Баланс '+delta(d.issues_in,d.issues_out)+'</div>'+
@@ -331,7 +381,7 @@ function showFlow(s){
   const waiting=x.ready.map(link).join(', ')
     const e=x.external,sync=x.sync,groups=e?.groups||{},out=e?.outcomes||{}
     const labels={approval:'Проверить допуск CI',ci:'Проверки GitHub',sync:'Обновить из main',failure:'Ошибка CI',
-     conflict:'Конфликт',revision:'Замечания автору',audit:'Независимая проверка',review:'Основное ревью',
+     conflict:'Конфликт',revision:'Замечания автору',audit:'ACCEPT · независимая проверка',review:'Основное ревью',
      owner:'Нужна проверка сопровождающего',changed:'Новый коммит',verify:'Сверить PR',unknown:'Нет свежих данных',hold:'Приостановлено'}
     const missing=s.nodes.filter(n=>n.repo===x.repo&&s.now-n.seen<180&&n.fleet?.ram_wait).length
     const warnings=[x.stalled?'3 часа без слияний при наличии кандидатов с ship':'',missing?'Узлов в ожидании памяти · '+missing:'',
@@ -363,7 +413,7 @@ function showFlow(s){
    '<div><small>Все узлы свободны</small><strong>'+x.idle['24']+'%</strong>За 6 часов · '+x.idle['6']+'%</div>'+
    '<div><small>Отложено из-за GitHub API</small><strong>'+(c.budget||0)+'</strong>Из '+(c.total||0)+' завершённых запусков</div>'+
    '<div><small>Причины остановок</small>Пусто · '+(c.empty||0)+'<br>Ошибка · '+(c.failed||0)+'<br>Нет снимка · '+(c.snapshot||0)+'</div></div>'+
-     notice+results+split+consumption+dispatch+waitingFor+
+     notice+pace+load+results+split+consumption+acceptance+dispatch+waitingFor+
    (g?'<div>Ждут ship · '+(g.waiting||0)+' (из них CLEAN с зелёным CI · '+(g.clean||0)+') · ship со стоп-метками · '+(g.blocked||0)+'</div>':'')+
    '<div>Кандидаты MERGE по данным GitHub · '+(waiting||'—')+' &nbsp; Нужен человек · '+(c.human||0)+' запусков</div>'+
    (blocked.length?'<div>Временная пауза FIX · '+blocked.map(i=>'#'+i.number+' до '+stamp(i.until)).join(', ')+'</div>':'')+'</article>'
@@ -628,6 +678,11 @@ function activity(s,n,live){
  if(runs.length&&ready.some(q=>q.queued&&!parallel(q)))return 'Освобождаем репозиторий для '+ready.find(q=>q.queued&&!parallel(q)).stage.toUpperCase()
  const handoff=routing?.deferred.find(v=>v.node===n.name&&v.reason==='preferred worker available'&&s.now-v.at<s.stale)
  if(handoff)return 'Резерв · '+handoff.stage.toUpperCase()+' передан приоритетному узлу'
+ const recent=routing?.deferred?.find(v=>v.node===n.name&&s.now-v.at<180&&ready.some(q=>q.stage===v.stage))
+ const wait={'intake at capacity':'лимит активных PR','queued review due':'приоритет у REVIEW',
+   'integration review due':'MERGE ждёт REVIEW','no eligible targets':'нет доступных задач',
+   'recent empty queue':'очередь не изменилась','review needs sole ownership':'нужен свободный репозиторий'}
+ if(recent&&wait[recent.reason])return recent.stage.toUpperCase()+' · '+wait[recent.reason]
  if(!runs.length&&ready.every(q=>q.due>s.now))return 'Интервал до '+new Date(Math.min(...ready.map(q=>q.due))*1000).toLocaleTimeString('ru-RU')
  return ready.some(q=>q.queued)?'Запрошен запуск':'Ожидание планировщика'
 }
@@ -856,7 +911,7 @@ async function update(action,data){
 }
 $('login').onsubmit=e=>{e.preventDefault();auth=$('key').value.trim();$('key').value='';update()}
 $('refresh').onclick=()=>update()
-$('panel').oninput=()=>{editing=true}
+$('panel').oninput=e=>{if(!$('rates').contains(e.target))editing=true}
 setInterval(async()=>{
  if($('panel').hidden||document.hidden)return
  if(!editing&&(!['SELECT','INPUT'].includes(document.activeElement.tagName)||$('workFeed').contains(document.activeElement)))return update()

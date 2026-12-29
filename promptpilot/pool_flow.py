@@ -36,11 +36,16 @@ def delivery(repo, now, fetch):
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise ValueError("invalid repository")
     since = datetime.fromtimestamp(now-86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    week = datetime.fromtimestamp(now-7*86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     counts = {"issues_in": "is:issue created:", "issues_out": "is:issue closed:",
               "prs_in": "is:pr created:", "prs_out": "is:pr closed:"}
     query = "query { " + " ".join(
         f'{k}:search(type:ISSUE,first:1,query:"repo:{repo} {q}>={since}"){{issueCount}}'
         for k, q in counts.items())
+    weekly = {"week_in": "created:>="+week, "week_out": "closed:>="+week,
+              "week_merged": "base:main merged:>="+week, "pr_open": "is:open"}
+    query += "".join(f' {k}:search(type:ISSUE,first:1,query:"repo:{repo} is:pr {q}"){{issueCount}}'
+                     for k, q in weekly.items())
     query += (' merged:search(type:ISSUE,first:100,query:"repo:' + repo +
               ' is:pr base:main merged:>=' + since +
               '"){issueCount nodes{... on PullRequest{createdAt mergedAt}}} }')
@@ -50,6 +55,8 @@ def delivery(repo, now, fetch):
     d = data["data"]
     result = {key: d[key]["issueCount"] for key in counts}
     result.update(at=now, merged=d["merged"]["issueCount"])
+    if all(k in d for k in weekly):
+        result.update({k: d[k]["issueCount"] for k in weekly})
     def stamp(value):
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     times = [(stamp(x["mergedAt"])-stamp(x["createdAt"]))/3600 for x in d["merged"]["nodes"]]
@@ -123,12 +130,44 @@ def separation(source,now):
             for state in ('CLEAN','BEHIND','DIRTY')}
 
 
+def participation(path, repo, now):
+    """Count outcomes by submission cohort. Submitted drafts are not accepted work."""
+    if not path:
+        return None
+    from pathlib import Path
+    import sqlite3
+    from contextlib import closing
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=.3)) as db:
+            rows=db.execute("""SELECT state,count(*) FROM jobs WHERE repo=? AND finished BETWEEN ? AND ?
+                AND state IN ('accepted','rejected','submitted') GROUP BY state""",(repo,now-604800,now))
+            return dict(rows)
+    except (sqlite3.Error,OSError):
+        return None
+
+
+def utilization(runs, now, stale):
+    result = {}
+    for r in runs:
+        item = result.setdefault(r["node"], dict(busy=0, done=0, intake=0))
+        end = r["finished"] or now
+        if r["phase"] == "resolved" or (not r["finished"] and r["seen"] < now-stale):
+            end = r["seen"]
+        seconds = max(0, min(now,end)-max(now-86400,r["started"]))
+        item["busy"] += seconds
+        if r["finished"] and r["status"] == "completed" and r["result"] == "ГОТОВО":
+            item["done"] += seconds
+        if (r["result"] or "").startswith("Ограничение приёма задач"):
+            item["intake"] += seconds
+    return result
+
+
 def report(db, now, mirror, stale, team_path=None):
     results = []
     for repo, in db.execute("SELECT DISTINCT repo FROM queue"):
         source = mirror if mirror and mirror["repo"] == repo else None
         history = (source or {}).get("merged_main")
-        runs = list(db.execute("""SELECT started,finished,seen,status,result,phase FROM runs
+        runs = list(db.execute("""SELECT node,started,finished,seen,status,result,phase FROM runs
             WHERE repo=? AND (finished>? OR finished IS NULL) ORDER BY started""", (repo, now-86400)))
         counts = Counter()
         windows = {}
@@ -172,6 +211,7 @@ def report(db, now, mirror, stale, team_path=None):
                      and history["cutoff"]<=now-10800 and not any(at>now-10800 for at,_ in history['events']))
         results.append(dict(repo=repo, delivery=outcome, gates=bottlenecks(source) if fresh else None, idle=windows, counts=dict(counts),
                             external=external(team_path,repo,now), sync=sync, stalled=stalled,
+                            participation=participation(team_path,repo,now), utilization=utilization(runs,now,stale),
                             merged=sum(at > now-86400 for at, _ in events) if complete else None,
                             latest=events[0] if events and events[0][0] >= history["cutoff"] else None,
                             ready=[n for n, _ in candidates(source, now)],
