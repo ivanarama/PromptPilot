@@ -1101,6 +1101,28 @@ def test_launcher_reload_finishes_worker_before_handoff(isolated_db, monkeypatch
     assert isolated_db.worker_runtime_status()["state"] != "online"
 
 
+def test_pending_review_can_wake_signed_peer_beside_bound_fix(hub):
+    server, _, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    server.routing[REPO] = dict(order={}, max_parallel=2, adaptive=True)
+    review = dict(offer("review", False), signed_review=True)
+    first = req(1, "claim", **review)["ticket"]
+    req(1, "bind", ticket=first, number=8, revision="a"*40)
+    req(1, "finish", ticket=first, status="completed", result="ГОТОВО")
+    fix = req(0, "claim", **offer())["ticket"]
+    req(None, "enqueue", repo=REPO, stage="review")
+    assert not req(1, "hello", available=["review"])["wake"]
+    req(0, "bind", ticket=fix, number=10, revision="b"*40)
+    assert not req(1, "hello", available=["review"], paused=True)["wake"]
+    assert req(1, "hello", available=["review"])["wake"] == ["review"]
+    assert not req(1, "hello", available=["review"])["wake"]
+    assert "wait" in req(1, "claim", **offer("review", False))
+    signed = req(1, "claim", **review)
+    assert signed["excluded"] == [10]
+    assert not req(1, "bind", ticket=signed["ticket"], exclusive=True)["ok"]
+
+
 @pytest.mark.parametrize("first", ["fix", "review"])
 def test_signed_review_concurrent_fix(hub, first):
     _, _, req = hub

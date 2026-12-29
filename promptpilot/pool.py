@@ -338,16 +338,28 @@ class Coordinator:
                         self.wake_stage(db, node["repo"], "review", now)
                     elif "merge" in assigned and "merge" in enabled:
                         self.prioritize_merge(db, node, now)
-                    for row in db.execute("""SELECT r.stage FROM requests r JOIN queue q USING(repo,stage)
+                    for row in db.execute("""SELECT r.stage,
+                            EXISTS (SELECT 1 FROM runs WHERE repo=r.repo AND finished IS NULL) AS busy
+                        FROM requests r JOIN queue q USING(repo,stage)
                         WHERE r.repo=? AND q.enabled AND r.notified_until<=? AND q.due<=?
-                        AND (r.stage='fix' OR NOT EXISTS
-                             (SELECT 1 FROM runs WHERE repo=r.repo AND finished IS NULL))
                         ORDER BY (r.stage='merge') DESC,r.queued""", (node["repo"], now, now)):
                         stage = row["stage"]
                         if reviewing and stage != "review":
                             continue
                         if stage in assigned and stage in enabled:
-                            if node["repo"] in self.routing and self.prefer(db, node, stage, now):
+                            if row["busy"] and stage != "fix":
+                                # Only notify a known signed reviewer beside bound FIX work.
+                                # This probe grants no ticket. The worker must claim and bind again.
+                                if (stage != "review" or node["repo"] not in self.routing
+                                        or not db.execute("""SELECT 1 FROM runs WHERE node=? AND repo=?
+                                            AND stage='review' AND exact=1 AND finished>=? LIMIT 1""",
+                                                          (name, node["repo"], now-86400)).fetchone()
+                                        or db.execute("""SELECT 1 FROM runs WHERE repo=? AND finished IS NULL
+                                            AND stage<>'fix'""", (node["repo"],)).fetchone()
+                                        or not self.claim(db, node, {"stage": stage, "signed_review": True},
+                                                          now, True).get("ok")):
+                                    continue
+                            elif node["repo"] in self.routing and self.prefer(db, node, stage, now):
                                 continue
                             db.execute("UPDATE requests SET notified_until=? WHERE repo=? AND stage=?",
                                        (now + STALE, node["repo"], stage))
