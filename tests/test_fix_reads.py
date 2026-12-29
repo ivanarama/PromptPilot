@@ -132,6 +132,80 @@ def test_source_review_pins_both_parents_and_uses_the_canonical_epoch(monkeypatc
         fix_reads.source_review(Source(),42,head)
 
 
+@pytest.mark.parametrize("case", [
+    "orphan", "claimed", "committed", "duplicate", "edited", "untrusted", "deleted", "hold",
+    "wrong_claim", "wrong_ship", "wrong_parent", "wrong_intent", "override", "blocked", "regular",
+])
+def test_integration_review_only_recovers_exact_current_transaction(monkeypatch, case):
+    from promptpilot import project_pipeline as pp
+    old, base, head = "a"*40, "b"*40, "c"*40
+    edges = []
+    snapshot = dict(state="OPEN", labelsComplete=True, headRefOid=head, baseRefName="main",
+                    isDraft=False, edges=edges, labels=["reviewed", "ship"])
+
+    def add(kind, **data):
+        edges.append(dict(cursor=str(len(edges)), node=dict(
+            __typename=kind, id=str(len(edges)), **data)))
+
+    def comment(body):
+        add("IssueComment", author=dict(login="ivanarama"), lastEditedAt=None,
+            fullDatabaseId=str(len(edges)), body=body)
+
+    def conclusion(sha, label="reviewed"):
+        comment(f"Reviewed-SHA: {sha}\nOutcome-Label: {label}\n<!-- pp:review pp:tail=0 -->")
+
+    add("PullRequestCommit", commit=dict(oid=old))
+    previous = pp.epoch(dict(snapshot, headRefOid=old), "ivanarama")["hash"]
+    conclusion(old)
+    comment(f"<!-- pp:review-claim {old} review-comment=1 epoch-sha256={previous} -->")
+    comment(f"<!-- pp:head-reviewed {old} review-comment=1 claim=2 epoch-sha256={previous} -->")
+    add("LabeledEvent", label=dict(name="ship"), actor=dict(login="ivanarama"))
+    comment(f"<!-- pp:base-sync-intent from={old} base={base} review-comment=1 claim=2 "
+            f"completion={33 if case=='wrong_intent' else 3} ship-event=4 previous=none -->")
+    add("PullRequestCommit", commit=dict(oid=head))
+    comment(f"<!-- pp:base-sync-done intent=5 from={old} to={head} base={base} previous=none "
+            f"ship-event={44 if case=='wrong_ship' else 4} -->")
+    current = pp.epoch(snapshot, "ivanarama")["hash"]
+    if case != "regular":
+        conclusion(head, "changes-requested" if case == "blocked" else "reviewed")
+    if case == "edited":
+        edges[-1]["node"]["lastEditedAt"] = "now"
+    if case == "untrusted":
+        edges[-1]["node"]["author"]["login"] = "other"
+    if case == "duplicate":
+        conclusion(head)
+    if case == "override":
+        comment("pp:review-again")
+    if case == "deleted":
+        add("CommentDeletedEvent")
+    if case == "hold":
+        snapshot["labels"].append("hold")
+    if case in ("claimed", "committed", "wrong_claim"):
+        comment(f"<!-- pp:review-claim {head} review-comment={9 if case=='wrong_claim' else 8} "
+                f"epoch-sha256={current} -->")
+    if case == "committed":
+        comment(f"<!-- pp:head-reviewed {head} review-comment=8 claim=9 epoch-sha256={current} -->")
+
+    class Source:
+        def json(self, *args):
+            return dict(sha=head, parents=[dict(sha=old), dict(sha="d"*40 if case=="wrong_parent" else base)])
+    monkeypatch.setattr(fix_reads, "stable_timeline", lambda *_: snapshot)
+    if case in ("regular", "untrusted"):
+        result = fix_reads.source_review(Source(), 42, head, inspect_current=True)
+        assert result["scope"] == "source-review-timeline-only" and "pending" not in result
+    elif case in ("orphan", "claimed"):
+        with pytest.raises(PipelineError, match="not a carry"):
+            fix_reads.source_review(Source(), 42, head)
+        result = fix_reads.source_review(Source(), 42, head, inspect_current=True)
+        assert result["scope"] == "current-review-recovery-only" and "proof" not in result
+        assert result["pending"] == dict(review=8, claim=9 if case=="claimed" else None,
+                                         epoch=current, anchor="6", intent=5, done=7)
+        assert result["mutation_authorized"] is False
+    else:
+        with pytest.raises(PipelineError):
+            fix_reads.source_review(Source(), 42, head, inspect_current=True)
+
+
 def test_second_review_keeps_full_history_and_uses_current_head(monkeypatch):
     from promptpilot import project_pipeline as pp
     head = 'a'*40

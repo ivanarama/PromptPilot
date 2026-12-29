@@ -912,7 +912,8 @@ def test_integration_only_signed_provider(config, monkeypatch):
     assert route["target"]["number"] == 42
     envelope = json.loads(route["prompt"].split("```json\n")[1].split("\n```")[0])
     assert envelope["source_review_command"] == [
-        sys.executable, "-m", "promptpilot.fix_reads", "source-review", "42", "--head", HEAD]
+        sys.executable, "-m", "promptpilot.fix_reads", "source-review", "42", "--head", HEAD, "--inspect-current"]
+    assert "current-review-recovery-only" in route["prompt"]
     assert "gate-fallback" in route["gate_command"]
     preflight["handoff"]["lease"] = "invalid"
     assert pipeline_insights.execution_route(SimpleNamespace(), "/the-skill")["action"] == "block"

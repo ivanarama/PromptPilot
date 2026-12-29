@@ -5124,14 +5124,23 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     pinned = fallback_lease["target"]
                     envelope["source_review_command"] = [
                         _checkpoint_command(command, stage)[0], "-m", "promptpilot.fix_reads",
-                        "source-review", str(pinned["number"]), "--head", pinned["head"]]
+                        "source-review", str(pinned["number"]), "--head", pinned["head"], "--inspect-current"]
                     pre_review_guard += (
-                        "Если проверяешь перенос исходного REVIEW через один base-sync, до затратных "
-                        "тестов выполни source_review_command. Сверь exit=0, JSON, номер, обе ревизии, "
-                        "родителей, anchor, epoch и proof. Учитывай доверенный pp:review-again "
+                        "При проверке одного base-sync до затратных тестов выполни source_review_command. "
+                        "Сверь exit=0, JSON, repository, номер, HEAD и родителей. При ошибке остановись. "
+                        "Если scope=current-review-recovery-only, уже есть заключение текущего HEAD. "
+                        "Перейди к восстановлению незавершённой транзакции в полном legacy-протоколе. "
+                        "Сверь pending, intent/done, epoch, anchor, автора и точный текст. Повторный аудит, "
+                        "перенос старого вердикта и повторная публикация заключения запрещены. "
+                        "При наличии claim не повторяй его. Выполняй лишь недостающие шаги после "
+                        "всех канонических проверок и одноразового gate перед первой мутацией. "
+                        "Служебные поля user и pin разных REST-представлений не сравнивай целиком. "
+                        "Все обязательные поля идентичности, неизменённости и байты тела сверяй строго. "
+                        "Для scope=source-review-timeline-only сверь anchor, epoch и proof исходного HEAD. "
+                        "При другом scope остановись. Учитывай доверенный pp:review-again "
                         "перед новым ревью. Именно его node ID может быть якорем эпохи исходного HEAD. "
-                        "При расхождении остановись без записи. Команда проверяет только историю "
-                        "исходного ревью. Все проверки скилла, дерева, CI, ship и gate обязательны.\n\n"
+                        "При расхождении остановись без записи. Команда не разрешает мутаций. "
+                        "Все проверки скилла, дерева, CI, ship и gate обязательны.\n\n"
                     )
                 if fallback_lease["target"]["stage"] == "pre-review-validation":
                     pre_review_guard = (
