@@ -1,0 +1,8 @@
+[Unit]
+Description=PromptPilot external handoff
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=10s
+[Install]
+WantedBy=timers.target

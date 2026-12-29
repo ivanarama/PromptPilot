@@ -3699,6 +3699,7 @@ def _tool_environment(env_extra=None):
     environment.pop("PP_PROVIDER_OWNERSHIP_KIND", None)
     environment.pop("PP_PIPELINE_TARGET_TOKEN", None)
     environment.pop("PP_PIPELINE_EXCLUDED_NUMBERS", None)
+    environment.pop("PP_POOL_REVIEW_PAIR", None)
     environment.pop("PP_PIPELINE_READY_OWNER_REPO", None)
     environment.pop("PP_TECHNICAL_EXECUTION_NONCE",None)
     if env_extra:
@@ -3884,6 +3885,24 @@ def _fix_target_prompt(envelope: dict, fallback_prompt: str) -> str:
             "финализацию старого FIX. Не копируй одноразовые проверки прошлых кругов. "
             "На опубликованном PP-Fix-Transition сначала проверь recovery и исходный "
             "отчёт отправившего узла. Не повторяй push и тесты опубликованного дерева.\n\n"
+        )
+    if handoff["repository"].lower() == "ivanarama/onebase" and target["stage"] == "fix-issue":
+        runtime = _checkpoint_command(envelope["command"], "fix")[0]
+        envelope = dict(envelope, related_read_command=[
+            runtime, "-m", "promptpilot.fix_reads", "related", str(target["number"])])
+        reads += (
+            "Для проверки ссылок на заявку в открытых PR используй related_read_command "
+            "без собственного фильтра --jq. Команда обходит все страницы REST и ищет "
+            "ссылки в title и body локально. Проверь exit=0, JSON, repository, number и "
+            "массив related. При ошибке или непустом related остановись без изменений. "
+            "Это только чтение. Соблюдай все остальные проверки скилла.\n\n"
+        )
+    if handoff["repository"].lower() == "ivanarama/onebase":
+        reads += (
+            "После публикации выполни обязательные проверки и всю финализацию FIX по скиллу. "
+            "Если для завершения FIX не требуется результат удалённого CI, освободи слот "
+            "сразу после финализации. Не запускай ожидание GitHub Actions. В итоговом "
+            "ответе отметь незавершённые проверки. Для REVIEW и MERGE требования CI сохраняются.\n\n"
         )
     return (
         "PromptPilot уже выбрал одну FIX-цель. Прочитай канонический fix-approved "
@@ -4221,9 +4240,14 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     }
                 preflight = _tool_preflight(execution, command, working_dir, env_extra=attempt_env)
             else:
-                preflight = (_tool_preflight(execution, command, working_dir,
-                    env_extra={"PP_PIPELINE_EXCLUDED_NUMBERS": json.dumps(exclusions)})
-                    if exclusions else _tool_preflight(execution, command, working_dir))
+                extra = {"PP_PIPELINE_EXCLUDED_NUMBERS": json.dumps(exclusions)} if exclusions else {}
+                if stage == "review" and os.environ.get("PP_POOL_CONFIG"):
+                    from .pool_worker import current
+                    pair = getattr(current.get(), "paired_review", None)
+                    if pair:
+                        extra["PP_POOL_REVIEW_PAIR"] = json.dumps(pair)
+                preflight = (_tool_preflight(execution, command, working_dir, env_extra=extra)
+                             if extra else _tool_preflight(execution, command, working_dir))
         except _GitHubScanLeaseFailure as exc:
             return _budget_defer_route(
                 _replace_admission_with_lease_failure(
@@ -4255,6 +4279,19 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             }
 
         preflight_action = preflight["action"].lower()
+        if stage == "merge":
+            from .pool_worker import bind_direct_merge
+            if not bind_direct_merge(preflight):
+                if (preflight_action=="wait" and preflight.get("reason")==
+                        "single-flight owner is waiting for integration REVIEW"):
+                    return {"action":"complete_empty", "mode":"tool", "verdict":"ПУСТО",
+                            "reason":preflight["reason"], "preflight":preflight,
+                            "profile_id":profile_id, "queue_id":queue["id"]}
+                return {"action":"defer", "mode":"tool", "defer_for":"5m",
+                        "reason":"Parallel MERGE requires exclusive access ("+
+                                 (preflight_action if preflight_action in ("wait","empty","fallback","cleanup","error")
+                                  else "unconfirmed target")+")",
+                        "profile_id":profile_id, "queue_id":queue["id"]}
         if progress_releases:
             try:
                 lease = _validate_targeted_handoff(preflight, stage)
@@ -4583,6 +4620,47 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         # An optional local skill handles the integration owner. Never widen
         # ordinary audits, malformed handoffs or unavailable-tool paths.
         integration_provider = None
+        signed_integration = None
+        recovery_provider = None
+        from .fallback_handoff import REVIEW_RECOVERY
+        if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
+                and execution.get("standard_integration_review") is True
+                and command[1:4] == ["-m", "promptpilot.project_pipeline", "--config"]
+                and command[-2:] == ["next", "review"]
+                and preflight_action == "fallback" and "handoff" in preflight
+                and preflight.get("reason") == REVIEW_RECOVERY):
+            from .project_pipeline import PipelineError
+            try:
+                signed = _validate_targeted_handoff(preflight, stage)
+                configured = execution.get("integration_review_provider")
+                if (signed["target"]["stage"] == "review" and signed.get("review_recovery")
+                        and signed["repository"] == profile["repository"]
+                        and isinstance(configured, str) and configured.strip()):
+                    recovery_provider = configured.strip()
+                    fallback_lease = signed
+                    validated_target_stage = "review"
+            except (PipelineError, KeyError, TypeError, ValueError):
+                pass  # Normal malformed-handoff gate below.
+        if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
+                and execution.get("standard_integration_review") is True
+                and command[1:4] == ["-m", "promptpilot.project_pipeline", "--config"]
+                and command[-2:] == ["next", "review"]
+                and preflight_action == "fallback" and "handoff" in preflight
+                and preflight.get("reason") == "integration/base-sync state requires the full skill"):
+            from .fallback_handoff import INTEGRATION_REVIEW_STAGES
+            from .project_pipeline import PipelineError
+            try:
+                signed = _validate_targeted_handoff(preflight, stage)
+                configured = execution.get("integration_review_provider")
+                if (signed["target"]["stage"] in INTEGRATION_REVIEW_STAGES
+                        and signed["repository"] == profile["repository"]
+                        and isinstance(configured, str) and configured.strip()):
+                    signed_integration = configured.strip()
+                    fallback_lease = signed
+                    validated_target_stage = signed["target"]["stage"]
+            except (PipelineError, KeyError, TypeError, ValueError):
+                # The normal malformed-handoff path below will block execution.
+                pass
         if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
                 and (execution.get("prepare_review") or
                      (execution.get("standard_integration_review") is True
@@ -4603,7 +4681,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             if isinstance(configured, str) and configured.strip():
                 escalation_provider = configured.strip()
         provider_route = None
-        if preflight_action == "fallback" and (mode == "auto" or integration_provider or escalation_provider):
+        if preflight_action == "fallback" and (mode == "auto" or integration_provider or escalation_provider or signed_integration or recovery_provider):
             provider_route = ("fallback_targeted" if "handoff" in preflight
                               else "skill")
         elif preflight_action in {"audit", "merge", "cleanup", "recover"}:
@@ -4828,12 +4906,14 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                 "queue_id": queue.get("id"), "review_escalation_provider": escalation_provider,
                 "prompt": fallback_prompt + (
                     "\n\nPromptPilot уже выполнил единственный pipelinectl next review. "
-                    "Не повторяй next. Получен action=fallback для третьего круга без назначения цели и lease. "
+                    "Не повторяй next. Получен action=fallback для углублённого ревью без назначения цели и lease. "
                     "Полностью прочитай канонический протокол REVIEW для fallback. По свежему полному "
                     "health и проверенной истории независимо подтверди первый допустимый обычный PR "
-                    "с двумя предыдущими кругами. Если первая цель не такая или её допуск не доказан, "
-                    "остановись без записи. Выполни только одно полное ревью этой цели. "
-                    "Применяй правила третьего круга только по результатам проверки. Не добавляй ship, "
+                    "с двумя или более предыдущими завершёнными кругами. Если первая цель не такая или "
+                    "её допуск не доказан, остановись без записи. Выполни только одно полное ревью этой цели. "
+                    "Три и более прошлых круга сами по себе не причина остановки. Отдельно считай "
+                    "отрицательные заключения. Соблюдай эскалацию, лимит доработок, парковку и все "
+                    "правила текущего канонического маршрута. Не добавляй ship, "
                     "не принимай продуктовых решений и не выполняй MERGE."
                 ),
             }
@@ -4866,7 +4946,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         "profile_id": profile_id, "queue_id": queue.get("id"),
                         "preflight": preflight,
                     }
-            if mode == "auto":
+            if mode == "auto" or signed_integration or recovery_provider:
                 if stage == "merge" and queue.get("item_blockers") is True:
                     from .pipeline_item_holds import register_target
                     target = fallback_lease["target"]
@@ -4890,6 +4970,14 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         "--profile", profile_id, "--number", str(target["number"]),
                         "--from", target["head"], *gate_command[-2:]]
                 pre_review_guard = ""
+                if fallback_lease.get("review_recovery"):
+                    ids = fallback_lease["review_recovery"]
+                    pre_review_guard = (
+                        f"Восстанови только завершение REVIEW по существующим review-comment={ids['review']} "
+                        f"и claim={ids['claim']}. Не повторяй аудит, заключение, claim или метку. "
+                        "После всех канонических проверок и gate-fallback допустим только недостающий "
+                        "pp:head-reviewed с проверкой результата. При расхождении остановись без записи.\n\n"
+                    )
                 if stage == "merge":
                     pre_review_guard = (
                         "После подтверждения неизменного блокера следуй разделу "
@@ -5030,6 +5118,30 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         "ветки по-прежнему требует канонической сверки. Это правило владения done имеет приоритет "
                         "над поручением публиковать done в исходном скилле.\n\n"
                     )
+                if (stage == "review" and fallback_lease.get("repository", "").lower() == "ivanarama/onebase"
+                        and fallback_lease["target"]["stage"] in ("integration-review", "legacy-integration-review")
+                        and not fallback_lease.get("review_recovery")):
+                    pinned = fallback_lease["target"]
+                    envelope["source_review_command"] = [
+                        _checkpoint_command(command, stage)[0], "-m", "promptpilot.fix_reads",
+                        "source-review", str(pinned["number"]), "--head", pinned["head"], "--inspect-current"]
+                    pre_review_guard += (
+                        "При проверке одного base-sync до затратных тестов выполни source_review_command. "
+                        "Сверь exit=0, JSON, repository, номер, HEAD и родителей. При ошибке остановись. "
+                        "Если scope=current-review-recovery-only, уже есть заключение текущего HEAD. "
+                        "Перейди к восстановлению незавершённой транзакции в полном legacy-протоколе. "
+                        "Сверь pending, intent/done, epoch, anchor, автора и точный текст. Повторный аудит, "
+                        "перенос старого вердикта и повторная публикация заключения запрещены. "
+                        "При наличии claim не повторяй его. Выполняй лишь недостающие шаги после "
+                        "всех канонических проверок и одноразового gate перед первой мутацией. "
+                        "Служебные поля user и pin разных REST-представлений не сравнивай целиком. "
+                        "Все обязательные поля идентичности, неизменённости и байты тела сверяй строго. "
+                        "Для scope=source-review-timeline-only сверь anchor, epoch и proof исходного HEAD. "
+                        "При другом scope остановись. Учитывай доверенный pp:review-again "
+                        "перед новым ревью. Именно его node ID может быть якорем эпохи исходного HEAD. "
+                        "При расхождении остановись без записи. Команда не разрешает мутаций. "
+                        "Все проверки скилла, дерева, CI, ship и gate обязательны.\n\n"
+                    )
                 if fallback_lease["target"]["stage"] == "pre-review-validation":
                     pre_review_guard = (
                         "Это специальный content-lane этап pre-review-validation, а не "
@@ -5105,6 +5217,8 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     "action": "prompt", "mode": "skill", "prompt": prompt,
                     "next_already_run": True, "command": command,
                     "gate_command": gate_command, "target": preflight["target"],
+                    **({"integration_review_provider": signed_integration} if signed_integration else {}),
+                    **({"review_recovery_provider": recovery_provider} if recovery_provider else {}),
                     "fallback_reason": preflight_reason, "profile_id": profile_id,
                     "queue_id": queue.get("id"), "preflight": preflight,
                     **({"review_routing_protocol": "review-routing-v1"} if typed_queue else {}),

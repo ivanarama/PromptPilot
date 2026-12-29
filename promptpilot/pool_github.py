@@ -165,12 +165,32 @@ class Gateway:
         with self.lock:
             generation = self.cache["generation"]
         rows, hits, calls, remaining = {}, 0, 0, None
+        retried = False
+
+        def snapshot_read(*args, **kwargs):
+            # One extra request for the entire scan. Only list pages and the
+            # read-only GraphQL query below use this, never token creation.
+            nonlocal calls, retried
+            calls += 1
+            try:
+                return api(*args, **kwargs)
+            except error.HTTPError as exc:
+                if (retried or exc.code not in (502, 503, 504)
+                        or exc.headers.get("Retry-After") is not None
+                        or exc.headers.get("X-RateLimit-Remaining") == "0"
+                        or (remaining is not None and 0 <= remaining < 8)):
+                    raise
+                exc.close()
+            retried = True
+            time.sleep(1)
+            calls += 1
+            return api(*args, **kwargs)
+
         for page in range(1, 21):
             path = f"repos/{self.repo}/issues?state=open&sort=created&direction=asc&per_page=100&page={page}"
             key = (bool(token), page)
             tag, old = self.pages.get(key, ("", []))
-            items, headers = api(path, token, etag=tag)
-            calls += 1
+            items, headers = snapshot_read(path, token, etag=tag)
             remaining = int(headers.get("X-RateLimit-Remaining", -1))
             if items is None:
                 items = old
@@ -194,9 +214,8 @@ class Gateway:
                     raise ValueError
                 key = ("heads", page)
                 tag, old = self.pages.get(key, ("", []))
-                pulls, headers = api(f"repos/{self.repo}/pulls?state=open&per_page=100&page={page}",
-                                     etag=tag)
-                calls += 1
+                pulls, headers = snapshot_read(
+                    f"repos/{self.repo}/pulls?state=open&per_page=100&page={page}", etag=tag)
                 remaining = int(headers.get("X-RateLimit-Remaining", -1))
                 if pulls is None:
                     heads = old
@@ -209,11 +228,16 @@ class Gateway:
                         rows[n]["head"] = sha
                 if len(heads) < 100:
                     break
+        history = None
         if token:
+            if __package__:
+                from .pool_flow import merged_history
+            else:
+                from pool_flow import merged_history
             query = """query($owner:String!, $name:String!, $cursor:String) {
               repository(owner:$owner,name:$name) {
                 pullRequests(first:50,states:OPEN,after:$cursor) {
-                  nodes {number headRefOid reviewDecision commits(last:1) {
+                  nodes {number headRefOid reviewDecision isDraft mergeStateStatus commits(last:1) {
                     nodes {commit {statusCheckRollup {state}}}}}
                   pageInfo {hasNextPage endCursor}
                 }
@@ -221,12 +245,21 @@ class Gateway:
             }"""
             owner, name = self.repo.split("/")
             cursor = None
+            history_query = query.replace("pullRequests(first:50", """
+                history:pullRequests(first:50,states:MERGED,baseRefName:"main",
+                                      orderBy:{field:UPDATED_AT,direction:DESC}) {
+                  nodes {number mergedAt updatedAt}
+                  pageInfo {hasNextPage}
+                }
+                pullRequests(first:50""")
             for _ in range(40):
-                obj, _headers = api("graphql", token, dict(query=query, variables=dict(
-                    owner=owner, name=name, cursor=cursor)))
-                calls += 1
+                obj, _headers = snapshot_read("graphql", token, dict(
+                    query=query if cursor else history_query,
+                    variables=dict(owner=owner, name=name, cursor=cursor)))
                 if obj.get("errors"):
                     raise ValueError
+                if cursor is None:
+                    history = merged_history(obj["data"]["repository"].get("history"))
                 prs = obj["data"]["repository"]["pullRequests"]
                 for pr in prs["nodes"]:
                     row = rows.get(str(pr["number"]))
@@ -234,6 +267,7 @@ class Gateway:
                         commits = pr["commits"]["nodes"]
                         roll = commits[0]["commit"]["statusCheckRollup"] if commits else None
                         row.update(head=pr["headRefOid"], review=pr["reviewDecision"],
+                                   draft=pr.get("isDraft"), merge_state=pr.get("mergeStateStatus"),
                                    ci=roll["state"] if roll else None)
                 if not prs["pageInfo"]["hasNextPage"]:
                     break
@@ -246,8 +280,32 @@ class Gateway:
                 c["changed"] = []
             c.update(captured=int(time.time()), rows=rows, scanned=generation, hits=c["hits"]+hits,
                      requests=c["requests"]+calls, remaining=remaining,
-                     mode="app" if token else "public", failure=None)
+                     mode="app" if token else "public", failure=None, merged_main=history)
             dump(self.public, c)
+
+        if token and time.time() - (c.get("delivery") or {}).get("at", 0) > 900:
+            try:
+                if __package__:
+                    from .pool_flow import delivery
+                else:
+                    from pool_flow import delivery
+                snapshot = delivery(self.repo, int(time.time()), lambda q, body: api(q, token, body)[0])
+                with self.lock:
+                    c["delivery"] = snapshot
+                    dump(self.public, c)
+            except Exception:
+                print("Delivery report unavailable", flush=True)
+        if token and (self.root/"decision-rules.json").exists():
+            try:
+                if __package__:
+                    from . import pool_decisions
+                else:
+                    import pool_decisions
+                pool_decisions.refresh(self.root, dict(c, scanned=generation, rows=rows),
+                                       lambda q: api("graphql", token, {"query": q})[0])
+            except Exception:
+                # A failed optional report must not invalidate the scheduling cache.
+                print("Decision report unavailable", flush=True)
 
     def loop(self):
         due = 0

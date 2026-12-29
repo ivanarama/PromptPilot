@@ -1,0 +1,13 @@
+[Unit]
+Description=PromptPilot Team read-only GitHub checks and FIX reserve
+After=promptpilot-github.service
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/promptpilot-coordinator
+ExecStart=/usr/bin/python3 -B pool_dispatch.py
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+MemoryMax=96M
+Nice=10
+TimeoutStartSec=100

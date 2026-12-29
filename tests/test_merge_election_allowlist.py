@@ -53,6 +53,39 @@ def test_next_merge_uses_health_first_even_when_rest_sort_disagrees(monkeypatch,
     assert result["target"]["number"] == 42
 
 
+def test_sync_only_deprioritizes_a_verified_conflict(monkeypatch,tmp_path):
+    import time
+    from promptpilot import pool_sync as sync, fallback_handoff as hand
+    cfg=setup(monkeypatch,tmp_path)
+    monkeypatch.setenv('PP_DATA_DIR',str(tmp_path))
+    h=health()
+    monkeypatch.setattr(pp,'run_health',lambda *a,**kw:h)
+    rows={}
+    for p in h['merge_executable']:
+        n=p['number']
+        p.update(updated_at='t',url=f'https://github.com/owner/repo/pull/{n}')
+        rows[n]=dict(p,updated='t',pr=True,draft=False,labels=['ship','reviewed'],
+                     merge_state='DIRTY' if n==42 else 'BEHIND')
+    now=int(time.time())
+    src=dict(repo='owner/repo',mode='app',scanned=2,generation=2,captured=now,rows=rows)
+    hint=sync.plan(src,now)
+    sync.save(tmp_path,hint)
+    assert pp.next_merge(object(),cfg)['target']['number']==42
+    (tmp_path/'pool-sync.enabled').touch()
+    assert pp.next_merge(object(),cfg)['target']['number']==99
+    hand.health_gate(h,'merge',h['merge_executable'][1],election=True)
+    assert sync.eligible(dict(h,integration_owner={'number':42}))[0]['number']==42
+    assert sync.eligible(dict(h,findings=[{'code':'single_flight_barrier'}]))[0]['number']==42
+    for field,value in [('draft',True),('updated','new'),('head','a'*39+'b'),('labels',['ship','reviewed','hold'])]:
+        sync.save(tmp_path,sync.plan(dict(src,rows={**rows,42:dict(rows[42],**{field:value})}),now))
+        assert pp.next_merge(object(),cfg)['target']['number']==42
+    sync.save(tmp_path,dict(hint,captured=now-901))
+    assert pp.next_merge(object(),cfg)['target']['number']==42
+    assert sync.plan(dict(src,scanned=1),now) is None
+    assert [r[0] for r in sync.plan(dict(src,scanned=1,changed=[42]),now)['rows']]==[99]
+    assert sync.plan(dict(src,failure='timeout'),now) is None
+
+
 def test_next_merge_waits_when_health_target_disagrees_with_rest(monkeypatch, tmp_path):
     config = setup(monkeypatch, tmp_path)
     monkeypatch.setattr(pp, "list_ship", lambda *_: rest_queue()[:1])

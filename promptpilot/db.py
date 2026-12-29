@@ -2681,6 +2681,13 @@ def _pause_pipeline_series_on_repeated_blocker(
             ) != current_details["fingerprint"]):
         return _continue_pipeline_recurrence()
 
+    # An operator may have paused the series while this task was running.
+    # Never turn their stop into an auto-resumable pause on completion.
+    if series["paused"] and not conn.execute(
+            "SELECT 1 FROM settings WHERE key = ?",
+            (_pipeline_repeat_blocker_pause_key(series_id),)).fetchone():
+        return _continue_pipeline_recurrence()
+
     now = _now()
     changed = conn.execute(
         """UPDATE task_series SET paused = 1, updated_at = ?

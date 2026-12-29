@@ -128,9 +128,11 @@ def prepare(task, queue, data, *, verified_progress=None):
     # measured PR reworks. This never authorizes a write or a broader intake.
     error_states = {}
     diagnostics = data.get("diagnostics") or {}
-    if (queue.get("id") == "fix" and queue.get("item_error_holds") is True
+    if (queue.get("id") in {"fix", "review"} and queue.get("item_error_holds") is True
             and not diagnostics.get("checker_failed")):
-        for item in diagnostics.get("fix_candidates") or []:
+        # Only measured ordinary content candidates can be parked. An
+        # integration owner remains a barrier even on a technical failure.
+        for item in diagnostics.get(queue["id"] + "_candidates") or []:
             if (isinstance(item, dict) and item.get("stage") == "review"
                     and type(item.get("number")) is int
                     and isinstance(item.get("head"), str)
@@ -600,7 +602,7 @@ def handle_blocker(conn, series_id, task_id, verdict, result):
     """Return True if the scoped blocker was parked or is a verified ordinary wait.
 
     Explicit HUMAN targets require measured state. UNABLE requires an exact tool
-    election or an opted-in, fresh checker-measured FIX rework. Unscoped failures
+    election or an opted-in, fresh checker-measured FIX rework or REVIEW. Unscoped failures
     retain the series guard; an executor cannot add a target to its baseline.
     """
     outcome = str(verdict or "").strip().upper()

@@ -14,6 +14,19 @@ from promptpilot.process_tree import OwnedProcess, run_owned
 
 
 SLEEP_CODE = "import time; time.sleep(120)"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows console")
+def test_background_cmd_has_no_console(tmp_path):
+    wrapper = tmp_path / "promptpilot.cmd"
+    wrapper.write_text('@echo off\n"%~1" -c "import ctypes; print(ctypes.windll.kernel32.GetConsoleWindow())"\n')
+    result = run_owned([os.environ["COMSPEC"], "/d", "/c", wrapper.name, sys.executable],
+                       cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == b"0"
+
+
 SPAWN_AND_REPORT_CODE = (
     "import subprocess, sys, time; "
     "child = subprocess.Popen([sys.executable, '-c', %r]); "

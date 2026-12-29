@@ -202,8 +202,12 @@ def health_gate(health: dict, stage: str, target: dict, *, election: bool) -> No
     # first slot while the elected task is running does not invalidate its
     # exact HEAD/ship/proof gates. Integration targets still own a single-flight
     # lane and must remain the sole first candidate.
+    first=actual[0]
+    if election and stage=="merge" and expected["stage"]=="merge" and owner is None:
+        from .pool_sync import eligible
+        first=identity(eligible(health)[0])
     if expected not in actual or ((election or expected["stage"] in INTEGRATION_STAGES)
-                              and actual[0] != expected):
+                              and first != expected):
         raise PipelineError("fallback target no longer matches the exact executable candidate")
     if expected["stage"] in INTEGRATION_STAGES:
         if owner != expected or actual != [expected]:
@@ -226,8 +230,49 @@ def config_digest(config: dict) -> str:
     return digest(config)
 
 
+REVIEW_RECOVERY = "legacy REVIEW completion pending"
+
+
+def pending_completion(snapshot, config, target):
+    """Recognize only an unambiguous legacy review + claim + positive label."""
+    from . import project_pipeline as pp
+    trusted = config["trusted_account"]
+    if (config.get("recover_review_claim") is not True or target.get("stage") != "review"
+            or config.get("review_completion_gate") != "target-v1"
+            or "reviewed" not in snapshot["labels"]
+            or set(snapshot["labels"]) & {"ship", "changes-requested", "needs-decision"}):
+        return None
+    info = pp.epoch(snapshot, trusted)
+    pp.review_gate(snapshot, config, dict(head=target["head"], epoch=info["hash"], anchor=info["anchor_id"]))
+    depth = pp.committed_review_depth(snapshot, trusted)
+    if depth >= 2:
+        return None
+    review = claim = None
+    for _, _, node in pp.comments(info, trusted):
+        body = (node.get("body") or "").strip()
+        if "lastEditedAt" not in node or not node.get("id") or not pp.comment_id(node):
+            return None
+        if pp.COMPLETE.fullmatch(body) or pp.BASE_SYNC.search(body):
+            return None
+        match = pp.REVIEW.search(body)
+        if match:
+            if review or match.groups()[:2] != (target["head"], "reviewed"):
+                return None
+            review = pp.comment_id(node)
+        elif (marker := pp.CLAIM.fullmatch(body)):
+            if not review or claim or marker.groups() != (target["head"], str(review), info["hash"]):
+                return None
+            claim = pp.comment_id(node)
+        elif any(tag in body for tag in ("pp:review-claim", "pp:head-reviewed", "Reviewed-SHA:")):
+            return None
+    if review and claim and review != claim:
+        return dict(review=review, claim=claim, epoch=info["hash"], depth=depth,
+                    timeline=pp.digest(snapshot))
+    return None
+
+
 def create(config: dict, health: dict, stage: str, target: dict, reason: str,
-           *, target_reservation: dict | None = None) -> dict:
+           *, target_reservation: dict | None = None, recovery=None) -> dict:
     from . import project_pipeline as pp
 
     health_gate(health, stage, target, election=True)
@@ -241,6 +286,17 @@ def create(config: dict, health: dict, stage: str, target: dict, reason: str,
              "repository": config["repository"], "target": target,
              "config_sha256": config_digest(config), "issued_at": issued,
              "expires_at": issued + TTL}
+    if recovery is not None:
+        lease["review_recovery"] = recovery
+    if (stage == "review" and target["stage"] in INTEGRATION_REVIEW_STAGES
+            and recovery is None and config.get("parallel_content_review") is True
+            and config.get("review_completion_gate") == "target-v1"
+            and config.get("fallback_handoff") == "target-v1"
+            and health.get("parallel_review_candidates")):
+        # health_gate validated these exact, independent content targets and depths.
+        # This is only a compatibility proof for the scheduler, never a new target.
+        lease["parallel_content"] = [[p["number"],p["head"]]
+                                     for p in health["parallel_review_candidates"][:32]]
     if config.get("sync_base_before_health", False):
         # Sign the election checkout, not the agent's later audit worktree.
         # This is execution context only: fresh health and every gate still run.
@@ -345,6 +401,13 @@ def gate(gh, config: dict, stage: str, lease_value: str, *, config_path=None, me
     if stage == "merge" and pp.pending_merge_intents(gh, config):
         raise pp.PipelineError("pending merge cleanup takes precedence; start a new task")
     health_gate(health, stage, lease["target"], election=False)
+    if "review_recovery" in lease:
+        if stage != "review" or lease["target"]["stage"] != "review":
+            raise pp.PipelineError("invalid REVIEW recovery target")
+        snapshot = pp.stable_timeline(gh, config, lease["target"]["number"])
+        current = pending_completion(snapshot, config, lease["target"])
+        if not current or current != lease["review_recovery"]:
+            raise pp.PipelineError("REVIEW recovery evidence changed")
     validate_lease(lease, stage)
     if lease.get("target_reservation") is not None:
         pp.renew_lease_target_reservation({

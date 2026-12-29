@@ -1830,6 +1830,10 @@ def fallback_target(config: dict, health: dict, stage: str, target: dict, reason
         return {"action": "fallback", "reason": reason}
     from .fallback_handoff import MERGE_STAGES, REVIEW_STAGES, create
 
+    if stage == "review" and config.get("integration_only_handoff") is True:
+        from .fallback_handoff import INTEGRATION_REVIEW_STAGES
+        if not isinstance(target, dict) or target.get("stage") not in INTEGRATION_REVIEW_STAGES:
+            return {"action": "fallback", "reason": reason}
     allowed = REVIEW_STAGES if stage == "review" else MERGE_STAGES
     if not isinstance(target, dict) or target.get("stage") not in allowed:
         return {"action": "fallback", "reason": reason}
@@ -1884,6 +1888,28 @@ def parallel_content_candidates(config: dict, health: dict) -> list[dict]:
     return candidates
 
 
+def _legacy_review_conflict(gh, config, candidate, owner):
+    """Avoid launching the full third round on a known unpublishable revision."""
+    if (not os.environ.get("PP_POOL_CONFIG") or candidate.get("stage") != "review"
+            or candidate.get("number") == owner.get("number")
+            or config.get("review_completion_gate") != "target-v1"
+            or (config.get("fallback_handoff") == "target-v1"
+                and config.get("integration_only_handoff") is not True)
+            or type(candidate.get("review_depth")) is not int or candidate["review_depth"] < 2
+            or type(candidate.get("number")) is not int or candidate["number"] <= 0
+            or not re.fullmatch("[a-f0-9]{40}", str(candidate.get("head", "")))):
+        return None
+    number = candidate["number"]
+    pr = gh.json("api", f"repos/{config['repository']}/pulls/{number}")
+    if (pr["number"] == number and pr["state"] == "open" and pr["draft"] is False
+            and pr["head"]["sha"] == candidate["head"]
+            and pr["base"]["ref"] == config.get("base_branch", "main")
+            and pr.get("mergeable") is False and pr.get("mergeable_state") == "dirty"):
+        return {"action": "wait", "number": number,
+                "reason": f"REVIEW #{number} needs conflict resolution before another full audit"}
+    return None
+
+
 def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> dict:
     health = run_health(config, config_path=config_path)
     from .review_routing_policy import preflight as routing_preflight
@@ -1898,6 +1924,45 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
     parallel = parallel_content_candidates(config, health)
     excluded = admission_exclusions()
     owner = health.get("integration_owner") or {}
+    raw_pair = os.getenv("PP_POOL_REVIEW_PAIR")
+    if raw_pair:
+        # The two workers have separate local schedulers. Never impersonate
+        # a local replica or elect any fallback from the second worker.
+        from .fallback_handoff import INTEGRATION_REVIEW_STAGES
+        pair = json.loads(raw_pair)
+        if (not os.getenv("PP_POOL_CONFIG") or _configured_replica_count() != 1
+                or not config.get("parallel_content_review") or routing_policy["enabled"]
+                or config.get("review_completion_gate") != "target-v1"
+                or config.get("fallback_handoff") != "target-v1"
+                or owner.get("stage") not in INTEGRATION_REVIEW_STAGES
+                or owner["number"] not in excluded or not isinstance(pair, dict)
+                or pair.get("owner") != [owner["number"], owner["head"]]
+                or not isinstance(pair.get("targets"), list)):
+            return {"action": "wait", "reason": "parallel REVIEW owner unavailable"}
+        candidates = []
+        parallel = [p for p in health.get("parallel_review_candidates", [])
+                    if p["number"] not in excluded and [p["number"], p["head"]] in pair["targets"]]
+        if not parallel:
+            return {"action": "wait", "reason": "no compatible parallel REVIEW target"}
+    if (config.get("integration_ci_preflight") is True and candidates
+            and owner.get("stage") in ("integration-review", "legacy-integration-review")
+            and _target_key(candidates[0]) == _target_key(owner) and owner["number"] not in excluded):
+        from .integration_ci import wait_for_ci
+        try:
+            delay = wait_for_ci(gh, config, owner)
+        except (PipelineError, ValueError, KeyError, TypeError, OSError):
+            delay = "integration CI unavailable"
+        if delay:
+            # Pool workers use signed target leases and central exclusion, not local replicas.
+            if (not parallel and os.getenv("PP_POOL_CONFIG") and config.get("parallel_content_review")
+                    and config.get("fallback_handoff") == "target-v1"
+                    and config.get("review_completion_gate") == "target-v1"):
+                parallel = [p for p in health.get("parallel_review_candidates", [])
+                            if p.get("stage") == "review" and p.get("number") != owner["number"]]
+            # Only independent targets authorized by the checker can proceed.
+            if not any(p.get("number") not in excluded for p in parallel):
+                return {"action": "wait", "reason": delay, "number": owner["number"]}
+            candidates = []
     if candidates and candidates[0].get("stage") != "review" and candidates[0].get("number") in excluded:
         if not parallel:
             return {"action": "wait", "reason": "integration target has a local admission hold",
@@ -1908,6 +1973,9 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
     unavailable = {_target_key(item) for item in candidates
                    if item.get("stage") == "review" and item.get("number") in excluded
                    and item.get("number") != owner.get("number")}
+    # The legacy escalation skill starts over from the unfiltered queue. Even
+    # sole ownership cannot make a skipped queue head safe to re-elect.
+    skipped_head = candidates[0] if unavailable and _target_key(candidates[0]) in unavailable else None
     if unavailable:
         health = _review_health_without_targets(health, unavailable)
         candidates = health.get("review_candidates") or []
@@ -1926,28 +1994,51 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
             return True
         fence = off_fence(gh, config, candidate["number"])
         if fence is None:
+            fence = _legacy_review_conflict(gh, config, candidate, owner)
+        if fence is None:
             return True
         if first_fence is None:
             first_fence = fence
         return False
 
-    item, reservation, election_health = _elect_review_candidate(
-        config, health, candidates, admissible)
-    if item is None:
-        if first_fence is not None:
+    while True:
+        item, reservation, election_health = _elect_review_candidate(
+            config, health, candidates, admissible)
+        if item is None:
+            if first_fence is not None:
+                return first_fence
+            return {
+                "action": "wait", "verdict": "ПУСТО",
+                "reason": "all current REVIEW targets are reserved by other replicas",
+            }
+        parallel_selected = any(_target_key(item) == _target_key(selected) for selected in parallel)
+        result = _dispatch_review(gh, config, item, reservation, election_health,
+                                  config_path=config_path, typed=routing_policy["enabled"],
+                                  parallel_selected=parallel_selected)
+        if result["action"] != "fallback" or "handoff" in result:
+            return result
+        if skipped_head and first_fence is None:
+            first_fence = {"action": "wait", "number": skipped_head["number"],
+                           "reason": "unbound REVIEW would re-elect an excluded queue head"}
+        if first_fence is None:
+            return result
+        # Only a confirmed, unbound third round may yield to independent
+        # content. Never bypass a reservation, recovery or integration gate.
+        from .fallback_handoff import INTEGRATION_MERGE_STAGES
+        # A validated MERGE owner lives outside the executable content
+        # queue. It does not reserve unrelated signed reviews.
+        independent = (config.get("fallback_handoff") == "target-v1"
+                       and owner.get("stage") in INTEGRATION_MERGE_STAGES)
+        if (not os.getenv("PP_POOL_CONFIG") or routing_policy["enabled"] or (owner and not independent)
+                or reservation is not None or parallel_selected or item.get("stage") != "review"
+                or config.get("review_completion_gate") != "target-v1"
+                or result != {"action": "fallback",
+                              "reason": "third review round requires human-escalation rules"}):
             return first_fence
-        return {
-            "action": "wait", "verdict": "ПУСТО",
-            "reason": "all current REVIEW targets are reserved by other replicas",
-        }
-    parallel_selected = any(_target_key(item) == _target_key(selected) for selected in parallel)
-    result = _dispatch_review(gh, config, item, reservation, election_health,
-                              config_path=config_path, typed=routing_policy["enabled"],
-                              parallel_selected=parallel_selected)
-    if first_fence and result["action"] == "fallback" and "handoff" not in result:
-        # A legacy full-skill fallback can pick the original, fenced queue head.
-        return first_fence
-    return result
+        candidates = candidates[candidates.index(item) + 1:]
+        if not candidates or candidates[0].get("stage") != "review":
+            return first_fence
+        health = _review_health_without_targets(election_health, {_target_key(item)})
 
 
 def _dispatch_review(gh, config, item, reservation, election_health, *,
@@ -2019,6 +2110,9 @@ def _dispatch_review(gh, config, item, reservation, election_health, *,
              "snapshot": content_review_digest(snapshot), "epoch": info["hash"],
              "anchor": info["anchor_id"], "depth": depth,
              "completion_gate": completion_gate}
+    if parallel_selected and replica_count == 1 and os.getenv("PP_POOL_REVIEW_PAIR"):
+        owner = election_health["integration_owner"]
+        lease["pool_review_owner"] = [owner["number"], owner["head"]]
     if explicit is not None:
         lease["explicit_full_current_review"] = explicit
     if reservation is not None:
@@ -2038,6 +2132,13 @@ def _dispatch_review(gh, config, item, reservation, election_health, *,
         if parallel_selected:
             return {"action": "wait", "reason": str(exc), "target": item}
         if config.get("fallback_handoff") == "target-v1":
+            if (not typed and replica_count == 1 and config.get("recover_review_claim") is True
+                    and str(exc) == "content REVIEW target contains recovery/protocol state"):
+                from . import fallback_handoff as fh
+                recovery = fh.pending_completion(snapshot, config, item)
+                if recovery:
+                    return fh.create(config, election_health, "review", item, fh.REVIEW_RECOVERY,
+                                     target_reservation=reservation, recovery=recovery)
             return fallback_target(
                 config, election_health, "review", item, str(exc),
                 reservation=reservation,
@@ -2229,6 +2330,21 @@ def list_ship(gh: GitHub, config: dict) -> list[dict]:
         if "ship" in labels and not labels & {"hold", "needs-decision"} and item.get("base", {}).get("ref") == config["base_branch"]:
             result.append(item)
     return sorted(result, key=lambda value: (queue_priority(value, config), value["number"]))
+
+
+def app_ci_pending(config, number, head):
+    """Skip an expensive election read only. Final gates always use GitHub."""
+    if not os.environ.get("PP_POOL_CONFIG"):
+        return False
+    try:
+        from .pool_worker import Client
+        client = Client.local()
+        if (client.config.get("adaptive_budget") is True
+                and client.config["repository"] == config["repository"].lower()):
+            return client.call("cached-pr", number=number, pending_head=head).get("wait") is True
+    except Exception:
+        pass
+    return False
 
 
 def pr_checks(gh: GitHub, config: dict, number: int) -> tuple[dict, list[dict]]:
@@ -2647,6 +2763,8 @@ def _ready_owner_action(gh: GitHub, config: dict, health: dict, *, intent=None) 
     if not any(item == owner for item in health.get("merge_executable") or []):
         return None
     number, head = int(owner["number"]), owner["head"]
+    if not intent and app_ci_pending(config, number, head):
+        return {"action": "wait", "number": number, "reason": "GitHub App reports pending CI"}
     snapshot = stable_timeline(gh, config, number)
     validate_common(snapshot, config, owner)
     if "ship" not in snapshot["labels"] or set(snapshot["labels"]) & {"hold", "needs-decision", "changes-requested"}:
@@ -2748,7 +2866,8 @@ def next_merge(gh: GitHub, config: dict, *, config_path: str | None = None) -> d
         # merge_executable; the signed handoff then fails after an expensive
         # provider attempt (or loops on preflight). Keep the REST read as an
         # exact fresh-state cross-check, not a competing queue.
-        executable = health.get("merge_executable") or []
+        from .pool_sync import eligible
+        executable = eligible(health)
         if not executable:
             if not queue:
                 return {"action": "empty", "verdict": "ПУСТО",
@@ -2772,6 +2891,8 @@ def next_merge(gh: GitHub, config: dict, *, config_path: str | None = None) -> d
             return {"action": "empty", "verdict": "ПУСТО", "reason": "merge queue is empty"}
         item = queue[0]
         target = {"number": item["number"], "head": item["head"]["sha"], "stage": "merge"}
+    if app_ci_pending(config, item["number"], item["head"]["sha"]):
+        return {"action": "wait", "number": item["number"], "reason": "GitHub App reports pending CI"}
     snapshot = stable_timeline(gh, config, item["number"])
     validate_common(snapshot, config, {"head": item["head"]["sha"]})
     info = epoch(snapshot, config["trusted_account"])
@@ -3117,6 +3238,10 @@ def run(argv=None) -> int:
     complete_lease.add_argument("--lease-file")
     complete_parser.add_argument("--report")
     args = parser.parse_args(argv)
+    # Windows PowerShell pipes each stdout line to ConvertFrom-Json separately.
+    # Keep gate replies (including admission and ownership errors) in one record.
+    gate_output = args.command in ("gate-fallback", "gate-fix-owner")
+    formatting = dict(ensure_ascii=gate_output, indent=None if gate_output else 2)
     if args.command == "budget-status":
         return pipeline_budget_status.execute(args)
     if args.command == "merge-checkpoint":
@@ -3244,11 +3369,11 @@ def run(argv=None) -> int:
                         not isinstance(lease.get("intent"), dict)):
                     raise PipelineError("lease belongs to another stage or repository")
                 value = recover_merge_cleanup(gh, config, lease["intent"])
-        print(json.dumps(value, ensure_ascii=False, indent=2))
+        print(json.dumps(value, **formatting))
         return 0
     except (PipelineError, OSError, ValueError, json.JSONDecodeError) as exc:
         error = str(exc)
-        print(json.dumps({"action": "error", "error": error}, ensure_ascii=False, indent=2))
+        print(json.dumps({"action": "error", "error": error}, **formatting))
         # Keep stdout machine-readable, but do not let a shell assignment hide
         # the only copy of the diagnostic when it branches on the exit code.
         print(f"pipelinectl {args.command}: {error}", file=sys.stderr)

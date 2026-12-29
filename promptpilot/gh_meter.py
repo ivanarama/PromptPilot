@@ -61,5 +61,26 @@ def recent():
     return None
 
 
+def window():
+    """Only aggregate operation classes leave the node. Resend on reconnect."""
+    try:
+        path = Path(os.environ["PP_DATA_DIR"]) / "gh-meter.db"
+        if path.is_file():
+            end = int(time.time())//60
+            db = sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.05)
+            try:
+                rows = {}
+                for minute, kind, count in db.execute("""SELECT minute,kind,sum(total) FROM launches
+                        WHERE minute BETWEEN ? AND ? GROUP BY minute,kind""", (end-14, end)):
+                    if kind in {"graphql", "rest", "quota", "other"}:
+                        rows.setdefault(minute, {})[kind] = count
+                return list(rows.items())
+            finally:
+                db.close()
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        pass
+    return []
+
+
 if os.environ.get("PP_POOL_CONFIG"):
     sys.addaudithook(observe)

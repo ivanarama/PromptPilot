@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 
 STAGES = {1: "triage-issues", 2: "fix-approved", 3: "review-queue",
           4: "merge-shepherd", 9: "plan-approved", 11: "tail-issues", 13: "review-queue"}
-ACTIVE_FIELDS = ["review_backlog", "reviewed_waiting_ship", "merge_candidates", "fix_candidates"]
+ACTIVE_FIELDS = ["review_backlog"]
 
 
 def sha(path):

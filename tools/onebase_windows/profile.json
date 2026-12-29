@@ -24,8 +24,7 @@
         "backpressure": {
           "max_active": 10,
           "active_fields": [
-            "review_backlog",
-            "merge_candidates"
+            "review_backlog"
           ],
           "candidate_field": "plan_candidates",
           "allow_when_match": []
@@ -47,8 +46,7 @@
         "backpressure": {
           "max_active": 10,
           "active_fields": [
-            "review_backlog",
-            "merge_candidates"
+            "review_backlog"
           ],
           "candidate_field": "fix_candidates",
           "allow_when_match": [

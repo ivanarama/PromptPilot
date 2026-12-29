@@ -3550,6 +3550,8 @@ def test_integration_review_is_a_separate_opt_in(isolated_db, monkeypatch, tmp_p
         retry = run()
         assert retry["review_escalation_provider"] == "local-codex"
         assert "Не повторяй next" in retry["prompt"]
+        assert "двумя или более" in retry["prompt"]
+        assert "отрицательные заключения" in retry["prompt"]
         assert "integration_review_provider" not in retry
         preflight["handoff"] = {}
         assert run()["action"] == "block"
@@ -3980,3 +3982,20 @@ def test_safe_race_refusals_do_not_turn_health_red():
                  "stalled": []})
 
     assert health["state"] != "red"
+
+
+@pytest.mark.parametrize("seconds,manual", [(3600, False), (-1, False), (3600, True)])
+def test_fix_cooldown_after_local_repeat_guard(isolated_db, monkeypatch, seconds, manual):
+    monkeypatch.setattr(pipeline_insights, "_profiles", lambda: {"example": PIPELINE_PROFILE})
+    series = isolated_db.create_task(TaskCreate(
+        prompt="ExampleProject - FIX", recurrence="15m")).series_id
+    result = "ИТОГ: НУЖЕН ЧЕЛОВЕК (#2215 — ветка уже занята)"
+    _complete_and_recur(isolated_db, series, "НУЖЕН ЧЕЛОВЕК", result)
+    latest = _complete_without_recur(isolated_db, series, "НУЖЕН ЧЕЛОВЕК", result)
+    if manual:
+        assert isolated_db.series_action(series, "pause")
+    worker._recur_after_run(latest, fix_cooldown_until=worker.time.time()+seconds)
+    state = isolated_db.get_series(series)
+    assert state["paused"] == (manual or seconds < 0)
+    if not state["paused"]:
+        assert state["next_task_id"] > latest.id

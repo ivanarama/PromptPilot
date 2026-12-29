@@ -122,6 +122,60 @@ def test_first_hop_and_post_readback(replay):
     assert not replay.posts
 
 
+def restart_review(replay):
+    replay.comment(99, "Owner request\npp:review-again")
+    replay.edges.insert(1, replay.edges.pop())
+    restarted = pp.epoch(dict(headRefOid=OLD, edges=replay.edges[:2]), ACCOUNT)
+    for edge in replay.edges[2:]:
+        node = edge["node"]
+        if "body" in node:
+            node["body"] = node["body"].replace(replay.epoch, restarted["hash"])
+
+
+@pytest.mark.parametrize("route", ["terminal", "full"])
+@pytest.mark.parametrize("change", [
+    "none", "foreign", "edited", "old-claim", "late-reset", "force", "restore", "ship-before",
+    "stale-intent", "addressed-drift", "earlier-handoff",
+])
+def test_first_sync_after_a_fresh_content_review(replay, route, change):
+    # #2815: the reset came before the full review, its claim, completion and ship.
+    restart_review(replay)
+    marker = replay.edges[1]["node"]
+    if change == "foreign":
+        marker["author"]["login"] = "other"
+    if change == "edited":
+        marker["lastEditedAt"] = marker["createdAt"]
+    if change == "old-claim":
+        replay.edges[3]["node"]["body"] = replay.edges[3]["node"]["body"].split("epoch-sha256=")[0] + f"epoch-sha256={replay.epoch} -->"
+    if change == "late-reset":
+        replay.comment(333, "pp:review-again")
+    if change in ("force", "restore"):
+        replay.add("HeadRefRestoredEvent" if change == "restore" else "HeadRefForcePushedEvent",
+                   "lifecycle", afterCommit={"oid": OLD})
+        replay.edges.insert(1, replay.edges.pop())
+    if change == "ship-before":
+        replay.edges.insert(1, replay.edges.pop(5))
+    if change == "stale-intent":
+        replay.edges[6]["node"]["body"] = INTENT.replace("claim=102", "claim=98")
+    if change == "addressed-drift":
+        replay.node_drift = True
+    if change == "earlier-handoff":
+        replay.comment(98, "<!-- pp:base-sync-unknown -->")
+        replay.edges.insert(1, replay.edges.pop())
+    def check():
+        if route == "full":
+            return replay.prepare()[0]
+        return finish._history(replay, CONFIG, CHECKPOINT)[-1]
+    if change == "none":
+        assert check() == DONE
+        replay.comment(888, DONE)
+        assert check() == DONE
+    else:
+        with pytest.raises(pp.PipelineError):
+            check()
+    assert not replay.posts
+
+
 def test_ship_before_review_hands_off_to_full_confirmation(replay, monkeypatch):
     # #2761: the trusted ship is still the one recorded by the later intent.
     ship = next(edge for edge in replay.edges if edge["node"]["id"] == "ship")

@@ -18,6 +18,8 @@ def vector(n):
 
 
 @pytest.mark.parametrize("message, label", [
+    ("Required pipeline snapshot unavailable: refresh_blocked=checker_failed", "Сбой проверки очереди"),
+    ("Pool: waiting for available RAM", "Ожидание свободной ОЗУ"),
     ("Required pipeline snapshot unavailable: missing", "Нет свежего снимка"),
     ("Проверка окружения исполнителя не пройдена (exit 1)", "Проверка окружения"),
     ("GitHub API-бюджет ниже безопасного остатка", "Бюджет GitHub"),
@@ -35,6 +37,47 @@ def test_deferred_summary_omits_secrets_and_uses_later_deadline(message, label):
     assert "secret" not in summary
     task.next_run_at = None
     assert "00:10:00 UTC" in pool_worker.result_summary(task)
+
+
+def test_summary_distinguishes_integration_wait_from_empty():
+    from types import SimpleNamespace
+    from promptpilot.models import TaskStatus
+    task = SimpleNamespace(status=TaskStatus.COMPLETED, verdict="ПУСТО", result="ИТОГ: ПУСТО")
+    assert pool_worker.result_summary(task) == "ПУСТО"
+    task.result = "Pipeline preflight PromptPilot: single-flight owner is waiting for integration REVIEW\nprivate"
+    assert pool_worker.result_summary(task) == "MERGE ждёт интеграционного REVIEW"
+    task.status = TaskStatus.FAILED
+    task.error = "Execution timed out after 5400s private"
+    assert pool_worker.result_summary(task) == "Истекло время выполнения"
+
+
+def test_slow_ssh_heartbeat_only(monkeypatch):
+    from types import SimpleNamespace
+    client = pool_worker.Client(dict(url="http://127.0.0.1:8741", token="x", node="pc",
+                                     repository=REPO, ssh="test"))
+    calls = []
+    def run(cmd, **kwargs):
+        if sys.platform == 'win32':
+            assert kwargs["creationflags"] & pool_worker.subprocess.NORMAL_PRIORITY_CLASS
+        calls.append(kwargs["timeout"])
+        return SimpleNamespace(stdout=b'{"ok":true}')
+    monkeypatch.setattr(pool_worker.subprocess, "run", run)
+    for name in ("beat", "hello", "claim", "finish"):
+        assert client.call(name)["ok"]
+    assert calls == [25, 25, 16, 16]
+
+
+def test_workflow_wait_requires_live_missing_scope(isolated_db, monkeypatch):
+    from types import SimpleNamespace
+    task = isolated_db.create_task(TaskCreate(prompt="merge", recurrence="15m"))
+    isolated_db.mark_completed(task.id, "ИТОГ: НЕ СМОГ (#2763 — отсутствует OAuth scope workflow)", verdict="НЕ СМОГ")
+    next_task = SimpleNamespace(id=task.id+1,series_id=task.series_id)
+    pr = dict(number=2763,state="open",draft=False,mergeable_state="behind",
+              base=dict(ref="main"),labels=[dict(name="ship"),dict(name="reviewed")])
+    for scopes, expected in [('repo', True), ('repo, workflow', False), ('', False)]:
+        raw = ("HTTP/2 200\r\nX-OAuth-Scopes: "+scopes+"\r\n\r\n"+json.dumps(pr)).encode()
+        monkeypatch.setattr(pool_worker.subprocess,"check_output",lambda *a,**kw: raw)
+        assert pool_worker.workflow_wait(next_task, REPO) is expected
 
 
 def offer(stage="fix", exact=True):
@@ -283,6 +326,214 @@ def test_recovery_rejects_issue(hub):
         request(None, "pin-fix", id=1)
 
 
+def enable_dispatch(server, order=None):
+    policy = dict(order=order or {}, adaptive=True, max_parallel=3)
+    path = server.db.parent / "dispatch-policy.json"
+    path.write_text(json.dumps({REPO: policy}))
+    server.routing = pool.pool_routing.load(path, pool.STAGES)
+
+
+def test_handoff_is_bounded_and_primary_gets_wake(hub, monkeypatch):
+    server, _, call = hub
+    enable_dispatch(server, {"fix": ["second", "first"]})
+    now = int(pool.time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    call(1, "hello", available=["fix"])
+    assert "preferred" in call(0, "check", **offer())["wait"]
+    assert call(1, "hello", available=["fix"])["wake"] == ["fix"]
+    assert call(1, "hello", available=["fix"])["wake"] == []
+    assert "preferred" in call(0, "claim", **offer())["wait"]
+    now += pool.STALE + 1
+    call(1, "hello", available=["fix"])
+    assert "ticket" in call(0, "claim", **offer())
+
+
+@pytest.mark.parametrize("integration,status,result,alternate", [
+    (True,"completed","НЕ СМОГ",True), (True,"failed","Истекло время выполнения",True),
+    (True,"completed","ГОТОВО",False), (True,"completed","НУЖЕН ЧЕЛОВЕК",False),
+    (False,"failed","Истекло время выполнения",True), (False,"failed","",False),
+    (False,"completed","НЕ СМОГ",False), (False,"cancelled","Истекло время выполнения",False),
+    (False,"completed","НУЖЕН ЧЕЛОВЕК",False)])
+def test_failed_review_switches_primary_only(hub, monkeypatch, integration, status, result, alternate):
+    server, _, call = hub
+    enable_dispatch(server, {"review": ["first","second","third"]})
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    for i,name in enumerate(("first","second","third")):
+        call(None, "assign", node=name, stages=["review"])
+        call(i, "hello", available=["review"])
+    call(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    params = dict(offer("review"), signed_review=True)
+    ticket=call(0,"claim",**params)["ticket"]
+    assert call(0,"bind",ticket=ticket,integration=integration,number=42,revision="a"*40)["ok"]
+    call(0,"finish",ticket=ticket,status=status,result=result)
+    assert call(2,"check",**params)["wait"]=="preferred worker available"
+    assert call(int(alternate),"check",**params)["ok"]
+    assert "wait" in call(int(not alternate),"check",**params)
+    if alternate:
+        call(None,"node-pause",node="second",paused=True)
+        assert call(0,"check",**params)["ok"]
+        call(None,"node-pause",node="second",paused=False)
+        now += 3601
+        for i in (0,1):
+            call(i,"hello",available=["review"])
+        assert call(0,"check",**params)["ok"]
+
+
+def test_explicit_pause_falls_back_immediately(hub):
+    server, _, call = hub
+    enable_dispatch(server, {"fix": ["second", "first"]})
+    call(1, "hello", available=["fix"])
+    call(None, "node-pause", node="second", paused=True)
+    assert "ticket" in call(0, "claim", **offer())
+
+
+def test_third_slot_needs_two_bound_peers_and_full_budget(hub):
+    server, _, call = hub
+    enable_dispatch(server, {"fix": ["first", "second", "third"]})
+    for i in range(2):
+        call(i, "hello", available=["fix"])
+        t = call(i, "claim", **offer())["ticket"]
+        assert "wait" in call(2, "claim", **offer()) and "wait" in call(2, "claim", **offer("merge"))
+        call(i, "bind", ticket=t, number=i+1, revision="a"*40)
+    assert "budget" in call(2, "claim", **offer())["wait"]
+    third = call(2, "claim", **{**offer(), "remaining": vector(35)})
+    assert third["excluded"] == [1, 2]
+    with pytest.raises(sqlite3.IntegrityError):
+        call(2, "bind", ticket=third["ticket"], number=2, revision="c"*40)
+    assert call(2, "bind", ticket=third["ticket"], number=3, revision="c"*40)["ok"]
+
+
+def test_dispatch_narrows_new_intake_preserves_fix_and_detects_change(hub, monkeypatch):
+    server, _, call = hub
+    enable_dispatch(server)
+    now = int(pool.time.time())
+    m = dict(repo=REPO, captured=now, last_event=now-1, rows={}, mode="app", scanned=1, generation=1,
+             delivery=dict(at=now, merged=3, prs_in=16))
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: m)
+    block = dict(items=[[-7, 1, 1, 0]], limit=10, active=8, flags=0, pool=1, local=1, full=1)
+    report = dict(stages=dict(fix=block), captured=now, remaining=100, reset=now+60)
+    call(0, "intake", report=report)
+    assert call(0, "check", **offer())["wait"] == "intake at capacity"
+    m["last_event"] = now+1
+    assert call(0, "check", **offer())["ok"]
+    m["last_event"] = now-1
+    block["items"].append([8, 1, 3, 0])
+    call(0, "intake", report=report)
+    result = call(0, "claim", **offer())
+    assert result["excluded"] == [7]
+    with pytest.raises(ValueError):
+        call(0, "bind", ticket=result["ticket"], number=7, revision="a"*40)
+    assert call(0, "bind", ticket=result["ticket"], number=8, revision="a"*40)["ok"]
+    m["delivery"].update(merged=16)
+    assert pool.pool_routing.limit(block, m, now) == 10
+    assert pool.pool_routing.limit(block, m, now+3601) == 10
+
+
+def test_no_repeated_exclusive_election_until_peer_finishes(hub):
+    server, _, call = hub
+    enable_dispatch(server)
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE nodes SET stages='fix,review,merge'")
+    call(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    t = call(0, "claim", **offer())["ticket"]
+    call(0, "bind", ticket=t, number=1, revision="a"*40)
+    params = dict(offer("review"), signed_review=True)
+    review = call(1, "claim", **params)["ticket"]
+    assert not call(1, "bind", ticket=review, exclusive=True)["ok"]
+    call(1, "finish", ticket=review, status="pending", result="Координатор не подтвердил запуск")
+    assert call(2, "claim", **params)["wait"] == "review needs sole ownership"
+    call(0, "finish", ticket=t, status="completed")
+    assert "ticket" in call(2, "claim", **params)
+
+
+def test_routing_drain_for_ready_merge_and_keep_other_repositories_unchanged(hub, monkeypatch):
+    server, _, call = hub
+    enable_dispatch(server)
+    t = call(0, "claim", **offer())["ticket"]
+    call(0, "bind", ticket=t, number=1, revision="a"*40)
+    call(2, "hello", available=["merge"])
+    with sqlite3.connect(server.db) as db:
+        db.execute("""INSERT INTO merge_observations
+             (repo,number,head,facts,origin,created,probe_after,ready)
+             VALUES(?,2,?,'{}','third',?,0,1)""",(REPO, "b"*40, int(pool.time.time())))
+    monkeypatch.setattr(pool.pool_flow, "candidates", lambda *args: [[2, "b"*40]])
+    assert call(1, "check", **offer())["wait"] == "queued MERGE has priority"
+    assert call(2, "check", **offer("merge"))["wait"] == "repository busy"
+    call(0, "finish", ticket=t, status="completed")
+    assert call(2, "hello", available=["merge"])["wake"] == ["merge"]
+
+
+def test_integration_wait_wakes_review_before_another_merge(hub, monkeypatch):
+    server, _, call = hub
+    enable_dispatch(server)
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE nodes SET stages='fix,review,merge'")
+    call(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    ticket = call(0, "claim", **offer("merge"))["ticket"]
+    call(0, "finish", ticket=ticket, status="completed", result="MERGE ждёт интеграционного REVIEW")
+    assert call(1,"hello",available=["review"])["wake"]==["review"]
+    assert call(0,"claim",**offer("merge"))["wait"]=="integration review due"
+    assert call(1,"check",**offer("review"))["ok"]
+    call(None, "node-pause", node="second", paused=True)
+    assert call(0,"check",**offer("merge"))["ok"]
+
+
+def test_dirty_review_only_yields_to_measured_alternative(hub):
+    server, _, call = hub
+    now = int(pool.time.time())
+    m = dict(repo=REPO, captured=now, last_event=now, mode="app", scanned=1, generation=1, rows={})
+    for n, state in [(1,"DIRTY"),(2,"CLEAN"),(3,"DIRTY")]:
+        m["rows"][str(n)] = dict(number=n, labels=["hold"] if n==3 else [], pr=True, draft=False,
+                                 head="a"*40, merge_state=state)
+    report = dict(stages=dict(review=dict(items=[[1,1,0,0],[2,1,0,0]])),captured=now,remaining=50,reset=now+60)
+    call(0, "intake", report=report)
+    with sqlite3.connect(server.db) as db:
+        node = dict(name="first", repo=REPO)
+        def denied(excluded):
+            return pool.pool_routing.select(db, node, "review", now, [], excluded, m, True, False)[1]
+        assert denied(set()) == {1}
+        assert not denied({2})
+        m["generation"] += 1
+        assert not denied(set())
+
+
+def test_recent_empty_review_prefers_clean_green_peer_once(hub):
+    server, _, call = hub
+    now = int(pool.time.time())
+    m = dict(repo=REPO, captured=now, last_event=now, mode="app", scanned=1, generation=1, rows={})
+    for n in range(1, 8):
+        m["rows"][str(n)] = dict(number=n, labels=[], pr=True, draft=False, head="a"*40,
+                                 merge_state="CLEAN" if n == 2 else "BEHIND", ci="SUCCESS")
+    m["rows"]["4"]["labels"] = ["ship"]
+    m["rows"]["5"]["draft"] = True
+    m["rows"]["6"]["ci"] = "FAILURE"
+    m["rows"]["7"]["review"] = "APPROVED"
+    items = [[i, 1 if i == 3 else 2, 0, 0] for i in range(1, 8)]
+    call(0, "intake", report=dict(stages=dict(review=dict(items=items)), captured=now,
+                                 remaining=50, reset=now+60))
+    with sqlite3.connect(server.db) as db:
+        db.row_factory = sqlite3.Row
+        def denied(excluded=()):
+            return pool.pool_routing.select(db, dict(name="first", repo=REPO), "review", now,
+                                            [], set(excluded), m, True, True)[1]
+        def empty(key):
+            db.execute("INSERT INTO runs(token,repo,stage,started,finished,result) VALUES(?,?,?,?,?,?)",
+                       (key, REPO, "review", now-60, now-10, "ПУСТО"))
+        assert not denied()
+        empty("first")
+        assert denied() == {1}
+        assert not denied({2})
+        m["generation"] += 1
+        assert not denied()
+        m["scanned"] += 1
+        m["rows"]["2"]["ci"] = "PENDING"
+        assert not denied()
+        m["rows"]["2"]["ci"] = "SUCCESS"
+        empty("second")
+        assert not denied()
+
+
 def test_competing_claims_and_stale_ticket(hub):
     _, _, request = hub
     with ThreadPoolExecutor(2) as executor:
@@ -335,6 +586,46 @@ def test_finish_retry_after_lost_reply_does_not_touch_next_run(hub, monkeypatch)
         request(1, "finish", ticket=first, status="failed")
 
 
+def test_lease_recovers_after_transport_timeout_without_reassigning(hub):
+    from types import SimpleNamespace
+
+    server, _, request = hub
+    ticket = request(0, "claim", **offer())["ticket"]
+    params = dict(ticket=ticket, attempt=offer()["attempt"])
+    request(0, "bind", ticket=ticket, number=42, revision="a"*40)
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE runs SET seen=0")
+    db.close()
+    with pytest.raises(PermissionError):
+        request(1, "beat", **params)
+    assert not request(0, "beat", ticket=ticket, attempt="wrong")["ok"]
+    assert "wait" in request(1, "claim", **offer())
+
+    delays = []
+
+    def wait(delay):
+        delays.append(delay)
+        return len(delays) >= 3
+
+    def transport(action, **data):
+        if len(delays) == 1:
+            raise TimeoutError
+        return request(0, action, **data)
+
+    worker = SimpleNamespace(stop=SimpleNamespace(wait=wait), client=SimpleNamespace(call=transport),
+                             stage="fix", ticket=ticket, attempt_id=params["attempt"])
+    pool_worker.Attempt.beat(worker)
+    assert delays == [30, 5, 30]
+    status = request(None, "status")
+    run, = status["runs"]
+    assert run["seen"] >= status["now"] - pool.STALE
+    assert run["number"] == 42 and run["phase"] == "running"
+    assert request(1, "claim", **offer())["excluded"] == [42]
+    request(0, "finish", ticket=ticket, status="completed")
+    with pytest.raises(PermissionError):
+        request(0, "beat", **params)
+
+
 def test_lost_heartbeat_holds_after_restart(hub, tmp_path):
     server, nodes, request = hub
     first = request(0, "claim", **offer())
@@ -349,6 +640,8 @@ def test_lost_heartbeat_holds_after_restart(hub, tmp_path):
     for stage in ("fix", "merge"):
         request(None, "schedule", repo=REPO, stage=stage, cooldown=0, enabled=False)
     request(None, "resolve", id=1, confirmation="STOPPED 1")
+    with pytest.raises(PermissionError):
+        request(0, "beat", ticket=first["ticket"], attempt=offer()["attempt"])
     assert "wait" in request(1, "claim", **offer())
     with pytest.raises(PermissionError):
         request(0, "finish", ticket=first["ticket"], status="completed")
@@ -808,6 +1101,56 @@ def test_launcher_reload_finishes_worker_before_handoff(isolated_db, monkeypatch
     assert isolated_db.worker_runtime_status()["state"] != "online"
 
 
+def test_queued_review_has_a_bounded_turn_after_merge_before_scheduled_triage(hub, monkeypatch):
+    server, _, req = hub
+    server.routing[REPO] = dict(order={}, max_parallel=2, adaptive=True)
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "assign", node="third", stages=["triage"])
+    for stage in ("review", "triage"):
+        req(None, "schedule", repo=REPO, stage=stage, cooldown=0, enabled=True)
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    merge = req(0, "claim", **offer("merge", False))["ticket"]
+    req(None, "enqueue", repo=REPO, stage="review")
+    now += 300
+    req(0, "beat", ticket=merge)
+    assert not req(1, "hello", available=["review"])["wake"]
+    req(0, "finish", ticket=merge, status="completed", result="ПУСТО")
+    def triage():
+        return req(2, "check", **offer("triage", False))
+    assert triage()["wait"] == "queued review due"
+    assert req(0, "check", **offer("merge", False))["ok"]
+    req(None, "node-pause", node="second", paused=True)
+    assert triage()["ok"]
+    req(None, "node-pause", node="second", paused=False)
+    assert req(1, "hello", available=["review"])["wake"] == ["review"]
+    assert triage()["wait"] == "queued review due"
+    now += pool.STALE
+    assert triage()["ok"]
+
+
+def test_pending_review_can_wake_signed_peer_beside_bound_fix(hub):
+    server, _, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    server.routing[REPO] = dict(order={}, max_parallel=2, adaptive=True)
+    review = dict(offer("review", False), signed_review=True)
+    first = req(1, "claim", **review)["ticket"]
+    req(1, "bind", ticket=first, number=8, revision="a"*40)
+    req(1, "finish", ticket=first, status="completed", result="ГОТОВО")
+    fix = req(0, "claim", **offer())["ticket"]
+    req(None, "enqueue", repo=REPO, stage="review")
+    assert not req(1, "hello", available=["review"])["wake"]
+    req(0, "bind", ticket=fix, number=10, revision="b"*40)
+    assert not req(1, "hello", available=["review"], paused=True)["wake"]
+    assert req(1, "hello", available=["review"])["wake"] == ["review"]
+    assert not req(1, "hello", available=["review"])["wake"]
+    assert "wait" in req(1, "claim", **offer("review", False))
+    signed = req(1, "claim", **review)
+    assert signed["excluded"] == [10]
+    assert not req(1, "bind", ticket=signed["ticket"], exclusive=True)["ok"]
+
+
 @pytest.mark.parametrize("first", ["fix", "review"])
 def test_signed_review_concurrent_fix(hub, first):
     _, _, req = hub
@@ -826,6 +1169,273 @@ def test_signed_review_concurrent_fix(hub, first):
         req(two[0], "bind", ticket=reply["ticket"], number=10, revision="b"*40)
     assert req(two[0], "bind", ticket=reply["ticket"], number=11, revision="b"*40)["ok"]
     assert "wait" in req(2, "claim", **offer("merge"))
+
+
+@pytest.mark.parametrize("fault", ["integration", "stale", "review_changed", "legacy", "manual",
+                                   "multiple", "no_budget", "new_head", "pause", "ok"])
+def test_direct_merge_alongside_ordinary_review(hub, monkeypatch, fault):
+    server, _, req = hub
+    server.routing[REPO] = dict(order={}, max_parallel=3, adaptive=True)
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    ticket = req(1, "claim", **dict(offer("review", False), signed_review=True))["ticket"]
+    req(1, "bind", ticket=ticket, number=11, revision="b"*40, integration=fault=="integration")
+    now = int(time.time())
+    review = dict(number=11, pr=True, draft=False, head="b"*40, labels=[])
+    item = dict(number=22, pr=True, draft=False, head="a"*40, labels=["reviewed","ship"],
+                ci="SUCCESS", merge_state="CLEAN")
+    mirror = dict(repo=REPO, mode="app", generation=1, scanned=1, captured=now,
+                  last_event=now, rows={"11":review, "22":item})
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *a:mirror)
+    if fault=="stale":
+        mirror["generation"]+=1
+    if fault=="review_changed":
+        review["head"]="d"*40
+    if fault=="manual":
+        item["labels"].append("hold")
+    if fault=="multiple":
+        mirror["rows"]["23"]=dict(item, number=23)
+    merge=dict(offer("merge",False), direct_merge=fault!="legacy")
+    if fault=="no_budget":
+        merge.update(remaining=vector(20))
+    reply=req(0,"claim",**merge)
+    if fault not in ("ok","new_head","pause"):
+        assert "wait" in reply
+        return
+    assert reply["direct_merge"]==[22,"a"*40] and reply["exact"]
+    assert "wait" in req(2,"check",**offer())
+    args=dict(ticket=reply["ticket"],number=22,revision="a"*40,direct_merge=True)
+    for field,value in [("number",11),("revision","d"*40),("exclusive",True),("direct_merge",False)]:
+        assert not req(0,"bind",**dict(args,**{field:value}))["ok"]
+    if fault=="new_head":
+        item["head"]="e"*40
+    if fault=="pause":
+        req(None,"node-pause",node="first",paused=True)
+    assert req(0,"bind",**args)["ok"]==(fault=="ok")
+    assert "wait" in req(2,"check",**offer())
+    req(0,"finish",ticket=reply["ticket"],status="pending")
+    assert req(1,"beat",ticket=ticket)["ok"]
+
+
+def test_integration_review_only_with_exact_allowlisted_peer(hub,tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from promptpilot import fallback_handoff as fh
+    server,clients,req=hub
+    monkeypatch.setenv("PP_PIPELINE_LEASE_KEY_FILE",str(tmp_path/"key"))
+    server.routing[REPO]=dict(order={},max_parallel=3,adaptive=True)
+    for name in ("first","second","third"):
+        req(None,"assign",node=name,stages=["review"])
+    req(None,"schedule",repo=REPO,stage="review",cooldown=0,enabled=True)
+    review=dict(offer("review",False),signed_review=True)
+    first=req(0,"claim",**review)["ticket"]
+    req(0,"bind",ticket=first,number=11,revision="b"*40)
+    reply=req(1,"claim",**review)
+    second=reply["ticket"]
+    args=dict(ticket=second,number=22,revision="a"*40,integration=True)
+    for allow in [[],[[11,"d"*40]],[[23,"b"*40]],[[11,"b"*40],[22,"a"*40]]]:
+        assert not req(1,"bind",**args,parallel_content=allow)["ok"]
+    owner=dict(number=22,head="a"*40,stage="integration-review",review_depth=0)
+    peer=dict(number=11,head="b"*40,stage="review",review_depth=0)
+    config=dict(repository=REPO,trusted_account="owner",base_branch="main",health_command=["checker"],
+                parallel_content_review=True,review_completion_gate="target-v1",fallback_handoff="target-v1")
+    health=dict(state="yellow",integration_owner=owner,merge_executable=[],review_candidates=[owner],
+                findings=[dict(code="single_flight_barrier",severity="yellow",pr=22)],
+                content_review_candidates=[peer],parallel_review_candidates=[peer])
+    preflight=fh.create(config,health,"review",owner,"integration")
+    route=dict(queue_id="review",mode="skill",preflight=preflight,target=preflight["target"],
+               next_already_run=True,integration_review_provider="local",gate_command=["gate"])
+    client=SimpleNamespace(config=clients[1],call=lambda action,**kw:req(1,action,**kw))
+    attempt=pool_worker.Attempt(client,reply,"review",None)
+    try:
+        assert attempt.confirm(None,route)
+    finally:
+        attempt.close(None,False)
+    assert "wait" in req(2,"check",**review)
+
+
+@pytest.mark.parametrize("fault", ["ok", "old_worker", "stale", "expired", "held", "changed",
+                                   "finished", "lost", "disabled", "pause", "new_owner_head"])
+def test_integration_first_requires_two_matching_elections(hub, tmp_path, monkeypatch, fault):
+    from types import SimpleNamespace
+    from promptpilot import fallback_handoff as fh
+    server, clients, req = hub
+    monkeypatch.setenv("PP_PIPELINE_LEASE_KEY_FILE", str(tmp_path / "key"))
+    server.routing[REPO] = dict(order={}, max_parallel=3, adaptive=True)
+    for name in ("first", "second", "third"):
+        req(None, "assign", node=name, stages=["review", "merge", "fix"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    params = dict(offer("review", False), signed_review=True, paired_review=True)
+    owner = dict(number=22, head="a"*40, stage="integration-review", review_depth=0)
+    peer = dict(number=11, head="b"*40, stage="review", review_depth=0)
+    health = dict(state="yellow", integration_owner=owner, review_candidates=[owner], merge_executable=[],
+                  findings=[dict(code="single_flight_barrier", severity="yellow", pr=22)],
+                  content_review_candidates=[peer], parallel_review_candidates=[peer])
+    cfg = dict(repository=REPO, trusted_account="owner", base_branch="main", health_command=["checker"],
+               parallel_content_review=True, review_completion_gate="target-v1", fallback_handoff="target-v1")
+    now = int(time.time())
+    mirror = dict(repo=REPO, mode="app", generation=1, scanned=1, captured=now, last_event=now,
+                  rows={str(p["number"]):dict(p, pr=True, draft=False, labels=[]) for p in [owner, peer]})
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *a: mirror)
+    def attempt(i, reply):
+        client = SimpleNamespace(config=clients[i], call=lambda action, **kw: req(i, action, **kw))
+        return pool_worker.Attempt(client, reply, "review", None)
+    first = attempt(0, req(0, "claim", **params))
+    preflight = fh.create(cfg, health, "review", owner, "integration")
+    route = dict(queue_id="review", mode="skill", preflight=preflight, target=preflight["target"],
+                 next_already_run=True, integration_review_provider="local", gate_command=["gate"])
+    try:
+        assert first.confirm(None, route)
+        assert "wait" in req(1, "check", **offer("merge", False))
+        if fault == "ok":
+            req(None, "idle-dispatch", repo=REPO, enabled=True)
+            hello = dict(available=["review"], paired_review=True)
+            assert not req(1, "hello", **hello, paused=True)["wake"]
+            assert req(1, "hello", **hello)["wake"] == ["review"]
+            assert not req(1, "hello", **hello)["wake"]
+            assert req(1, "claim", **offer())["wait"] == "parallel review invited"
+            assert req(2, "check", **offer())["ok"]
+            with monkeypatch.context() as m:
+                m.setattr(pool.time, "time", lambda: now+pool.STALE+5)
+                assert req(0, "beat", ticket=first.ticket, attempt=params["attempt"])["ok"]
+                assert req(1, "check", **offer())["ok"]
+        if fault == "old_worker":
+            params.pop("paired_review")
+        if fault == "stale":
+            mirror["generation"] += 1
+        if fault == "held":
+            mirror["rows"]["11"]["labels"] = ["hold"]
+        reply = req(1, "claim", **params)
+        if fault in ("old_worker", "stale", "held"):
+            assert "wait" in reply
+            return
+        assert reply["paired_review"] == {"owner":[22,"a"*40], "targets":[[11,"b"*40]]}
+        assert 22 in reply["excluded"]
+        args = dict(ticket=reply["ticket"], number=11, revision="b"*40, review_owner=[22,"a"*40])
+        for bad in [dict(integration=True), dict(exclusive=True), dict(number=22), dict(number=12),
+                    dict(review_owner=[22,"c"*40]), dict(revision="c"*40)]:
+            assert not req(1, "bind", **{**args, **bad})["ok"]
+        if fault == "changed":
+            mirror["rows"]["11"]["head"] = "d"*40
+        if fault == "new_owner_head":
+            mirror["rows"]["22"]["head"] = "d"*40
+        if fault == "finished":
+            req(0, "finish", ticket=first.ticket, status="completed", result="ГОТОВО")
+        if fault in ("lost", "expired"):
+            later = now + (150 if fault == "lost" else 7300)
+            monkeypatch.setattr(pool.time, "time", lambda: later)
+            mirror.update(captured=later)
+            assert req(1, "beat", ticket=reply["ticket"], attempt=params["attempt"])["ok"]
+            if fault == "expired":
+                assert req(0, "beat", ticket=first.ticket, attempt=params["attempt"])["ok"]
+        if fault == "disabled":
+            server.routing[REPO]["adaptive"] = False
+        if fault == "pause":
+            req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=False)
+        if fault != "ok":
+            assert not req(1, "bind", **args)["ok"]
+            return
+        second = attempt(1, reply)
+        try:
+            assert not second.confirm(None, route)
+            lease = dict(version=1, number=11, head="b"*40, stage="review", repository=REPO,
+                         expires_at=now+3600, completion_gate="target-v1")
+            def audit():
+                pre = dict(action="audit", target=peer, lease=pp.encode_signed_lease(lease))
+                return second.confirm(None, dict(queue_id="review", mode="tool", preflight=pre))
+            assert not audit()
+            lease["pool_review_owner"] = [22, "a"*40]
+            assert audit()
+            assert "wait" in req(2, "check", **params)
+        finally:
+            second.close(None, False)
+    finally:
+        first.close(None, False)
+
+
+def test_pair_respects_contributor_assignments(hub, tmp_path):
+    import sqlite3
+    from types import SimpleNamespace
+    server, _, _ = hub
+    server.team = SimpleNamespace(path=tmp_path/"team.db")
+    with sqlite3.connect(server.team.path) as db:
+        db.execute("CREATE TABLE jobs(repo,number,stage,state,automatic,member,finished)")
+        for n, state, auto, member in [(1, "queued", 1, None), (2, "running", 1, 7),
+                                       (3, "queued", 0, None), (4, "quarantine", 1, 7)]:
+            db.execute("INSERT INTO jobs VALUES(?,?,'review',?,?,?,NULL)", (REPO,n,state,auto,member))
+        db.commit()
+        assert server.assigned_reviews(REPO, 10) == {2,3,4}
+        assert db.execute("SELECT count(*) FROM jobs WHERE state='cancelled'").fetchone()[0] == 0
+        for n in (1,2,3,4):
+            assert server.assigned_reviews(REPO, 10, reserve=n) == {2,3,4}
+        assert db.execute("SELECT number FROM jobs WHERE state='cancelled'").fetchall() == [(1,)]
+
+
+def test_review_scratch_is_private_and_only_cleaned_after_stop(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    root=tmp_path.resolve()
+    client=SimpleNamespace(config={"review_scratch_dir":str(root)})
+    a=SimpleNamespace(client=client)
+    env=dict(TEMP="prior")
+    pool_worker.review_scratch(a,env)
+    assert env==dict(TEMP="prior")
+    a.review_expires=12345
+    info=SimpleNamespace(free=6*1024**3)
+    monkeypatch.setattr(pool_worker.shutil,"disk_usage",lambda _:info)
+    pool_worker.review_scratch(a,env)
+    assert env==dict(TEMP="prior")
+    info.free=8*1024**3
+    pool_worker.review_scratch(a,env)
+    path=a.scratch[1]
+    assert path.parent==root and path.is_dir()
+    assert set(env.values())=={str(path)} and set(env)=={"TMP","TMPDIR","TEMP","GOTMPDIR"}
+    (path/"sqlite.db").write_bytes(b"test")
+    (root/"keep").write_text("outside")
+    a.stop=threading.Event()
+    a.context=pool_worker.current.set(a)
+    pool_worker.Attempt.close(a,None,False)
+    assert path.is_dir()
+    saved=a.scratch
+    a.scratch=(*saved[:2],-1)
+    pool_worker.cleanup_review_scratch(a)
+    assert path.exists()
+    a.scratch=saved
+    pool_worker.cleanup_review_scratch(a)
+    assert not path.exists() and (root/"keep").exists()
+
+
+def test_review_time_budget_preserves_completion_window():
+    from types import SimpleNamespace
+    task=SimpleNamespace(task_timeout=5400)
+    assert worker._review_time_hint(task,None,0)==""
+    assert "01:20:00 UTC" in worker._review_time_hint(task,7200,0)
+    assert "00:25:00 UTC" in worker._review_time_hint(task,1800,0)
+    task.task_timeout=0
+    assert "01:50:00 UTC" in worker._review_time_hint(task,7200,0)
+
+
+def test_parallel_merge_worker_never_allows_another_target_or_provider():
+    from types import SimpleNamespace
+    calls=[]
+    client=SimpleNamespace(config=dict(repository=REPO),call=lambda action,**kw:calls.append((action,kw)) or {"ok":True})
+    attempt=SimpleNamespace(client=client,stage="merge",ticket="ticket",excluded=[11],direct_merge=[22,"a"*40])
+    ctx=pool_worker.current.set(attempt)
+    try:
+        assert not pool_worker.Attempt.confirm(attempt,None,dict(queue_id="merge"))
+        lease=dict(version=1,stage="merge",repository=REPO,number=22,head="a"*40,snapshot="digest",
+                   proof={"outcome":"reviewed"})
+        def check(**change):
+            return pool_worker.bind_direct_merge(dict(action="merge",target=dict(number=22, head="a"*40),
+                lease=pp.encode_lease(dict(lease,**change))))
+        for change in [dict(number=11),dict(repository="a/b"),dict(mode="carry"),dict(intent={}),
+                       dict(head="b"*40),dict(proof={"outcome":"changes-requested"})]:
+            assert not check(**change)
+        for action in ("fallback","wait","cleanup","empty","error"):
+            assert not pool_worker.bind_direct_merge(dict(action=action))
+        assert not calls
+        assert check() and check(ready_owner=True,owner_stage="integration-merge-ready")
+        assert [c[0] for c in calls]==["bind","bind"]
+    finally:
+        pool_worker.current.reset(ctx)
 
 
 def test_signed_review_worker_verifies_lease_and_exclusive_fallback(hub, tmp_path, monkeypatch):
@@ -953,6 +1563,33 @@ def test_disk_floor_blocks_before_budget_or_claim(monkeypatch, stage):
     assert attempt is None and "disk space 5119 MiB" in reason
     monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=5*1024**3))
     assert pool_worker.disk_snapshot()["disk_mib"] == 5120
+
+
+def test_merge_git_gate_uses_project_binary_before_claim(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from promptpilot import base_sync_carry as carry
+    queue = {"id": "merge", "execution": {"merge_confirmation": "bounded-v1",
+             "command": ["{python}", "-m", "promptpilot.project_pipeline",
+                         "--config", "pipeline.json", "next", "merge"]}}
+    task = SimpleNamespace(working_dir=str(tmp_path))
+    monkeypatch.setattr(pool_worker.Client, "local", lambda: SimpleNamespace(config={"repository": REPO}))
+    monkeypatch.setattr(pi, "_matching_queue", lambda _: ("test", {"repository": REPO}, queue))
+    monkeypatch.setattr(pool_worker, "disk_snapshot", lambda _: dict(disk_mib=6000, disk_floor=5120))
+    assert pool_worker.merge_git_status(queue, task) == "config"
+    (tmp_path / "pipeline.json").write_text('{"repository":"a/b","trusted_account":"a",'
+                                          '"health_command":["check"],"git_bin":"pinned"}')
+    def probe(config, *args, **kwargs):
+        assert carry.git_bin(config) == "pinned"
+        return 0, "git version 2.37.1 (Apple Git)" if args[0] == "--version" else "usage: merge-tree"
+    monkeypatch.setattr(carry, "_git", probe)
+    attempt, reason = pool_worker.acquire(task)
+    assert attempt is None and "--write-tree" in reason
+    assert pool_worker.merge_git_status(dict(queue, id="fix"), task) is None
+    assert pool_worker.merge_git_status({"id": "merge"}, task) is None
+    monkeypatch.setattr(carry, "_git", lambda *a, **kw: (0, "git version 2.56.1 --write-tree"))
+    assert pool_worker.merge_git_status(queue, task) == "ok"
+    assert pool.fleet_info({"merge_git": "unsupported"}, 0)["merge_git"] == "unsupported"
+    assert "merge_git" not in pool.fleet_info({"merge_git": "private path"}, 0)
 
 
 def test_unreadable_disk_does_not_hide_heartbeat(monkeypatch):
@@ -1137,3 +1774,528 @@ def test_fix_resize_without_valid_reset_does_not_suppress_scan(hub):
                          reserve=vector(5), remaining=vector(30))
     req(0, "finish", ticket=ticket, status="pending")
     assert req(0, "check", **offer())["ok"]
+
+
+@pytest.mark.parametrize("next_revision", ["a", "b"])
+def test_pool_fix_cooldown_follows_revision_across_nodes(hub, next_revision, monkeypatch):
+    _, _, request = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    for who, revision in enumerate(("a", next_revision)):
+        claim = request(who, "claim", **offer())
+        assert not claim["excluded"]
+        ticket = claim["ticket"]
+        request(who, "bind", ticket=ticket, number=72, revision=revision*40)
+        end = dict(ticket=ticket, status="completed", result="НУЖЕН ЧЕЛОВЕК")
+        receipt = request(who, "finish", **end)
+        assert receipt == request(who, "finish", **end)
+    if next_revision == "b":
+        assert receipt == {"ok": True}
+        return
+    assert receipt["fix_cooldown"]["number"] == 72
+    assert request(None, "status")["fix_cooldowns"] == [receipt["fix_cooldown"]]
+    assert "wait" in request(2, "claim", **offer(exact=False))
+    other = request(2, "claim", **offer())
+    assert other["excluded"] == [72]
+    with pytest.raises(ValueError):
+        request(2, "bind", ticket=other["ticket"], number=72, revision="a"*40)
+    request(2, "bind", ticket=other["ticket"], number=73, revision="a"*40)
+    request(2, "finish", ticket=other["ticket"], status="completed", result="ГОТОВО")
+    now += 14400
+    assert not request(0, "claim", **offer())["excluded"]
+
+
+@pytest.mark.parametrize("fault", ["ok","late","stale","before","hold","pr","replay","wrong_node","disabled"])
+def test_fix_repeat_across_decision_isolates_only_rechecked_issue(hub, monkeypatch, fault):
+    from datetime import datetime, timezone
+    server, _, req = hub
+    server.routing[REPO] = dict(order={}, max_parallel=3, adaptive=True)
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    for i, rev in enumerate("ab"):
+        ticket = req(0, "claim", **dict(offer(),attempt=f"{i}@time"))["ticket"]
+        req(0, "bind", ticket=ticket, number=72, revision=rev*40)
+        assert req(0, "finish", ticket=ticket, status="completed",result="НУЖЕН ЧЕЛОВЕК")=={"ok":True}
+        now += 30
+    changed = now - dict(late=5,before=90).get(fault,45)
+    row = dict(number=72,pr=fault=="pr",labels=["approved"],comments=2,updated=datetime.fromtimestamp(
+        changed, timezone.utc).isoformat())
+    if fault=="hold":
+        row["labels"].append("hold")
+    if fault=="disabled":
+        req(None,"schedule",repo=REPO,stage="fix",enabled=False,cooldown=0)
+    mirror = dict(repo=REPO,mode="app",scanned=1,generation=2 if fault=="stale" else 1,
+                  captured=now,rows={"72":row},last_event=now)
+    monkeypatch.setattr(pool.pool_meter,"cache",lambda *args:mirror)
+    attempts=["0@time","1@time" if fault!="replay" else "0@time"]
+    who = 1 if fault=="wrong_node" else 0
+    reply=req(who,"hello",available=[],paused_fix=attempts)
+    if fault!="ok":
+        assert "isolated_fix" not in reply and not req(None,"status")["fix_cooldowns"]
+        return
+    assert reply["isolated_fix"]["number"]==72 and reply["isolated_fix"]["attempts"]==attempts
+    assert req(0,"hello",available=[],paused_fix=attempts)["isolated_fix"]==reply["isolated_fix"]
+    mirror["generation"]=2
+    assert req(1,"claim",**offer())["excluded"]==[72]
+    row["updated"]=datetime.fromtimestamp(now,timezone.utc).isoformat()
+    mirror["scanned"]=2
+    assert not req(None,"status")["fix_cooldowns"]
+    assert "isolated_fix" not in req(0,"hello",available=[],paused_fix=attempts)
+
+
+def test_automatic_fix_resume_requires_current_matching_receipt(monkeypatch):
+    from types import SimpleNamespace
+    from promptpilot import db
+    client=SimpleNamespace(config=dict(repository=REPO))
+    seen=[]
+    monkeypatch.setattr(db,"resume_resolved_pipeline_blocker",lambda s,t: seen.append((s,t)) or True)
+    paused=(3,87,["85@1","87@2"])
+    proof=dict(repo=REPO,attempts=paused[2],until=int(time.time())+1000,number=72)
+    for bad in [dict(repo="another/repo"),dict(attempts=["85@1","87@3"]),dict(until=0)]:
+        assert not pool_worker.resume_isolated_fix(client,paused,dict(isolated_fix=dict(proof,**bad)))
+    assert not seen
+    assert pool_worker.resume_isolated_fix(client,paused,dict(isolated_fix=proof))
+    assert seen==[(3,87)]
+
+
+@pytest.mark.parametrize("event", ["approved", "head", "ci"])
+def test_fresh_change_withdraws_only_matching_fix_penalty(hub, monkeypatch, event):
+    from datetime import datetime, timezone
+    _, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    row = dict(number=72, pr=event!="approved", head="a"*40, ci="FAILURE", labels=[], comments=1)
+    mirror = dict(mode="app", repo=REPO, generation=1, scanned=1, captured=now,
+                  rows={"72": row}, last_event=now)
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    for who in (0, 1):
+        ticket = req(who, "claim", **offer())["ticket"]
+        req(who, "bind", ticket=ticket, number=72, revision="a"*40)
+        req(who, "finish", ticket=ticket, status="completed", result="НЕ СМОГ")
+    assert req(None, "status")["fix_cooldowns"]
+    now += 2
+    if event == "approved":
+        row.update(updated=datetime.fromtimestamp(now, timezone.utc).isoformat(), labels=["approved"])
+    elif event == "head":
+        row["head"] = "b"*40
+    else:
+        row["ci"] = "SUCCESS"
+    mirror.update(generation=2)
+    assert req(None, "status")["fix_cooldowns"]
+    mirror.update(scanned=2, captured=now)
+    row["labels"].append("hold")
+    assert req(None, "status")["fix_cooldowns"]
+    row["labels"].remove("hold")
+    assert not req(None, "status")["fix_cooldowns"]
+    mirror["generation"] += 1
+    assert not req(None, "status")["fix_cooldowns"]
+
+
+def test_capacity_repeat_beside_review_expires_when_peer_leaves(hub,monkeypatch):
+    server,_,req=hub
+    now=int(time.time())
+    monkeypatch.setattr(pool.time,"time",lambda:now)
+    server.routing[REPO]=dict(order={},max_parallel=2,adaptive=True)
+    req(None,"assign",node="second",stages=["review"])
+    req(None,"schedule",repo=REPO,stage="review",cooldown=0,enabled=True)
+    ticket=req(1,"claim",**dict(offer("review",False),signed_review=True))["ticket"]
+    req(1,"bind",ticket=ticket,number=22,revision="a"*40)
+    mirror=dict(mode="app",repo=REPO,generation=2,scanned=2,captured=now,last_event=now,rows={})
+    monkeypatch.setattr(pool.pool_meter,"cache",lambda *a:mirror)
+    report=dict(captured=now-2,remaining=999,reset=now+300,
+                stages={"fix":dict(active=12,limit=10,flags=0,pool=850,local=2050,full=2650,
+                                   items=[[-1900,1,0,0]])})
+    req(0,"intake",report=report)
+    first=req(0,"claim",**offer())["ticket"]
+    req(0,"finish",ticket=first,status="pending",result="Ограничение приёма задач")
+    now+=2
+    mirror.update(last_event=now,captured=now,generation=3,scanned=3)
+    assert req(0,"check",**offer())["wait"]=="intake at capacity"
+    req(1,"finish",ticket=ticket,status="completed",result="ГОТОВО")
+    assert req(0,"check",**offer())["ok"]
+
+
+def test_intake_key_ignores_unrelated_ci_but_tracks_eligibility():
+    row = dict(pr=True, draft=True, head="first", labels=[], ci="PENDING")
+    mirror = dict(mode="app", repo=REPO, generation=2, scanned=2, captured=100,
+                  rows={"7":row,"8":dict(pr=False,labels=["approved"],updated="before")})
+    key = lambda: pool.pool_routing.intake_key(mirror, REPO, 101, [])
+    original = key()
+    row.update(ci="SUCCESS",head="second")
+    assert original and key() == original
+    row.update(draft=False)
+    assert key() != original
+    row.update(draft=True)
+    mirror["rows"]["8"]["updated"]="new decision"
+    assert key() != original
+    mirror["generation"] += 1
+    assert key() is None
+
+
+def test_flow_uses_github_and_union_of_overlapping_intervals(hub, monkeypatch):
+    coordinator, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    with sqlite3.connect(coordinator.db) as db:
+        for i in range(2):
+            db.execute("""INSERT INTO runs(token,repo,node,stage,started,finished,status,result,phase)
+                VALUES(?,?,?,'fix',?,?,'completed','ГОТОВО','done')""",
+                       (str(i), REPO, str(i), now-10800, now))
+    report = req(None, "status")["throughput"][0]
+    assert report["merged"] is None and report["idle"]["6"] == 50
+    assert report["counts"]["done"] == 2
+
+
+def test_flow_merge_hint_and_node_routing(hub, monkeypatch):
+    coordinator, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    item = dict(number=27, pr=True, head="a"*40, labels=["reviewed","ship","hold"],
+                draft=False, ci="SUCCESS", merge_state="CLEAN")
+    cache = dict(repo=REPO, mode="app", captured=now, generation=3, scanned=3,
+                 rows={"27": item}, merged_main={"events":[[now-10,12]], "cutoff":0})
+    real = pool.pool_meter.cache
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda t, repo=None: cache if repo else real(t))
+    req(None, "idle-dispatch", repo=REPO, enabled=True)
+    assert req(0, "hello", available=["merge"])["wake"] == []
+    item["labels"].remove("hold")
+    assert req(0, "hello", available=["merge"])["wake"] == ["merge"]
+    assert not req(1, "hello", available=["merge"])["wake"]
+    ticket = req(0, "claim", **offer("merge", False))["ticket"]
+    req(0, "finish", ticket=ticket, status="completed", result="ПУСТО")
+    assert not req(1, "hello", available=["merge"])["wake"]
+    coordinator.fix_routes = {REPO: {"7":["second"], "8":[]}}
+    claim = req(0, "claim", **offer())
+    assert claim["excluded"] == [7, 8]
+    with pytest.raises(ValueError):
+        req(0, "bind", ticket=claim["ticket"], number=7, revision="a"*40)
+
+
+def test_flow_budget_retry_does_not_cross_nodes(hub):
+    _, _, req = hub
+    ticket = req(0, "claim", **offer(), core_reset=int(time.time())+1200)["ticket"]
+    req(0, "finish", ticket=ticket, status="pending", result="Бюджет GitHub API · повтор позже")
+    assert "budget" in req(0, "check", **offer())["wait"]
+    assert req(1, "check", **offer())["ok"]
+
+
+def app_mirror(now):
+    return dict(repo=REPO, mode="app", generation=3, scanned=3, captured=now, last_event=now-60,
+                rows={"9": dict(number=9, pr=True, draft=False, labels=["Ship"], comments=1, head="a"*40),
+                      "2": dict(number=2, pr=False, labels=["ready-fix"], comments=0)})
+
+
+def test_app_discovery_and_safe_fallback():
+    now = int(time.time())
+    mirror = app_mirror(now)
+    preview = pool.pool_meter.preview
+    filters = ["is:open is:pr -is:draft label:ship -label:hold"]
+    assert list(preview(mirror, "merge", filters, now)) == [9]
+    assert list(preview(mirror, "fix", ["is:issue is:open label:ready-fix"], now)) == [-2]
+    assert preview(mirror, "fix", ["is:issue is:open author:me"], now) is None
+    assert preview(mirror, "merge", filters, now+900) is None
+    assert preview(dict(mirror, generation=4), "merge", filters, now) is None
+    assert preview(dict(mirror, mode="public"), "merge", filters, now) is None
+    mirror["merged_main"] = {"events": [[now, 42]]}
+    assert list(preview(mirror, "tail", [], now)) == [42]
+
+
+def adaptive(stage="fix"):
+    return dict(offer(stage, stage == "fix"), filters=["is:open is:pr label:ship"], execution_core=12,
+                ceiling=16, merge_core=10, core_reset=int(time.time())+900)
+
+
+def test_early_budget_and_merge_floor(hub):
+    _, _, req = hub
+    assert "budget" in req(0, "claim", **dict(adaptive(), remaining=vector(26)))["wait"]
+    assert req(None, "status")["economy"][0]["skips"][0]["reason"] == "merge"
+    ticket = req(0, "claim", **dict(adaptive("merge"), remaining=vector(15)))["ticket"]
+    req(0, "finish", ticket=ticket, status="completed", result="ГОТОВО")
+    ticket = req(1, "claim", **adaptive())["ticket"]
+    assert "wait" in req(1, "resize", ticket=ticket, cost=vector(12), reserve=vector(5), remaining=vector(26))
+    assert req(1, "resize", ticket=ticket, cost=vector(12), reserve=vector(5), remaining=vector(27))["ok"]
+    assert req(None, "status")["economy"][0]["stages"]["merge"]["done"] == 1
+
+
+def test_unchanged_queue_expires_and_webhook_wakes(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    mirror = app_mirror(now)
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    ticket = req(0, "claim", **adaptive())["ticket"]
+    req(0, "finish", ticket=ticket, status="completed", result="ПУСТО")
+    assert req(0, "check", **adaptive())["wait"] == "recent empty queue"
+    mirror["rows"]["9"]["head"] = "b"*40
+    assert req(0, "check", **adaptive())["ok"]
+    mirror["rows"]["9"]["head"] = "a"*40
+    mirror["generation"] += 1
+    assert req(0, "check", **adaptive())["ok"]
+    mirror["scanned"] += 1
+    mirror["last_event"] = now
+    assert req(0, "check", **adaptive())["ok"]
+    mirror["last_event"] = now-60
+    monkeypatch.setattr(pool.time, "time", lambda: now+1300)
+    mirror["captured"] = now+1300
+    assert req(0, "check", **adaptive())["ok"]
+
+
+def test_app_refresh_replaces_only_background_reads(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    mirror = app_mirror(now)
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    ticket = req(0, "observe")["ticket"]
+    req(0, "publish", ticket=ticket, queues={"fix": 3}, captured=now-100)
+    req(0, "hello", filters={"fix": ["is:issue is:open label:ready-fix"], "tail": []})
+    status = req(None, "status")
+    assert json.loads(status["app_observations"][0]["queues"]) == {"fix": 1}
+    assert json.loads(status["observations"][0]["queues"]) == {"fix": 3}
+    assert req(0, "observe") == {"wait": 60}
+    mirror["generation"] += 1
+    assert "ticket" in req(0, "observe")
+
+
+def test_forecast_bounds_and_peer_exclusion(hub, monkeypatch):
+    server, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    reset = adaptive()["core_reset"]
+    for _ in range(5):
+        now += 10
+        ticket = req(0, "claim", **dict(adaptive(), core_reset=reset, remaining=vector(100)))["ticket"]
+        req(0, "finish", ticket=ticket, status="completed", result="ГОТОВО",
+            core_end=dict(remaining=50, reset=reset))
+    with sqlite3.connect(server.db) as db:
+        assert pool.pool_meter.scan_cost(db, REPO, "fix", int(time.time()), 12, 16) == 16
+        db.execute("UPDATE rest_meter SET overlapping=1 WHERE run=1")
+        assert pool.pool_meter.scan_cost(db, REPO, "fix", int(time.time()), 12, 16) == 12
+    db.close()
+
+
+def test_partial_nodes_share_only_same_app_scan(hub, monkeypatch):
+    _, _, req = hub
+    mirror = app_mirror(int(time.time()))
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    req(0, "hello", filters={"fix": ["is:issue is:open label:ready-fix"]})
+    other = {"merge": ["is:open is:pr label:ship"]}
+    req(1, "hello", filters=other)
+    assert json.loads(req(None, "status")["app_observations"][0]["queues"]) == {"merge": 1, "fix": 1}
+    mirror["captured"] -= 1
+    req(1, "hello", filters=other)
+    assert json.loads(req(None, "status")["app_observations"][0]["queues"]) == {"merge": 1}
+
+
+def test_idle_samples_separate_window_and_count_replays_once(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    activity = [[now//60, {"graphql": 4, "rest": 5}]]
+    for _ in range(2):
+        req(0, "hello", activity=activity)
+    reset = now+1800
+    first = req(0, "claim", **offer(), core_start=dict(remaining=120, reset=reset))
+    now += 15
+    req(0, "finish", ticket=first["ticket"], status="completed", core_end=dict(remaining=90, reset=reset))
+    now += 10
+    second = req(1, "claim", **offer(), core_start=dict(remaining=70, reset=reset))
+    req(1, "finish", ticket=second["ticket"], status="completed")
+    now += 5
+    req(0, "claim", **offer(), core_start=dict(remaining=60, reset=reset+60))
+    h = req(None, "status")["economy"][0]["history"]
+    assert h["calls"]["first"]["rest"] == 5
+    assert sum(h["busy"]["first"]) == 15
+    assert h["idle_delta"] == 20
+    assert sum(v or 0 for v in h["spend"]) == 50
+
+
+def test_app_ci_hint_is_short_lived_and_never_a_positive_gate(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    mirror = app_mirror(now)
+    mirror["rows"]["9"]["ci"] = "PENDING"
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+
+    def pending(sha="a"*40):
+        return req(0, "cached-pr", number=9, pending_head=sha).get("wait")
+
+    assert not pending("b"*40)
+    assert pending()
+    assert not pending()
+    monkeypatch.setattr(pool.time, "time", lambda: now+601)
+    assert not pending()
+    mirror["captured"] += 601
+    mirror["rows"]["9"]["ci"] = "SUCCESS"
+    assert not pending()
+    mirror["rows"]["9"]["ci"] = "PENDING"
+    assert pending()
+
+
+@pytest.mark.parametrize("integration,auto,status,result,expected", [
+    (True, True, "completed", "ГОТОВО", ["merge"]),
+    (False, True, "completed", "ГОТОВО", []),
+    (True, False, "completed", "ГОТОВО", []),
+    (True, True, "failed", "ГОТОВО", []),
+    (True, True, "completed", "НУЖЕН ЧЕЛОВЕК", []),
+])
+def test_integration_handoff_waits_for_parallel_fix(hub, integration, auto, status, result, expected):
+    _, _, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    req(None, "idle-dispatch", repo=REPO, enabled=auto)
+    review = req(1, "claim", **offer("review", False), signed_review=True)["ticket"]
+    req(1, "bind", ticket=review, integration=integration, number=42, revision="a"*40)
+    fix = req(0, "claim", **offer())["ticket"]
+    req(0, "bind", ticket=fix, number=43, revision="b"*40)
+    req(1, "finish", ticket=review, status=status, result=result)
+    assert req(2, "hello", available=["merge"])["wake"] == []
+    req(0, "finish", ticket=fix, status="completed", result="УЖЕ СДЕЛАНО")
+    assert req(2, "hello", available=["merge"])["wake"] == expected
+    assert req(0, "hello", available=["merge"])["wake"] == []
+
+
+@pytest.mark.parametrize("target_stage", ["integration-review", "legacy-integration-review"])
+def test_bound_integration_only_allows_another_fix(hub, tmp_path, monkeypatch, target_stage):
+    from types import SimpleNamespace
+    from promptpilot import fallback_handoff as fh
+    _, clients, req = hub
+    for name in ("second", "third"):
+        req(None, "assign", node=name, stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    monkeypatch.setenv("PP_PIPELINE_LEASE_KEY_FILE", str(tmp_path / "key"))
+    client = SimpleNamespace(config=clients[1], call=lambda action, **kw: req(1, action, **kw))
+    reply = req(1, "claim", **offer("review", False), signed_review=True)
+    attempt = pool_worker.Attempt(client, reply, "review", None)
+    try:
+        target = dict(stage=target_stage, number=42, head="a"*40)
+        issued = int(time.time())
+        signed = dict(version=1, purpose=fh.PROTOCOL, stage="review", repository=REPO, target=target,
+                      config_sha256="b"*64, issued_at=issued, expires_at=issued+3600)
+        envelope = dict(protocol=fh.PROTOCOL, stage="review", repository=REPO,
+                        target=target, lease=pp.encode_signed_lease(signed))
+        preflight = dict(action="fallback", target=target, handoff=envelope)
+        route = dict(queue_id="review", mode="skill", preflight=preflight, target=target,
+                     next_already_run=True, integration_review_provider="local", gate_command=["gate"])
+        assert not attempt.confirm(None, dict(route, target=dict(target, number=43)))
+        assert not getattr(attempt, "review_expires", None)
+        with monkeypatch.context() as m:
+            m.setattr(client, "call", lambda *args, **kwargs: {"ok": False})
+            assert not attempt.confirm(None, route)
+            assert not getattr(attempt, "review_expires", None)
+        assert attempt.confirm(None, route)
+        assert attempt.review_expires == signed["expires_at"]
+        client.config["review_scratch_dir"] = str(tmp_path.resolve())
+        monkeypatch.setattr(pool_worker.shutil, "disk_usage", lambda _: SimpleNamespace(free=8*1024**3))
+        env = {}
+        pool_worker.review_scratch(attempt, env)
+        assert env["GOTMPDIR"] == env["TEMP"] == str(attempt.scratch[1])
+        pool_worker.cleanup_review_scratch(attempt)
+        assert "wait" in req(2, "check", **offer("review", False), signed_review=True)
+        assert "wait" in req(0, "check", **offer("merge", False))
+        assert req(0, "claim", **offer())["excluded"] == [42]
+    finally:
+        attempt.stop.set()
+        pool_worker.current.reset(attempt.context)
+
+
+def test_idle_probe_once_per_repo_no_work_or_exhausted_window(hub, monkeypatch):
+    _, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    options = dict(available=["fix"], idle_meter=True)
+    assert req(0, "hello", **options)["sample_at"] == now
+    assert "sample_at" not in req(1, "hello", **options)
+    data = dict(requested=now, sample=dict(remaining=0, reset=now+600))
+    with pytest.raises(ValueError):
+        req(1, "sample-core", **data)
+    assert req(0, "sample-core", **data)["ok"]
+    now += 301
+    assert "sample_at" not in req(1, "hello", **options)
+    now += 301
+    req(0, "claim", **offer())
+    assert "sample_at" not in req(1, "hello", **options)
+
+
+def test_lost_claim_expires_only_before_ack(hub):
+    server, _, req = hub
+    first = req(0, "claim", **offer(), confirm_start=True)
+    ticket = first["ticket"]
+    assert first["confirm_start"]
+    assert not req(0, "beat", ticket=ticket, attempt="other", activate=True)["ok"]
+    assert not req(0, "bind", ticket=ticket, number=7, revision="b"*40)["ok"]
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE pending_start SET deadline=0")
+    second = req(1, "claim", **offer(), confirm_start=True)
+    with pytest.raises(PermissionError):
+        req(0, "beat", ticket=ticket, attempt="123@now", activate=True)
+    assert req(1, "beat", ticket=second["ticket"], attempt="123@now", activate=True)["ok"]
+    with sqlite3.connect(server.db) as db:
+        assert not db.execute("SELECT 1 FROM pending_start").fetchone()
+        db.execute("UPDATE runs SET seen=0")
+    assert "wait" in req(0, "claim", **offer())
+
+
+def test_receipt_after_restart_only_finishes_original(hub, monkeypatch, tmp_path):
+    _, nodes, req = hub
+    monkeypatch.setenv("PP_POOL_CONFIG", str(tmp_path / "node.json"))
+    monkeypatch.setattr(pool_worker.time, "sleep", lambda _: None)
+    first = req(0, "claim", **offer())["ticket"]
+    client = pool_worker.Client(nodes[0])
+
+    def offline(*args, **kw):
+        raise TimeoutError
+
+    client.call = offline
+    with pytest.raises(TimeoutError):
+        pool_worker.deliver_finish(client, first, "pending", "deferred")
+    assert len(list(pool_worker.receipt_dir(client).glob("*.json"))) == 1
+    req(0, "finish", ticket=first, status="pending", result="deferred")
+    second = req(0, "claim", **offer())["ticket"]
+    restarted = pool_worker.Client(nodes[0])
+    restarted.call = lambda action, **kw: req(0, action, **kw)
+    pool_worker.retry_receipts(restarted)
+    assert not list(pool_worker.receipt_dir(client).glob("*.json"))
+    assert req(0, "beat", ticket=second)["ok"]
+
+
+def test_signed_recovery_beside_fix_requires_different_target(hub, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from promptpilot import fallback_handoff as fh
+    _, clients, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    monkeypatch.setenv("PP_PIPELINE_LEASE_KEY_FILE", str(tmp_path / "key"))
+    fix = req(0, "claim", **offer())
+    req(0, "bind", ticket=fix["ticket"], number=41, revision="b"*40)
+    client = SimpleNamespace(config=clients[1], call=lambda action, **kw: req(1, action, **kw))
+    reply = req(1, "claim", **offer("review", False), signed_review=True)
+    attempt = pool_worker.Attempt(client, reply, "review", None)
+    try:
+        for number, evidence, allowed in [(41, True, False), (42, False, False), (42, True, True)]:
+            target = dict(stage="review", number=number, head="a"*40)
+            issued = int(time.time())
+            signed = dict(version=1, purpose=fh.PROTOCOL, stage="review", repository=REPO, target=target,
+                          config_sha256="b"*64, issued_at=issued, expires_at=issued+3600)
+            if evidence:
+                signed["review_recovery"] = dict(review=123, claim=124)
+            envelope = dict(protocol=fh.PROTOCOL, stage="review", repository=REPO,
+                            target=target, lease=pp.encode_signed_lease(signed))
+            preflight = dict(action="fallback", target=target, handoff=envelope)
+            route = dict(queue_id="review", mode="skill", preflight=preflight, target=target,
+                         next_already_run=True, review_recovery_provider="local", gate_command=["gate"])
+            assert attempt.confirm(None, route) is allowed
+    finally:
+        attempt.stop.set()
+        pool_worker.current.reset(attempt.context)
+
+
+def test_waiting_merge_gets_first_idle_slot_before_review(hub, monkeypatch):
+    _, _, req = hub
+    monkeypatch.setattr(pool.time, "time", lambda: 100000)
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    req(None, "enqueue", repo=REPO, stage="merge")
+    monkeypatch.setattr(pool.time, "time", lambda: 100000 + pool.STALE)
+    req(0, "hello", available=["merge"])
+    assert req(1, "check", **offer("review", False), signed_review=True)["wait"] == "queued MERGE has priority"
+    req(0, "hello", available=[])
+    assert req(1, "check", **offer("review", False), signed_review=True)["ok"]

@@ -18,6 +18,33 @@ from promptpilot.models import TaskCreate
 HEAD = "a" * 40
 
 
+def test_pool_review_skips_dirty_third_round_but_never_restarts_unbound_fallback(monkeypatch):
+    from promptpilot import review_routing_policy
+    monkeypatch.setenv("PP_POOL_CONFIG", "pool.json")
+    first = dict(number=42, head=HEAD, stage="review", review_depth=2)
+    other = dict(first, number=43, review_depth=0)
+    health = dict(state="green", review_candidates=[first, other])
+    config = dict(repository="owner/repo", review_completion_gate="target-v1")
+    pr = dict(number=42, head=dict(sha=HEAD), base=dict(ref="main"),
+              state="open", draft=False, mergeable=False, mergeable_state="dirty")
+    gh = SimpleNamespace(json=lambda *args: pr)
+    monkeypatch.setattr(pp, "run_health", lambda *a, **kw: health)
+    monkeypatch.setattr(review_routing_policy, "off_fence", lambda *a: None)
+    monkeypatch.setattr(pp, "_dispatch_review", lambda g,c,item,*a,**kw:
+                        dict(action="audit",number=item["number"]))
+    assert pp.next_review(gh, config)["number"] == 43
+    monkeypatch.setattr(pp, "_dispatch_review", lambda *a, **kw: dict(action="fallback"))
+    assert pp.next_review(gh, config)["action"] == "wait"
+    config.update(fallback_handoff="target-v1", integration_only_handoff=True)
+    assert pp._legacy_review_conflict(gh,config,first,{})["number"] == 42
+    assert pp._legacy_review_conflict(gh,config,first,first) is None
+    pr["head"]["sha"] = "b"*40
+    assert pp._legacy_review_conflict(gh,config,first,{}) is None
+    pr["head"]["sha"] = HEAD
+    pr["mergeable"] = None
+    assert pp._legacy_review_conflict(gh,config,first,{}) is None
+
+
 def edge(cursor, kind, **values):
     return {"cursor": cursor, "node": {"__typename": kind, **values}}
 
@@ -640,6 +667,38 @@ def test_opt_in_parallel_content_review_uses_native_target_gate(tmp_path, monkey
     assert (lease["number"], lease["head"], lease["pipeline_replicas"]) == (42, HEAD, 2)
 
 
+@pytest.mark.parametrize("fault", ["ok", "other_owner", "head", "excluded", "no_list", "opt_out"])
+def test_pool_review_pair_requires_fresh_checker_and_exact_owner(tmp_path, monkeypatch, fault):
+    config = _parallel_optin_config(tmp_path, monkeypatch, 1)
+    owner = dict(number=10, head="b"*40, stage="integration-review")
+    content = dict(number=42, head=HEAD, stage="review", review_depth=0)
+    other = dict(content, number=43)
+    health = dict(state="yellow", integration_owner=owner, review_candidates=[owner], merge_executable=[],
+                  findings=[dict(code="single_flight_barrier", severity="yellow", pr=10)],
+                  content_review_candidates=[other, content], parallel_review_candidates=[other, content])
+    monkeypatch.setenv("PP_POOL_CONFIG", "pool.json")
+    monkeypatch.setenv("PP_PIPELINE_EXCLUDED_NUMBERS", "[10,42]" if fault == "excluded" else "[10]")
+    monkeypatch.setenv("PP_POOL_REVIEW_PAIR", json.dumps(dict(owner=[10, "b"*40], targets=[[42, HEAD]])))
+    if fault == "other_owner":
+        owner["head"] = "c"*40
+    if fault == "head":
+        content["head"] = "d"*40
+    if fault == "no_list":
+        health.pop("parallel_review_candidates")
+    if fault == "opt_out":
+        config["parallel_content_review"] = False
+    monkeypatch.setattr(pp, "run_health", lambda *_args, **_kwargs: health)
+    monkeypatch.setattr("promptpilot.review_routing_policy.off_fence", lambda *_: None)
+    monkeypatch.setattr(pp, "stable_timeline", lambda *_args: snapshot())
+    result = pp.next_review(object(), config)
+    if fault != "ok":
+        assert result["action"] == "wait"
+        return
+    assert result["action"] == "audit" and result["target"] == content
+    lease = pp.decode_signed_lease(result["lease"])
+    assert lease["pool_review_owner"] == [10, "b"*40] and "target_reservation" not in lease
+
+
 def test_parallel_content_review_disables_opt_in_without_checker_allowlist(monkeypatch):
     monkeypatch.setenv("PP_PIPELINE_REPLICAS", "2")
     config = {
@@ -658,6 +717,77 @@ def _parallel_optin_config(tmp_path, monkeypatch, replicas):
         "review_completion_gate": "target-v1", "fallback_handoff": "target-v1",
         "parallel_content_review": True,
     }
+
+
+@pytest.mark.parametrize("excluded", [True, False])
+@pytest.mark.parametrize("with_next", [True, False])
+@pytest.mark.parametrize("merging", [False, True])
+def test_pool_escalation_after_skipped_head_requires_exact_review(
+        tmp_path, monkeypatch, excluded, with_next, merging):
+    monkeypatch.setattr("promptpilot.review_routing_policy.off_fence", lambda *_: None)
+    config = _parallel_optin_config(tmp_path, monkeypatch, 1)
+    config["integration_only_handoff"] = True
+    monkeypatch.setenv("PP_POOL_CONFIG", "pool.json")
+    monkeypatch.setenv("PP_PIPELINE_EXCLUDED_NUMBERS", "[42]" if excluded else "[]")
+    first = dict(number=42, head=HEAD, stage="review", review_depth=2)
+    ordinary = dict(first, number=45, review_depth=0)
+    items = [first, dict(first, number=43), dict(first, number=44)]
+    if with_next:
+        items.append(ordinary)
+    health = dict(state="green", findings=[], integration_owner=None, review_candidates=items,
+                  content_review_candidates=items, merge_executable=[])
+    if merging:
+        owner = dict(number=99, head="b"*40, stage="integration-merge-recovery")
+        health.update(state="yellow", integration_owner=owner, merge_executable=[owner],
+                      findings=[dict(code="single_flight_barrier", severity="yellow", pr=99)])
+    monkeypatch.setattr(pp, "run_health", lambda *_args, **_kwargs: health)
+    checked = []
+
+    def read(_gh, _config, number):
+        checked.append(number)
+        return dict(snapshot(), depth=0 if number == 45 else 2)
+
+    def pr(_cmd, path):
+        number = int(path.split("/")[-1])
+        assert not (excluded and number == 42)
+        return dict(number=number, head=dict(sha=HEAD), base=dict(ref="main"), state="open",
+                    draft=False, mergeable=number != 42,
+                    mergeable_state="dirty" if number == 42 else "clean")
+
+    monkeypatch.setattr(pp, "stable_timeline", read)
+    monkeypatch.setattr(pp, "committed_review_depth", lambda s, _: s["depth"])
+    result = pp.next_review(SimpleNamespace(json=pr), config)
+    assert checked == [43, 44] + ([45] if with_next else [])
+    assert health["review_candidates"][0] == first
+    if with_next:
+        assert result["action"] == "audit" and result["target"] == ordinary
+        assert pp.decode_signed_lease(result["lease"])["number"] == 45
+    else:
+        assert result["action"] == "wait" and result["number"] == 42
+
+
+def test_pool_exclusion_does_not_hide_recovery_or_change_unfenced_escalation(tmp_path, monkeypatch):
+    monkeypatch.setattr("promptpilot.review_routing_policy.off_fence", lambda *_: None)
+    config = _parallel_optin_config(tmp_path, monkeypatch, 1)
+    monkeypatch.setenv("PP_POOL_CONFIG", "pool.json")
+    items = [dict(number=n, head=HEAD, stage="review", review_depth=0) for n in (42, 43, 44)]
+    health = dict(state="green", findings=[], integration_owner=None, review_candidates=items,
+                  content_review_candidates=items, merge_executable=[])
+    monkeypatch.setattr(pp, "run_health", lambda *_args, **_kwargs: health)
+    outcome = {"action": "fallback", "reason": "third review round requires human-escalation rules"}
+    calls = []
+    def dispatch(_gh, _cfg, item, *args, **kwargs):
+        calls.append(item["number"])
+        return outcome
+    monkeypatch.setattr(pp, "_dispatch_review", dispatch)
+    monkeypatch.setenv("PP_PIPELINE_EXCLUDED_NUMBERS", "[44]")
+    assert pp.next_review(object(), config) is outcome
+    monkeypatch.setenv("PP_PIPELINE_EXCLUDED_NUMBERS", "[42]")
+    outcome["reason"] = "content REVIEW target contains recovery/protocol state"
+    assert pp.next_review(object(), config)["action"] == "wait"
+    outcome["handoff"] = "signed"
+    assert pp.next_review(object(), config) is outcome
+    assert calls == [42, 43, 43]
 
 
 def test_one_replica_optin_keeps_ordinary_review_executable(tmp_path, monkeypatch):

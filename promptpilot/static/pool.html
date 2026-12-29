@@ -55,8 +55,92 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 #sim button:disabled{opacity:.45;cursor:default}#sim a{color:#116b80;font-weight:650}
 #sim .blocked{background:#fff0df;color:#8a4919;border-radius:6px;padding:3px 9px}
 @media(max-width:720px){#simStats{grid-template-columns:1fr 1fr}#sim thead{display:none}#sim tr{display:flex;gap:10px;align-items:center;flex-wrap:wrap;border-bottom:1px solid #dce4ed;padding:12px 0}#sim td{padding:0;border:0}#sim td:last-child{width:100%}#sim td:nth-child(4){margin-left:auto}#sim table,#sim tbody{display:block}#sim{padding:12px}}
+#decisionRows{display:grid;gap:12px;margin-top:16px;overflow-wrap:anywhere}
+#decisionRows article{min-width:0;background:#f8fafd}
+#decisionRows a{color:#125797}
+.decisionMeta{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
+.decisionMeta span{padding:4px 10px;border-radius:6px;background:#e5eef8;color:#274d70}
+#decisionFilters>*{max-width:100%;margin:4px 8px 4px 0}
+.flow-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));gap:16px;margin:14px 0}
+.flow-grid strong{display:block;font-size:26px;color:#193149}
+.flow-grid small{display:block;margin-bottom:4px}
+#flow article{margin:0 0 18px;overflow-wrap:anywhere}#flow a{color:#145398}
+#rates{margin:0 0 14px;background:#fff;padding:10px 16px;border:1px solid #d6e0ec;border-radius:12px}
+#rates .line{justify-content:flex-start;margin-top:12px;gap:18px;flex-wrap:wrap}
+#rates input{width:110px}
+#flow .pace{background:#f3f7fb;border-radius:10px;padding:14px;margin:12px 0}
+#flow .pace strong{font-size:22px}
+#flow .load{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(225px,100%),1fr));gap:12px;margin:14px 0}
+#flow .load>div{padding:12px;border:1px solid #dce4eb;border-radius:10px}
+#flow .load small{display:block;line-height:1.6}
+#flow .load .meter{height:6px;border-radius:4px;background:#ecf0f6;margin:8px 0;overflow:hidden}
+#flow .meter span{display:block;height:100%;background:#92b8d8}
+#flow .meter span span{background:#087d77}
+.meterPlot{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));align-items:end;gap:3px;height:56px;border-bottom:1px solid #c8d7e7;margin:8px 0 3px}
+.meterPlot span{display:flex;align-items:end;height:100%;background:#eef3fa;border-radius:3px 3px 0 0}
+.meterPlot i{display:block;width:100%;border-radius:3px 3px 0 0}
+.meterPlot span:hover,.meterPlot span:focus{outline:2px solid #2563eb}
+.meterScale{display:flex;justify-content:space-between;color:#50617a;font-size:11px;margin-bottom:10px}
+.meterBox{margin:12px 0;padding:12px;border:1px solid #dce5f1;border-radius:10px}
+#privacy:not([hidden]){display:flex;align-items:center;gap:7px;font-weight:600}
+#privacy[aria-pressed=true]{background:#d6f4ec;color:#075e50;border-color:#85cbbd}
+body.sharing #panel>:not(#workFeed),body.sharing #error,body.sharing #login{display:none!important}
+body.sharing #workFeed{display:block!important}
+#workFeed{--line:#dee6ef;--ink:#1a324c;--mint:#007c70;--indigo:#5b51b6}
+#workFeed .summary{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:6px 0 18px}
+#workFeed .summary article{padding:16px 20px;display:grid;gap:4px}
+#workFeed .summary b{font-size:32px;letter-spacing:-1px;font-weight:650;line-height:1.15}
+#workFeed .summary article:first-child{background:linear-gradient(115deg,#122d43,#1c4959);color:white}
+#workFeed .summary article:first-child small{color:#d3ebf2}
+#workFeed .summary small{font-size:12px}
+#workFeed article.external b{color:var(--indigo)}
+#workFeed article.own b{color:var(--mint)}
+#workFeed .bar{display:flex;height:5px;overflow:hidden;border-radius:6px;background:#e7eef3;margin-top:6px}
+#workFeed .bar i{background:var(--mint)}#workFeed .external .bar i{background:var(--indigo)}
+#workFeed .feedBox{background:white;border:1px solid var(--line);border-radius:15px;overflow:hidden}
+#workFeed .toolbar{padding:15px 19px}
+#workFeed button{font-size:13px}
+#workFeed .switch{background:#eef3f8;border-radius:10px;padding:4px;display:flex;gap:3px}
+#workFeed .switch button{background:none;color:#435d77;border:0;font-weight:600}
+#workFeed .switch button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #15335926;color:#103f54}
+#workFeed .workRow{display:grid;align-items:center;gap:12px;grid-template-columns:1.1fr 1fr 1.5fr 1.5fr .75fr .8fr;padding:13px 20px;border-top:1px solid #eaf0f5;font-size:14px;font-variant-numeric:tabular-nums}
+#workFeed .workRow>*{min-width:0;overflow-wrap:anywhere}
+#workFeed .workRow small{display:block;font-size:12px}
+#workFeed .workHead{background:#f6f8fb;color:#566d84;font-size:12px;font-weight:600;padding-block:9px}
+#workFeed .workRow a{color:#146893;text-decoration:none;font-weight:650}
+#workFeed .stage{font-weight:700;font-size:12px;letter-spacing:.5px}
+#workFeed .person{display:flex;align-items:center;gap:10px}
+#workFeed .person b{font-weight:600}
+#workFeed .avatar{width:33px;height:33px;flex:none;display:grid;place-items:center;border-radius:11px;background:#e1f5f1;color:var(--mint)}
+#workFeed .external .avatar{color:var(--indigo);background:#eeecff}
+#workFeed .external small.kind{color:var(--indigo)}
+#workFeed .status{display:inline-flex;align-items:center;gap:7px;border-radius:20px;padding:4px 10px;font-size:12px;font-weight:600;color:#55667d;background:#edf2f7}
+#workFeed .status:before{content:"";width:6px;height:6px;background:currentColor;border-radius:50%;flex:none}
+#workFeed .ok{color:#086450;background:#dcf5ed}
+#workFeed .activeJob{color:#1c60ab;background:#e6f1ff}
+#workFeed .pendingJob{color:#8c5109;background:#fff0d6}
+#workFeed .issueJob{color:#a43d3d;background:#ffebeb}
+#workFeed .note{padding:14px 20px;border-top:1px solid var(--line);font-size:12px;color:#526782}
+#workFeed .timeCol{text-align:right}
+#workFeed .shareLine{display:none}
+.sharing #workFeed .shareLine{display:flex}
+#workFeed .emptyFeed{padding:36px 20px;text-align:center;color:#536980}
+@media(max-width:850px){
+ #workFeed .summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ #workFeed .summary article{padding:12px}
+ #workFeed .workHead{display:none}
+ #workFeed .workRow:not(.workHead){grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:9px;padding:14px}
+ #workFeed .workRow .person{grid-area:2/1}
+ #workFeed .workRow .stateBox{grid-area:2/2;text-align:right}
+ #workFeed .workRow .stage{text-align:right}
+ #workFeed .toolbar{padding:12px}
+ #workFeed .switch button{font-size:12px;padding:7px}
+ #workFeed .workRow .timeCol:nth-child(5){text-align:left;color:#526782}
+ #workFeed .avatar{display:none}
+ header{gap:12px}
+}
 </style>
-<header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><span id="stamp"></span></header>
+<header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><div class="line"><span id="stamp"></span><button id="privacy" class="subtle" hidden aria-pressed="false">Скрыть имена</button></div></header>
 
 <form id="login"><h1>Control Center</h1><p id="hint">Введите ключ администратора из файла <code>admin.key</code> на сервере. Он действует в этой вкладке до перезагрузки страницы.</p>
 <input type="password" id="key" autocomplete="off" aria-label="Ключ администратора" required> <button>Подключиться</button></form>
@@ -64,9 +148,37 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 <main hidden id="panel">
 <div class="line"><h1 id="title">Обзор конвейера</h1><div class="line"><select id="scope" aria-label="Проект"></select> <select aria-label="Период" id="period"><option value="1">24 часа</option><option value="7">7 дней</option></select> <button class="subtle" id="refresh">Обновить</button> <button class="subtle" id="logout">Выйти</button></div></div>
 <div id="resources"></div><div id="alerts" role="alert" aria-live="polite"></div>
-<nav id="nav"></nav><div id="metrics"></div>
+<nav id="nav"></nav><div id="workFeed">
+<div class="line shareLine"><h1>Работа команды</h1><small id="sharePeriod"></small></div>
+<div id="workSummary" class="summary"></div>
+<div class="feedBox">
+<div class="line toolbar">
+<div id="workSource" class="switch" role="group" aria-label="Источник заданий">
+<button data-source="all" aria-pressed="true">Все</button><button data-source="own" aria-pressed="false">Свои</button><button data-source="external" aria-pressed="false">Внешние</button>
+</div>
+<div class="line">
+<select id="workStage" aria-label="Этап"><option value="">Все этапы</option></select>
+<select id="workStatus" aria-label="Состояние"><option value="">Все состояния</option><option value="activeJob">В работе</option><option value="queueJob">В очереди</option><option value="pendingJob">Ждут приёмки</option><option value="ok">Завершены</option><option value="issueJob">Требуют внимания</option></select>
+<label><input type="checkbox" id="includePolls"> Служебные запуски</label>
+</div>
+</div>
+<div class="workRow workHead"><span>Задание</span><span>Этап</span><span>Исполнитель</span><span>Состояние</span><span class="timeCol">Длительность</span><span class="timeCol">Начало</span></div>
+<div id="workRows"></div>
+<div class="note line"><span id="workNote"></span><button class="subtle" id="moreWork">Показать ещё</button></div>
+</div></div><div id="metrics"></div>
+<details id="rates"><summary>Оценка стоимости слияния</summary>
+<div class="line"><label>Вход без кэша и выход, $ за 1 млн <input id="normalRate" type="number" min="0" step="any" placeholder="Средняя"></label>
+<label>Чтение кэша, $ за 1 млн <input id="cachedRate" type="number" min="0" step="any" placeholder="Ставка"></label></div>
+<small>Укажите средние ставки для своих моделей. Оценка по телеметрии за сутки, без внешних устройств и отдельных проверок ACCEPT. Ставки сохраняются в этом браузере. Расход лимитов подписки может отличаться.</small>
+</details>
+<div id="flow"></div>
 <div class="line"><h2 id="devices">Устройства</h2></div>
 <div id="cards"></div><div id="observations"></div>
+<section id="decisions">
+<p id="decisionNote" role="status">Сверяем данные GitHub…</p>
+<div id="decisionFilters" hidden><select id="lane" aria-label="Группа решений"></select>
+<input id="findDecision" aria-label="Поиск в группе" placeholder="Номер или название в группе"></div>
+<div id="decisionRows"></div></section>
 <section id="api" hidden>
  <div class="line"><h2>GitHub API</h2><b id="apiMode"></b></div>
  <p id="apiStatus"></p>
@@ -74,6 +186,7 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
  <table><thead><tr><th>PR</th><th>HEAD</th><th>CI</th><th>Ревью</th><th>Комментариев</th></tr></thead><tbody id="prRows"></tbody></table></details>
  <h3>Расход REST за последние 24 часа</h3>
  <p id="lastBalance"></p>
+ <div id="economy"></div>
  <table><thead><tr><th>Компьютер</th><th>Этап</th><th>Замеры</th><th>Расход за интервалы</th><th>Прогноз</th><th>Резерв P1</th></tr></thead><tbody id="apiRows"></tbody></table>
  <details><summary>Отдельные запуски</summary><table><thead><tr><th>Старт</th><th>Узел</th><th>Этап</th><th>Остаток до</th><th>После</th><th>Расход</th></tr></thead><tbody id="apiHistory"></tbody></table></details>
  <small>Расход по изменению общего остатка за время запуска. В него могут входить сторонние запросы. Пересечения и сбросы квоты исключены. Показаны последние 100 запусков.</small>
@@ -106,6 +219,7 @@ summary{cursor:pointer;color:#126475;font-weight:600}#login{max-width:500px;marg
 <p hidden id="tsecret">Передайте ссылку участнику. Она действует 24 часа до подтверждения. Для доступа нужно подтвердить код устройства.<br>
 <input id="tcode" type="text" style="width:65%" readonly autocomplete="off" aria-label="Ссылка приглашения">
 <button id="tcopy">Копировать</button> <button class="subtle" id="tclear">Скрыть</button></p></details>
+<p id="tsupply" hidden></p>
 <div id="tmembers"></div>
 <details><summary>Выдача заданий</summary><p>Автоматически отправлять номера из свежей общей очереди для независимого анализа. Управляется отдельно от внутренних очередей.</p><div id="tfeeds"></div>
 <select id="tstage" aria-label="Тип задания"></select> <input id="tnum" type="number" min="1" placeholder="Номер" aria-label="Номер PR или issue">
@@ -131,12 +245,77 @@ if(remote){
 }
 $('logout').onclick=()=>location.reload()
 const tabs=[
- ['Обзор конвейера',['metrics','devices','cards','observations']],
- ['Задачи',['catalogs','observations']],['Симулятор',['sim']],['Этапы',['queues','recoveryPanel']],
- ['Команда',['team']],['GitHub API',['api']],['Запуски',['runs']]
+ ['Обзор конвейера',['metrics','rates','flow','devices','cards','observations']],
+ ['Задачи',['catalogs','observations']],['Решения владельца',['decisions']],['Симулятор',['sim']],['Этапы',['queues','recoveryPanel']],
+ ['Команда',['team']],['GitHub API',['api']],['Запуски',['runs']],['Общая лента',['workFeed']]
 ]
 $('nav').innerHTML=tabs.map(([name],i)=>'<button type="button" data-tab="'+i+'">'+name+'</button>').join('')
+$('nav').insertBefore($('nav').lastElementChild,$('nav').children[1])
+const lanes={
+ choice:'Нужен выбор владельца',policy:'Уточнить политику',blocked:'Зависимости',
+ deferred:'Отложено',plan:'Многоэтапные планы',fix:'Доработка',technical:'Технические и поставка',
+ paused:'Пауза без запроса выбора',check:'Проверить вручную',recorded:'Решение зафиксировано'
+}
+const phases={
+ 'changes-requested':'нужна доработка','in-work':'в работе','plan-in-review':'план на ревью',
+ 'plan-needed':'нужен план',manual:'ручной шаг',reviewed:'ревью пройдено',review:'открытый PR',
+ waiting:'ожидает',approved:'согласовано',hold:'пауза',absent:'нет в открытых, проверить итог'
+}
+let decisionRequest=0, decisionData=null
+function renderDecisions(){
+ const d=decisionData
+ if(!d)return
+ const lane=$('lane').value, items=d.items.filter(x=>lane==='policy'?d.policy[x.number]:x.lane===lane)
+ const base='https://github.com/'+d.repo+'/issues/'
+ const link=(n,label,ref)=>'<a target="_blank" rel="noopener noreferrer" href="'+esc(base+n+(ref?'#issuecomment-'+ref:''))+'">'+esc(label)+'</a>'
+ const related=rows=>rows.map(r=>link(r.number,'#'+r.number)+' · '+phases[r.phase]).join(' &nbsp; ')
+ const query=$('findDecision').value.toLowerCase().replace(/^#/,'').trim()
+ $('decisionRows').innerHTML=items.filter(x=>!query||String(x.number)===query||x.title.toLowerCase().includes(query)).map(x=>{
+  const choice=x.selected.length?'Вариант '+esc(x.selected.join(', ')):
+    ({recorded:x.approved&&x.recommend?'Принято по рекомендации '+esc(x.recommend):'Принято',choice:'Вариант не выбран',deferred:'Отложено',check:'Сверить решение',unknown:'Нет подтверждения'})[x.state]
+  const access=x.pr?(x.ship?'Есть ship':'Без ship'):(x.approved?'Есть approved':'Без approved')
+  const action=x.hold?'На паузе · '+access:access
+  const info=lane==='policy'?'<p><b>'+esc(d.policy[x.number])+'</b> · вопрос из ревью</p>':''
+  return '<article><div class="line"><strong>'+link(x.number,'#'+x.number)+' '+esc(x.title)+'</strong>'+
+    (x.source?link(x.number,'Комментарий',x.source):'')+'</div>'+info+
+    '<div class="decisionMeta"><span>'+(x.pr?'PR':choice)+'</span><span>'+action+'</span><span>'+phases[x.phase]+'</span></div>'+
+    (x.lane==='choice'?(x.choices||[]).map(c=>'<p>'+esc(c)+'</p>').join('')+'<b>Рекомендация триажа · '+esc(x.recommend)+'</b>':'')+
+    (x.dependencies.length?'<p>Зависит от '+related(x.dependencies)+'</p>':'')+
+    (x.slices.length?'<p>Срезы · '+related(x.slices)+'</p><small>В промежуточном PR укажите Fixes для дочерней задачи и Refs #'+x.number+'. Закрытие родителя — после итоговой приёмки.'+(x.hold?'':' Проверьте защиту родителя от повторного FIX.')+'</small>':'')+
+    (x.incomplete?'<small>Видны последние 20 комментариев. Проверьте историю.</small>':'')+'</article>'
+ }).join('')||'<p>В этой группе совпадений нет.</p>'
+}
+$('lane').onchange=$('findDecision').oninput=renderDecisions
+$('decisions').oninput=e=>e.stopPropagation()
+async function loadDecisions(){
+ const id=++decisionRequest,scope=$('scope').value
+ const msg=$('decisionNote')
+ try{
+  const d=await ask('decisions')
+  if(id!==decisionRequest)return
+  if(d.status!=='ok'||(scope!=='*'&&scope!==d.repo)){
+   msg.textContent=({pending:'Ждём синхронизации отчёта с GitHub.',offline:'Нет свежих данных GitHub.',disabled:'Отчёт не настроен.'})[d.status]||'Нет отчёта для этого проекта.'
+   decisionData=null
+  }else{
+   const old=$('lane').value
+   decisionData=d
+   msg.textContent=d.repo+' · '+new Date(d.captured*1000).toLocaleString('ru-RU')+' · Только чтение. Выбор варианта сам по себе не разрешает запуск.'
+   if(document.activeElement!==$('lane')){
+    $('lane').innerHTML=Object.entries(lanes).map(([k,v])=>'<option value="'+k+'">'+v+' · '+(k==='policy'?Object.keys(d.policy).length:d.items.filter(x=>x.lane===k).length)+'</option>').join('')
+    $('lane').value=old||'choice'
+   }
+  }
+ }catch{
+  if(id!==decisionRequest)return
+  decisionData=null
+  msg.textContent='Отчёт недоступен. Проверьте соединение и версию координатора.'
+ }
+ $('decisionFilters').hidden=!decisionData
+ if(decisionData)renderDecisions()
+ else $('decisionRows').replaceChildren()
+}
 function tab(i){
+ if(tabs[i][1].includes('decisions'))loadDecisions()
  $('title').textContent=tabs[i][0]
  for(const el of $('nav').children)el.classList.toggle('active',+el.dataset.tab===i)
  for(const id of new Set(tabs.flatMap(t=>t[1]))){
@@ -146,14 +325,108 @@ function tab(i){
  }
 }
 $('nav').onclick=e=>{if(e.target.dataset.tab)tab(+e.target.dataset.tab)}
-tab(0)
+tab(remote?8:0)
+for(const id of ['normalRate','cachedRate']){
+ const input=$(id)
+ try{input.value=localStorage.getItem('pp.flow.'+id)??''}catch{}
+ input.oninput=()=>{
+  try{localStorage.setItem('pp.flow.'+id,input.value)}catch{}
+  if(simState)showFlow(simState)
+ }
+}
+function costPerMerge(total,cached,merged,rate,read){
+ if(!merged||!total||cached>total||![rate,read].every(v=>Number.isFinite(v)&&v>=0))return null
+ const estimate=((total-cached)*rate+cached*read)/1e6/merged
+ return Number.isFinite(estimate)?estimate:null
+}
+function showFlow(s){
+ const expanded=new Set(Array.from($('flow').querySelectorAll('details[open]'),e=>e.dataset.repo))
+ const scope=$('scope').value
+ const items=(s.throughput||[]).filter(x=>scope==='*'?s.nodes.some(n=>n.repo===x.repo)&&!x.repo.startsWith('example/'):x.repo===scope)
+ $('flow').innerHTML=items.map(x=>{
+  const c=x.counts, latest=x.latest, d=x.delivery||{}, g=x.gates
+  const machines=s.nodes.filter(n=>n.repo===x.repo&&(s.now-n.seen<=s.stale||x.utilization?.[n.name]))
+  const samples=machines.filter(n=>s.now-n.seen<180&&n.fleet?.tokens_day?.[0]).map(n=>n.fleet.tokens_day)
+  const sum=i=>samples.reduce((a,b)=>a+b[i],0)
+  const delta=(a,b)=>a>b?'+'+(a-b):String(a-b)
+  const fmt=n=>Math.round(n).toLocaleString('ru-RU')
+  const cost=costPerMerge(sum(1),sum(2),d.merged,$('normalRate').valueAsNumber,$('cachedRate').valueAsNumber)
+  const quality=x.participation, accepted=quality?.accepted||0, judged=accepted+(quality?.rejected||0)
+  const week=d.week_merged!=null
+  const trend=d.week_in-d.week_out
+  const pace='<div class="flow-grid pace">'+
+    '<div><small>PR открыто / влито · сутки</small><strong>'+(d.at?d.prs_in+' / '+d.merged:'—')+'</strong>В main</div>'+
+    '<div><small>PR открыто / влито · 7 дней</small><strong>'+(week?d.week_in+' / '+d.week_merged:'—')+'</strong>'+(week?'В среднем '+(d.week_merged/7).toFixed(1)+' слияний в день':'Ждём снимок GitHub')+'</div>'+
+    '<div><small>Открытых PR через неделю</small><strong>'+(week?'≈ '+Math.max(0,d.pr_open+trend):'—')+'</strong>'+(week?'Сейчас '+d.pr_open+' · при балансе '+delta(d.week_in,d.week_out)+' за 7 дней':'Недостаточно данных')+'</div>'+
+    '<div><small>Оценка за слияние · сутки</small><strong>'+(cost==null?'—':cost.toLocaleString('ru-RU',{style:'currency',currency:'USD',maximumFractionDigits:4}))+'</strong>'+
+    (!samples.length?'Нет данных о токенах':!d.merged?'Нет данных о слияниях':cost==null?'Задайте ставки выше':'Узлов с данными '+samples.length+' из '+machines.length)+'</div></div>'
+  const pct=seconds=>Math.min(100,Math.round(seconds/864))
+  const load='<div class="load">'+machines.map(n=>{
+    const u=x.utilization?.[n.name]||{busy:0,done:0,intake:0}
+    return '<div><b>'+esc(n.name)+'</b><small>'+esc(activity(s,n,s.now-n.seen<=s.stale))+'</small>'+
+      '<div class="meter"><span style="width:'+pct(u.busy)+'%"><span style="width:'+(u.busy?Math.min(100,100*u.done/u.busy):0)+'%"></span></span></div>'+
+      '<small>Занят '+pct(u.busy)+'% суток · «Готово» '+pct(u.done)+'% суток<br>Лимит приёма · '+fmt(u.intake/60)+' мин</small></div>'
+  }).join('')+'</div>'
+  const acceptance=quality?'<div>Отчёты участников за 7 дней · принято '+accepted+' из '+judged+' с решением'+
+    (judged?' ('+Math.round(100*accepted/judged)+'%)':'')+' · без решения '+(quality.submitted||0)+'</div>':''
+  const results=d.at?'<div class="flow-grid">'+
+    '<div><small>Открыто / закрыто PR</small><strong>'+d.prs_in+' / '+d.prs_out+'</strong>Баланс '+delta(d.prs_in,d.prs_out)+'</div>'+
+    '<div><small>Открыто / закрыто issues</small><strong>'+d.issues_in+' / '+d.issues_out+'</strong>Баланс '+delta(d.issues_in,d.issues_out)+'</div>'+
+    '<div><small>От открытия до слияния</small><strong>'+(d.median_h==null?'—':d.median_h+' ч')+'</strong>Медиана · '+d.merged+' в main</div>'+
+    '<div><small>Успешные запуски Release</small><strong>'+(d.releases==null?'—':d.successful+' / '+d.releases)+'</strong>По времени запуска</div></div>':''
+  const consumption=samples.length?'<div>Токены за сутки · '+fmt(sum(1))+' (кэш '+fmt(sum(2))+') · узлов '+samples.length+' · на одно слияние за период '+(d.merged?fmt(sum(1)/d.merged):'—')+'</div>':''
+  const link=n=>'<a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(x.repo)+'/pull/'+Number(n)+'">#'+Number(n)+'</a>'
+  const blocked=(s.fix_cooldowns||[]).filter(i=>i.repo===x.repo)
+  const stamp=t=>new Date(t*1000).toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
+  const waiting=x.ready.map(link).join(', ')
+    const e=x.external,sync=x.sync,groups=e?.groups||{},out=e?.outcomes||{}
+    const labels={approval:'Проверить допуск CI',ci:'Проверки GitHub',sync:'Обновить из main',failure:'Ошибка CI',
+     conflict:'Конфликт',revision:'Замечания автору',audit:'ACCEPT · независимая проверка',review:'Основное ревью',
+     owner:'Нужна проверка сопровождающего',changed:'Новый коммит',verify:'Сверить PR',unknown:'Нет свежих данных',hold:'Приостановлено'}
+    const missing=s.nodes.filter(n=>n.repo===x.repo&&s.now-n.seen<180&&n.fleet?.ram_wait).length
+    const warnings=[x.stalled?'3 часа без слияний при наличии кандидатов с ship':'',missing?'Узлов в ожидании памяти · '+missing:'',
+      e&&e.slots===0?'Внешняя очередь FIX пуста':''].filter(Boolean)
+    const notice=warnings.length?'<div role="status" style="background:#fff1d7;color:#703c05;padding:10px 14px;border-radius:8px;margin:10px 0">'+warnings.join(' · ')+'</div>':''
+    const split='<div class="flow-grid">'+
+      '<div><small>SYNC · обновить / конфликт</small><strong>'+(sync?sync.BEHIND.length+' / '+sync.DIRTY.length:'—')+'</strong>PR с ship и reviewed</div>'+
+      '<div><small>Отложено на входе</small><strong>'+(c.intake||0)+'</strong>Запусков FIX и PLAN</div>'+
+      '<div><small>Отчёты участников за сутки</small><strong>'+(e?Object.values(out).reduce((a,v)=>a+v,0):'—')+'</strong>'+(e?'Из них FIX · '+(out.fix||0)+' · доступно ещё '+e.slots:'')+'</div>'+
+      '<div><small>Токены без кэша / слияние</small><strong>'+(samples.length&&d.merged?fmt((sum(1)-sum(2))/d.merged):'—')+'</strong>По узлам на связи</div></div>'
+    const details=(title,lines)=>lines.length?'<div style="margin:8px 0"><b>'+title+'</b>'+lines.join('')+'</div>':''
+    const list=(title,ns)=>'<div style="line-height:1.8">'+esc(title)+' · '+ns.map(link).join(', ')+'</div>'
+    const routing=s.routing?.[x.repo]
+    const reasons={'preferred worker available':'уступил свободному узлу','intake at capacity':'лимит новых задач',
+     'integration review due':'MERGE ждёт интеграционного ревью',
+     'recent empty queue':'очередь без изменений','no eligible targets':'нет подходящих задач',
+     'review needs sole ownership':'ревью ждёт освобождения репозитория'}
+    const dispatch=routing?details('Порядок выдачи · до '+Number(routing.max_parallel)+' независимых задач',[
+     ...Object.entries(routing.order).map(([stage,names])=>'<div>'+esc(stage.toUpperCase())+' · '+names.map(esc).join(' → ')+'</div>'),
+     ...Object.entries(routing.caps).map(([name,[active,cap]])=>'<div>'+esc(name)+' · активных PR по оценке узла '+Number(active)+' · порог для новых '+Number(cap)+'</div>'),
+     ...routing.deferred.slice(0,4).map(a=>'<div><small>'+stamp(a.at)+' · '+esc(a.node)+' · '+esc(a.stage.toUpperCase())+' · '+esc(reasons[a.reason]||a.reason)+'</small></div>'),
+     routing.conflicts===null?'<div>Конфликты · нет свежего снимка</div>':routing.conflicts.length?
+      '<details data-repo="'+esc(x.repo)+'" '+(expanded.has(x.repo)?'open':'')+'><summary>Очередь конфликтов · '+routing.conflicts.length+'</summary>'+list('Открытые PR без ручной блокировки',routing.conflicts)+'</details>':''
+    ]):''
+    const waitingFor=details('Внешние PR',Object.keys(labels).filter(k=>groups[k]?.length).map(k=>list(labels[k],groups[k])))+
+      (sync?details('Синхронизация веток',[['Обновить',sync.BEHIND],['Конфликты',sync.DIRTY]].filter(x=>x[1].length).map(x=>list(...x))):'')
+  return '<article><div class="line"><b>'+esc(x.repo)+' · последние 24 часа</b><small>'+(x.merged==null?'Нет полной истории GitHub':'Снимок GitHub · '+stamp(x.captured))+'</small></div>'+
+   '<div class="flow-grid"><div><small>Влито в main</small><strong>'+(x.merged??'—')+'</strong>'+(latest?link(latest[1])+' · '+stamp(latest[0]):'')+'</div>'+
+   '<div><small>Все узлы свободны</small><strong>'+x.idle['24']+'%</strong>За 6 часов · '+x.idle['6']+'%</div>'+
+   '<div><small>Отложено из-за GitHub API</small><strong>'+(c.budget||0)+'</strong>Из '+(c.total||0)+' завершённых запусков</div>'+
+   '<div><small>Причины остановок</small>Пусто · '+(c.empty||0)+'<br>Ошибка · '+(c.failed||0)+'<br>Нет снимка · '+(c.snapshot||0)+'</div></div>'+
+     notice+pace+load+results+split+consumption+acceptance+dispatch+waitingFor+
+   (g?'<div>Ждут ship · '+(g.waiting||0)+' (из них CLEAN с зелёным CI · '+(g.clean||0)+') · ship со стоп-метками · '+(g.blocked||0)+'</div>':'')+
+   '<div>Кандидаты MERGE по данным GitHub · '+(waiting||'—')+' &nbsp; Нужен человек · '+(c.human||0)+' запусков</div>'+
+   (blocked.length?'<div>Временная пауза FIX · '+blocked.map(i=>'#'+i.number+' до '+stamp(i.until)).join(', ')+'</div>':'')+'</article>'
+ }).join('')
+}
 function overview(s){
+ showFlow(s)
  const days=+$('period').value
  const sum=(n,k)=>n.history?.filter(h=>h.age<days).reduce((a,h)=>a+h[k],0)||0
  const total=k=>s.nodes.reduce((a,n)=>a+sum(n,k),0)
  const live=s.nodes.filter(n=>s.now-n.seen<=s.stale)
  const active=s.runs.filter(r=>!r.finished&&s.now-r.seen<=s.stale)
- $('metrics').innerHTML=[['На связи',live.length+' / '+s.nodes.length,'Устройства'],['В работе',active.length,'Сейчас'],['Готово',total('done'),'Из '+total('total')+' попыток'],['Ошибки',total('errors'),'Лимит достигнут · '+total('limited')]].map(([title,x,hint])=>'<article><small>'+title+'</small><strong>'+x+'</strong><small>'+hint+'</small></article>').join('')
+ $('metrics').innerHTML=[['На связи',live.length+' / '+s.nodes.length,'Устройства'],['В работе',active.length,'Сейчас'],['Запуски с вердиктом «Готово»',total('done'),'Из '+total('total')+' попыток'],['Ошибки',total('errors'),'Лимит достигнут · '+total('limited')]].map(([title,x,hint])=>'<article><small>'+title+'</small><strong>'+x+'</strong><small>'+hint+'</small></article>').join('')
  for(const [i,n] of s.nodes.entries()){
   const box=$('extra'+i), f=n.fleet||{}, r=active.find(a=>a.node===n.name)
   const bars=Array.from({length:7},(_,j)=>n.history?.find(h=>h.age===6-j)||{total:0,done:0})
@@ -167,6 +440,14 @@ function overview(s){
   const profiles=Object.keys(f.profiles||{})
   box.innerHTML=(r?'<p>В работе '+Math.floor((s.now-r.started)/60)+' мин · '+esc(r.model)+'</p>':'')+
    '<p><small>'+esc(n.repo)+' · '+(n.seen?Math.max(0,Math.floor((s.now-n.seen)/60))+' мин назад':'нет связи')+'</small></p>'+
+   (f.merge_git==='unsupported'?'<p class="bad">MERGE недоступен · нужен Git 2.38+ с merge-tree --write-tree. Проверьте PP_GIT_BIN.</p>':'')+
+   (f.merge_git==='config'?'<p class="bad">MERGE недоступен · проверьте файл конфигурации этапа.</p>':'')+
+   (f.ram_unknown?'<p class="bad">Нет данных ОЗУ · новые задания ждут</p>':'')+
+   (f.ram_total?'<p class="'+(f.ram_wait?'bad':'')+'">'+(f.cpu_pct!=null?'CPU '+f.cpu_pct+'% · ':'')+
+    'ОЗУ свободно '+(f.ram_mib/1024).toFixed(1)+' из '+(f.ram_total/1024).toFixed(1)+' ГиБ'+
+    (f.ram_wait?' · новые задания ждут '+(f.ram_resume/1024).toFixed(1)+' ГиБ':'')+'</p>':'')+
+   (f.cache_limit?'<p>Кэш Go · '+(f.cache_mib/1024).toFixed(1)+' / '+(f.cache_limit/1024).toFixed(1)+' ГиБ</p>':'')+
+   (f.quiet_min>=15?'<p class="bad">Дочерние процессы почти не используют CPU уже '+f.quiet_min+' мин · проверьте ожидание</p>':'')+
    (f.disk_floor?'<p class="'+(f.disk_mib<f.disk_floor?'bad':'')+'"><b>Диск · '+
     (f.disk_mib<0?'нет замера':(f.disk_mib/1024).toFixed(1)+' ГиБ свободно')+'</b>'+
     (f.disk_mib<f.disk_floor?' · FIX, REVIEW и MERGE ждут '+f.disk_floor/1024+' ГиБ':'')+'</p>':'')+
@@ -192,15 +473,118 @@ const stages=['triage','plan','review','fix']
 $('rights').innerHTML=stages.map(k=>'<label><input type="checkbox" value="'+k+'" '+(k==='review'?'checked':'')+'>'+k.toUpperCase()+'</label>').join('')
 $('tstage').innerHTML=stages.map(k=>'<option>'+k+'</option>').join('')
 const states={queued:'Ожидает',running:'В работе',quarantine:'Проверить сбой',submitted:'Ждёт приёмки',accepted:'Принято',rejected:'Отклонено',cancelled:'Отменено'}
+let workData=null,workFilter='all',workCount=15,sharing=false,previousTab=0
+const testProject=repo=>repo?.startsWith('example/')
+function assessment(j){
+ if(j.state==='accepted')return ({double:'Две проверки Codex',checked:'Проверено Codex',owner:'Приёмка владельцем'})[j.assessment]||'Решение владельца'
+ if(j.state==='submitted')return ({disagree:'Нужна перепроверка владельца',manual:'Ручная проверка',stale:'Версия изменилась',error:'Ошибка проверки',draft:'Проверить Draft PR'})[j.assessment]||''
+ return ''
+}
+function reputation(m){
+ const rows=(m.reputation||[]).map(r=>r.stage.toUpperCase()+' '+r.accepted+'/'+(r.accepted+r.rejected)+
+ (r.percent===null?'':' · '+r.percent+'%')+' · двойных проверок '+r.double_checked)
+ return '<br><small>Репутация · '+esc(rows.join(' / ')||'пока нет решений')+' · доля с 10 решений по этапу</small>'
+}
+function teamRows(t){
+ const hidden=new Set(t.members.filter(m=>testProject(m.repo)||m.revoked&&/^(probe|historyprobe)\d+$/i.test(m.login)).map(m=>m.id))
+ return {...t,members:t.members.filter(m=>!hidden.has(m.id)),jobs:t.jobs.filter(j=>!testProject(j.repo)&&!hidden.has(j.member))}
+}
+function workItems(s,t){
+ const names=new Map(t.members.map(m=>[m.id,m.login]))
+ const now=s.now, start=now-86400*Number($('period').value)
+ const items=[]
+ for(const r of s.runs){
+  const live=!r.finished&&now-r.seen<=s.stale
+  if(r.finished&&r.started<start)continue
+  const result=r.result||''
+  const ok=result==='ГОТОВО'||result==='УЖЕ СДЕЛАНО'
+  const failed=!!r.finished&&(/НЕ СМОГ|НУЖЕН ЧЕЛОВЕК/.test(result)||r.status==='failed')
+  const status=live?'activeJob':!r.finished||failed?'issueJob':ok?'ok':'idleJob'
+  if(status==='idleJob'&&!r.number&&!$('includePolls').checked)continue
+  const title=live?(r.phase==='selecting'?'Выбор задания':'В работе'):!r.finished?'Нет связи':ok?(result==='ГОТОВО'?'Готово':'Уже сделано'):failed?(result.includes('НУЖЕН ЧЕЛОВЕК')?'Нужно решение':'Ошибка'):result==='ПУСТО'?'Нет заданий':result.startsWith('Бюджет')?'Лимит API':result.startsWith('Ограничение')?'Приём ограничен':'Отложено'
+  items.push({...r,kind:'own',person:r.node,status,title,order:r.started})
+ }
+ for(const j of t.jobs){
+  if($('scope').value!=='*'&&$('scope').value!==j.repo)continue
+  if(j.finished&&j.started<start)continue
+  const status=({queued:'queueJob',running:'activeJob',submitted:'pendingJob',accepted:'ok',rejected:'issueJob',quarantine:'issueJob'})[j.state]||'idleJob'
+  items.push({...j,kind:'external',person:names.get(j.member),status,title:states[j.state]||'Нет данных',order:j.started||0})
+ }
+ return items.sort((a,b)=>Number(b.status==='activeJob')-Number(a.status==='activeJob')||b.order-a.order||b.id-a.id)
+}
+function renderWork(){
+ if(!workData)return
+ const {s,t}=workData
+ const items=workItems(s,t),own=items.filter(x=>x.kind==='own'),ext=items.filter(x=>x.kind==='external')
+ const count=(a,k)=>a.filter(x=>x.status===k).length
+ const span=$('period').selectedOptions[0].textContent
+ $('sharePeriod').textContent=span+' · имена скрыты'
+ const bar=n=>'<div class="bar"><i style="width:'+Math.round(100*n/Math.max(1,items.length))+'%"></i></div>'
+ $('workSummary').innerHTML=[
+  ['В работе',count(items,'activeJob'),'Сейчас',''],
+  ['Свои',own.length,'Готово · '+count(own,'ok')+bar(own.length),'own'],
+  ['Внешние',t.offline?'—':ext.length,t.offline?'Нет связи':'В очереди · '+count(ext,'queueJob')+bar(ext.length),'external'],
+  ['Ждут приёмки',t.offline?'—':count(ext,'pendingJob'),'Внешние отчёты','']
+ ].map(([k,v,d,cls])=>'<article class="'+cls+'"><small>'+k+'</small><b>'+v+'</b><small>'+d+'</small></article>').join('')
+ const list=items.filter(x=>(workFilter==='all'||x.kind===workFilter)&&(!$('workStage').value||$('workStage').value===x.stage)&&(!$('workStatus').value||$('workStatus').value===x.status))
+ const devices=[...new Set([...s.nodes.map(n=>n.name),...own.map(r=>r.node)])].sort()
+ const people=[...new Set([...t.members.filter(m=>m.used).map(m=>m.id),...ext.map(j=>j.member).filter(Boolean)])].sort((a,b)=>a-b)
+ const icon=external=>'<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.8">'+(external?'<circle cx="12" cy="7" r="4"/><path d="M4 21v-2a8 6 0 0 1 16 0v2"/>':'<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M7 21h10"/>')+'</svg>'
+ const duration=n=>n>=3600?Math.floor(n/3600)+' ч '+Math.floor(n/60)%60+' мин':n>=60?Math.floor(n/60)+' мин '+n%60+' с':n+' с'
+ const local=(x,opts)=>new Date(x*1000).toLocaleString('ru-RU',opts)
+ $('workRows').innerHTML=list.slice(0,workCount).map(r=>{
+  const other=r.kind==='external'
+  const alias=other?'Участник '+(people.indexOf(r.member)+1):'ПК '+(devices.indexOf(r.node)+1)
+  const name=other&&!r.member?'Не назначен':sharing?alias:other?(r.person?'@'+r.person:'Участник'):r.person
+  const num=Number.isSafeInteger(r.number)&&r.number>0?r.number:null
+  const title=num?'#'+num:other?'Задание '+Number(r.id):'Запуск '+Number(r.id)
+  const target=num&&!sharing?'<a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(r.repo)+'/issues/'+num+'">'+title+'</a>':'<b>'+title+'</b>'
+  const elapsed=r.started&&(r.finished||r.status==='activeJob')?duration(Math.max(0,(r.finished||s.now)-r.started)):'—'
+  const titleTime=r.started?local(r.started,{hour:'2-digit',minute:'2-digit'})+'<small>'+local(r.started,{day:'numeric',month:'short'})+'</small>':'—'
+  const stage=['plan','fix','review','triage','merge','tail'].includes(r.stage)?r.stage.toUpperCase():'—'
+  return '<div class="workRow '+r.kind+'"><div>'+target+(sharing?'':'<small>'+esc(r.repo)+'</small>')+'</div><div class="stage">'+stage+'</div><div class="person"><span class="avatar">'+icon(other)+'</span><div><b>'+esc(name)+'</b><small class="kind">'+(other?'Внешний':'Свой')+'</small></div></div><div class="stateBox"><span class="status '+r.status+'">'+r.title+'</span>'+(other&&assessment(r)?'<small>'+esc(assessment(r))+'</small>':'')+'</div><div class="timeCol">'+elapsed+'</div><div class="timeCol">'+titleTime+'</div></div>'
+ }).join('')||'<div class="emptyFeed">По выбранным фильтрам заданий нет</div>'
+ $('moreWork').hidden=list.length<=workCount
+ $('workNote').textContent='Показано '+Math.min(workCount,list.length)+' из '+list.length+' · '+span+' · до 100 последних записей каждого источника, включая текущую очередь'
+}
+function initWork(){
+ $('workStage').innerHTML+=['triage','plan','fix','review','merge','tail'].map(k=>'<option value="'+k+'">'+k.toUpperCase()+'</option>').join('')
+ $('workSource').onclick=e=>{
+  if(!e.target.dataset.source)return
+  workFilter=e.target.dataset.source
+  for(const b of $('workSource').children)b.setAttribute('aria-pressed',String(b===e.target))
+  workCount=15;renderWork()
+ }
+ $('workFeed').oninput=e=>{e.stopPropagation();workCount=15;renderWork()}
+ $('moreWork').onclick=()=>{workCount+=15;renderWork()}
+ $('privacy').onclick=()=>{
+  if(!sharing)previousTab=Number($('nav').querySelector('.active').dataset.tab)
+  sharing=!sharing
+  document.body.classList.toggle('sharing',sharing)
+  $('privacy').setAttribute('aria-pressed',String(sharing))
+  $('privacy').textContent=sharing?'Показать имена':'Скрыть имена'
+  tab(sharing?8:previousTab)
+  renderWork();window.scrollTo(0,0)
+ }
+}
+initWork()
 async function teamView(s,time){
+ const t=s.team_enabled?teamRows(await ask('team-status')):{members:[],jobs:[]}
+ workData={s,t};renderWork()
  $('team').hidden=!s.team_enabled
  if(!s.team_enabled)return
- const t=await ask('team-status'), repos=[...new Set(s.queue.map(q=>q.repo))]
+ const repos=[...new Set(s.queue.map(q=>q.repo))]
  const prev=$('trepo').value
  $('trepo').innerHTML=repos.map(r=>'<option>'+esc(r)+'</option>').join('')
  if(repos.includes(prev))$('trepo').value=prev
  else $('trepo').value=repos.find(r=>!r.startsWith('example/'))||repos[0]||''
  const repo=$('trepo').value
+ const supply=t.supply?.[repo], summary=$('tsupply')
+ summary.hidden=!supply
+ summary.textContent=supply?'Свободно · '+['review','plan','triage','fix'].map(k=>k.toUpperCase()+' '+(supply.ready[k]||0)).join(' · ')+
+   ' | Ждут работы · '+supply.waiting+(supply.waiting?' · до '+Math.ceil(supply.longest/60)+' мин':'')+
+   ' | Заблокировано · '+supply.blocked:''
+ summary.title='Учитываются повторные запросы пустой очереди за последние 150 секунд. Время измеряется между запросами. FIX выбирается отдельно.'
  const act=async(a,d)=>{try{await ask('team-'+a,d);await update()}catch(e){$('error').textContent=e.message}}
  $('trepo').onchange=()=>{$('tclear').click();$('treport').textContent='';update()}
  $('tclear').onclick=()=>{$('tcode').value='';$('tsecret').hidden=true}
@@ -210,14 +594,28 @@ async function teamView(s,time){
  try{const r=await ask('team-link',{repo,stages:rights,capacity:+$('tcap').value})
  $('tcode').value=r.url;$('tsecret').hidden=false;await update()}
  catch(e){$('error').textContent=e.message}}
- const members=t.members.filter(m=>m.repo===repo), jobs=t.jobs.filter(j=>j.repo===repo)
- $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · '+m.used+'/'+m.capacity+' · принято '+m.accepted+' · отклонено '+(m.rejected||0)+' · '+Math.round(m.seconds/60)+' мин работы '+(!m.joined&&m.fingerprint&&!m.revoked&&m.until>s.now?'<button id="approve'+m.id+'">Подключить · '+esc(m.fingerprint)+'</button> ':'')+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
+ const members=t.members.filter(m=>m.repo===repo&&(!remote||m.joined||m.used)&&(!m.revoked||m.used)&&!(m.login==='unpaired'&&m.until<=s.now)), jobs=t.jobs.filter(j=>j.repo===repo)
+ $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · выдано '+m.used+(m.unlimited?' · без общего лимита':' из '+m.capacity)+' · принято '+m.accepted+' · отклонено '+(m.rejected||0)+' · '+Math.round(m.seconds/60)+' мин работы '+(m.joined?reputation(m):'')+(!m.joined&&m.fingerprint&&!m.revoked&&m.until>s.now?'<button id="approve'+m.id+'">Подключить · '+esc(m.fingerprint)+'</button> ':'')+(m.joined&&!m.revoked&&m.expires>s.now&&(!remote||m.trusted_capacity)?'<br><label class="unlimited"><input type="checkbox" id="unlimited'+m.id+'" '+(m.unlimited?'checked':'')+'> Без ограничения количества заданий</label><small> · локальные ограничения действуют</small> ':'')+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
+ for(const m of members){
+  const box=$('unlimited'+m.id)
+  if(!box)continue
+  box.oninput=e=>e.stopPropagation()
+  box.onchange=async()=>{
+   const enabled=box.checked
+   box.checked=!!m.unlimited
+   const message=enabled?'Снять общий лимит заданий для @'+m.login+' до окончания доступа? Локальные ограничения сохранятся.'+(remote?'':' Переключение станет доступно в веб-пульте.'):'Вернуть лимит '+m.capacity+' для @'+m.login+'? Уже выдано '+m.used+'.'+(remote?'':' Право переключения в веб-пульте будет отозвано.')
+   if(!confirm(message))return
+   box.disabled=true
+   try{await act(remote?'toggle-limit':'unlimited',{repo,id:m.id,enabled})}
+   finally{box.disabled=false}
+  }
+ }
  for(const m of members)if($('approve'+m.id))$('approve'+m.id).onclick=()=>{if(confirm('Сверьте код '+m.fingerprint+' с участником. Разрешить этому устройству выполнять '+m.stages+'?'))act('approve',{id:m.id,fingerprint:m.fingerprint})}
  for(const m of members)if(!m.revoked)$('rev'+m.id).onclick=()=>{if(confirm('Отозвать доступ @'+m.login+'?'))act('revoke',{id:m.id})}
  $('tfeeds').innerHTML=stages.slice(0,3).map(k=>'<label><input type="checkbox" value="'+k+'" '+(t.feeds.some(f=>f.repo===repo&&f.stage===k)?'checked':'')+'>'+k.toUpperCase()+'</label>').join('')
  $('tfeeds').onchange=e=>act('feed',{repo,stage:e.target.value,enabled:e.target.checked})
  $('toffer').onclick=()=>{const stage=$('tstage').value;if(stage!=='fix'||confirm('Нет активного FIX, владелец согласован и на issue установлен hold?'))act('offer',{repo,stage,number:+$('tnum').value})}
- $('tjobs').innerHTML=jobs.map(j=>'<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(repo)+'/issues/'+j.number+'">'+esc(j.stage.toUpperCase())+' #'+j.number+'</a> · '+esc(members.find(m=>m.id===j.member)?.login||'—')+' · '+esc(states[j.state])+(j.pr?' · PR #'+j.pr:'')+(j.finished?' <button class="subtle" id="rep'+j.id+'">Отчёт</button>':'')+(j.state==='submitted'?' <button id="accept'+j.id+'">Принять</button> <button class="subtle" id="reject'+j.id+'">Отклонить</button>':['queued','quarantine'].includes(j.state)?' <button class="subtle" id="cancel'+j.id+'">Отменить</button>':'')+'</p>').join('')||'Очередь пуста'
+ $('tjobs').innerHTML=jobs.map(j=>'<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/'+esc(repo)+'/issues/'+j.number+'">'+esc(j.stage.toUpperCase())+' #'+j.number+'</a> · '+esc(members.find(m=>m.id===j.member)?.login||'—')+' · '+esc(states[j.state])+(assessment(j)?' · '+esc(assessment(j)):'')+(j.pr?' · PR #'+j.pr:'')+(j.finished?' <button class="subtle" id="rep'+j.id+'">Отчёт</button>':'')+(j.state==='submitted'?' <button id="accept'+j.id+'">Принять</button> <button class="subtle" id="reject'+j.id+'">Отклонить</button>':['queued','quarantine'].includes(j.state)?' <button class="subtle" id="cancel'+j.id+'">Отменить</button>':'')+'</p>').join('')||'Очередь пуста'
  for(const j of jobs){
  if($('rep'+j.id))$('rep'+j.id).onclick=async()=>{$('treport').textContent='#'+j.number+' · '+(j.revision||'')+'\n'+(await ask('team-report',{id:j.id})).text}
  for(const [a,state] of Object.entries({accept:'accepted',reject:'rejected',cancel:'cancelled'}))
@@ -260,6 +658,7 @@ function activity(s,n,live){
  if(n.central_paused)return own?'Завершает '+own.stage.toUpperCase()+' · затем пауза':'Новые задачи приостановлены'
  if(!live)return 'Нет связи с исполнителем'
  if(own)return s.now-own.seen>s.stale?'Нет подтверждения выполнения':own.stage.toUpperCase()+(own.number?' #'+own.number:own.phase==='selecting'?' · выбор задачи':' · выполняется')
+ if(n.fleet?.ram_wait)return 'Новые задания ждут свободной памяти'
  if(n.fleet?.disk_mib<n.fleet?.disk_floor)return 'Недостаточно места или диск недоступен'
  if(n.outside)return 'Вне рабочего времени'
  if(n.state==='paused')return 'Локальная пауза'
@@ -271,10 +670,19 @@ function activity(s,n,live){
  if(n.fleet?.scheduled)return 'По локальному расписанию'
  if(n.fleet?.balance&&Object.values(n.fleet.limits).some(([used,reset])=>used>=90&&reset>s.now))return 'Экономия лимита · без досрочных запусков'
  if(!ready.length)return 'Нет ожидающих задач на ПК'
- if(runs.length&&(runs.length>1||runs.some(r=>r.stage!=='fix'||!r.number||s.now-r.seen>s.stale)||!ready.some(q=>q.stage==='fix')))return 'Репозиторий занят'
+ const routing=s.routing?.[n.repo]
+ const parallel=q=>q.stage==='fix'||q.stage==='review'
+ if(runs.length&&(runs.length>=(routing?.max_parallel||2)||runs.some(r=>!parallel(r)||!r.number||r.phase!=='running'||s.now-r.seen>s.stale)||!ready.some(parallel)))return 'Репозиторий занят'
  const b=n.budget_wait
  if(b&&ready.some(q=>q.stage===b.stage))return b.stage.toUpperCase()+' · бюджет GitHub '+b.resource+' при последней попытке '+b.remaining+' из необходимых '+b.needed+(b.retry>s.now?' · проверка после '+new Date(b.retry*1000).toLocaleTimeString('ru-RU')+' · пропущено опросов '+b.skipped:'')
- if(runs.length&&ready.some(q=>q.queued&&q.stage!=='fix'))return 'Ожидание завершения FIX для '+ready.find(q=>q.queued&&q.stage!=='fix').stage.toUpperCase()
+ if(runs.length&&ready.some(q=>q.queued&&!parallel(q)))return 'Освобождаем репозиторий для '+ready.find(q=>q.queued&&!parallel(q)).stage.toUpperCase()
+ const handoff=routing?.deferred.find(v=>v.node===n.name&&v.reason==='preferred worker available'&&s.now-v.at<s.stale)
+ if(handoff)return 'Резерв · '+handoff.stage.toUpperCase()+' передан приоритетному узлу'
+ const recent=routing?.deferred?.find(v=>v.node===n.name&&s.now-v.at<180&&ready.some(q=>q.stage===v.stage))
+ const wait={'intake at capacity':'лимит активных PR','queued review due':'приоритет у REVIEW',
+   'integration review due':'MERGE ждёт REVIEW','no eligible targets':'нет доступных задач',
+   'recent empty queue':'очередь не изменилась','review needs sole ownership':'нужен свободный репозиторий'}
+ if(recent&&wait[recent.reason])return recent.stage.toUpperCase()+' · '+wait[recent.reason]
  if(!runs.length&&ready.every(q=>q.due>s.now))return 'Интервал до '+new Date(Math.min(...ready.map(q=>q.due))*1000).toLocaleTimeString('ru-RU')
  return ready.some(q=>q.queued)?'Запрошен запуск':'Ожидание планировщика'
 }
@@ -292,6 +700,8 @@ function showResources(s){
  }
  for(const n of s.nodes){
   const f=n.fleet
+  if(s.now-n.seen<=s.stale&&f?.ram_wait)alerts.push(n.name+' · '+(f.ram_unknown?'нет замера ОЗУ':'мало свободной ОЗУ')+' · новые задания ждут')
+  if(s.now-n.seen<=s.stale&&f?.quiet_min>=15)alerts.push(n.name+' · проверьте дочерние процессы · '+f.quiet_min+' мин без заметной нагрузки')
   if(!f?.disk_floor||s.now-n.seen>s.stale||f.disk_mib>=f.disk_floor)continue
   alerts.push(n.name+' · '+(f.disk_mib<0?'диск недоступен':fmt(f.disk_mib*2**20)+' свободно')+
    ' · новые FIX, REVIEW и MERGE ждут '+f.disk_floor/1024+' ГиБ')
@@ -376,6 +786,8 @@ async function update(action,data){
  if(action)await ask(action,data)
  const s=await ask('status'), time=t=>new Date(t*1000).toLocaleString('ru-RU')
  $('error').textContent='';$('login').hidden=true;$('panel').hidden=false;$('stamp').textContent=time(s.now)
+ $('privacy').hidden=false
+ for(const k of ['nodes','queue','recovery','catalogs','observations','runs','usage','throughput','quota'])if(Array.isArray(s[k]))s[k]=s[k].filter(row=>!testProject(row.repo))
  showResources(s)
  const projects=[...new Set(s.nodes.map(n=>n.repo))]
  const selected=$('scope').value||projects.find(p=>!p.startsWith('example/'))||'*'
@@ -392,6 +804,35 @@ async function update(action,data){
  $('apiStatus').textContent=gh?'Обновлено '+time(gh.captured)+' · осталось '+(gh.remaining??'—')+' · PR '+gh.pulls.length+' · задач '+gh.issues+' · событий '+gh.events+' · ответов 304 '+gh.hits+(gh.generation!==gh.scanned?' · ожидает обновления':''):''
  $('prCache').hidden=!gh
  $('prRows').innerHTML=(gh?.pulls||[]).map(p=>'<tr><td><a href="https://github.com/'+esc(gh.repo)+'/pull/'+p.number+'">#'+p.number+'</a></td><td>'+esc((p.head||'—').slice(0,8))+'</td><td>'+esc(p.ci||'—')+'</td><td>'+esc(p.review||'—')+'</td><td>'+p.comments+'</td></tr>').join('')
+ function meterHistory(h){
+  if(!h)return ''
+  const hour=i=>new Date((h.start+i*3600)*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})
+  function chart(name,values,color,unit,max){
+   const bars=values.map((v,i)=>{
+    const title=hour(i)+' · '+(v==null?'Нет замера':v+unit)
+    return '<span tabindex="0" title="'+esc(title)+'" aria-label="'+esc(title)+'"><i style="height:'+(v==null?0:Math.min(100,Math.max(v?3:0,100*v/max)))+'%;background:'+color+'"></i></span>'
+   }).join('')
+   return '<b>'+esc(name)+'</b><div class="meterPlot">'+bars+'</div><div class="meterScale">'+[0,6,12,18,23].map(hour).map(t=>'<span>'+esc(t)+'</span>').join('')+'</div>'
+  }
+  let html=chart('Снижение общего остатка REST по часам',h.spend,'#c16328',' запросов',Math.max(1,...h.spend))
+  for(const [name,seconds] of Object.entries(h.busy)){
+   const calls=h.calls[name]||{}
+   const load=seconds.map((v,i)=>Math.round(100*v/Math.min(3600,Math.max(1,s.now-h.start-i*3600))))
+   html+=chart(name+' · занятость',load,'#087f82','%',100)
+   html+='<p>Вызовы gh · '+(Object.keys(calls).length?Object.entries(calls).map(([k,v])=>esc(k)+' '+Number(v)).join(' · '):'нет данных')+'</p>'
+  }
+  html+='<b>Между запусками · '+Number(h.idle_delta)+' запросов</b><p>'+h.gaps.slice().reverse().map(g=>time(g.begin)+' — '+time(g.end)+' · '+Number(g.delta)+' · замеры '+esc(g.before)+' → '+esc(g.after)).join('<br>')+'</p>'
+  return '<div class="meterBox">'+html+'<small>Текущий час и 23 предыдущих. Разница замеров /user отнесена к часу последнего замера. Пропуски и смена окна квоты не суммируются. Узел замера не обязательно источник расхода. Вызовы gh из Python могут включать несколько запросов.</small></div>'
+ }
+ const reasons={merge:'резерв MERGE',peer:'занято другим запуском',unchanged:'очередь без изменений',core:'лимит REST',search:'лимит поиска',graphql:'лимит GraphQL'}
+ $('economy').innerHTML=(s.economy||[]).filter(x=>visible(x)&&(Object.keys(x.stages).length||x.skips.length)).map(x=>{
+  const rows=Object.entries(x.stages), total=rows.reduce((a,[,v])=>a+v.total,0), denied=rows.reduce((a,[,v])=>a+v.budget,0)
+  return '<h3>'+esc(x.repo)+' · отложено из-за API '+(total?(100*denied/total).toFixed(1)+'%':'—')+'</h3>'+
+   meterHistory(x.history)+'<table><thead><tr><th>Этап</th><th>Готово / всего</th><th>Отложено</th><th>Расход REST</th><th>Замеры</th></tr></thead><tbody>'+
+   rows.map(([k,v])=>'<tr><td>'+esc(k.toUpperCase())+'</td><td>'+v.done+' / '+v.total+'</td><td>'+v.budget+'</td><td>'+(v.delta??'—')+'</td><td>'+v.samples+'</td></tr>').join('')+'</tbody></table>'+
+   '<p>До запуска · '+(x.skips.map(v=>esc(v.stage.toUpperCase())+' — '+esc(reasons[v.reason]||v.reason)+' × '+v.n+' ('+time(v.last)+')').join(' · ')||'пропусков нет')+'</p>'+
+   '<small>Готово учитывает вердикт ГОТОВО. Расход отражает изменение общего остатка без пересечений и сбросов. В скобках время последнего пропуска.</small>'
+ }).join('')
  const groupsByStage=new Map(), probe=s.quota?.[0]
  let last=usage.find(u=>u.reset>s.now)
  if(probe&&(!last||probe.checked>(last.finished||last.started)))last={started:probe.checked,initial:probe.remaining,reset:probe.reset}
@@ -404,7 +845,9 @@ async function update(action,data){
  }
  $('apiHistory').innerHTML=usage.map(u=>'<tr><td>#'+u.run+' · '+time(u.started)+'</td><td>'+esc(u.node)+'</td><td>'+esc(u.stage.toUpperCase())+'</td><td>'+u.initial+'</td><td>'+(u.final??'—')+'</td><td>'+(u.overlapping?'Пересечение':u.spent??(u.finished?'Нет замера':'В работе'))+'</td></tr>').join('')
  $('apiRows').innerHTML=Array.from(groupsByStage.values(),g=>'<tr><td>'+esc(g.u.node)+'</td><td>'+esc(g.u.stage.toUpperCase())+'</td><td>'+g.count+'</td><td>'+(g.count?g.total:'—')+'</td><td>'+(g.u.estimate??'—')+'</td><td>'+g.u.retention+'%</td></tr>').join('')
- $('observations').innerHTML=(s.observations||[]).map(o=>{
+ const appRows=(s.app_observations||[]).filter(o=>visible(o)&&o.repo===gh?.repo&&gh.generation===gh.scanned&&o.generation===gh.generation&&s.now-o.captured<900)
+ $('observations').innerHTML=appRows.map(o=>'<section><h2>Предварительный отбор GitHub App · '+esc(o.repo)+'</h2><b>'+
+  Object.entries(JSON.parse(o.queues)).map(([k,v])=>esc(k.toUpperCase())+' '+Number(v)).join(' · ')+'</b><p>Открытые задачи и PR · '+time(o.captured)+'</p></section>').join('')+(s.observations||[]).filter(visible).map(o=>{
  const age=s.now-o.captured, counts=Object.entries(JSON.parse(o.queues)).map(([k,v])=>esc(k.toUpperCase())+' '+esc(v)).join(' · ')
  const stamp=o.captured?esc(o.producer)+' · '+time(o.captured)+(age>=300?' · устарело':''):'Ожидание первого снимка'
  return '<section><h2>Общая очередь · '+esc(o.repo)+'</h2><b>'+counts+'</b><p>'+stamp+'</p><small>Снимков '+o.scans+' · пропущено фоновых опросов '+o.skips+(o.expires>s.now?' · обновляет '+esc(o.owner):'')+'</small></section>'
@@ -425,6 +868,7 @@ async function update(action,data){
  return '<article><div class="line"><strong>'+esc(n.name)+'</strong><span class="'+(live&&!n.central_paused?'good':'wait')+'">'+state+'</span></div>'+nodeNow(s,n,live)+'<div id="extra'+i+'"></div><div class="node-actions"><small>'+esc(n.stages.toUpperCase().split(',').join(' · ')||'Нет этапов')+'</small><button class="subtle" id="pause'+i+'">'+(n.central_paused?'Возобновить':'Пауза узла')+'</button></div><details data-node="'+esc(n.name)+'" '+(expanded.has(n.name)?'open':'')+'><summary>Этапы и загрузка</summary><div>Занято за 24 ч · '+Math.floor(minutes/60)+' ч '+minutes%60+' мин · '+Math.round(n.busy_seconds/864)+'%</div><progress style="width:100%" max="86400" value="'+n.busy_seconds+'"></progress><p>'+esc(n.repo)+'</p>'+ghCalls(n.fleet?.gh_calls)+'<small>'+esc(n.models||'Модели не переданы')+'</small><div id="node'+i+'">'+s.queue.filter(q=>q.repo===n.repo).map(q=>'<label><input type="checkbox" '+(n.stages.split(',').includes(q.stage)?'checked':'')+' value="'+esc(q.stage)+'">'+esc(q.stage.toUpperCase())+'</label>').join('')+'</div><button class="subtle" id="save'+i+'">Назначить этапы</button></details></article>'
  }).join('')||'Добавьте первый компьютер командой pool add.'
  overview(s)
+ if($('decisions').style.display!=='none')loadDecisions()
  s.nodes.forEach((n,i)=>$('pause'+i).onclick=()=>{
   if(n.central_paused||confirm('Приостановить '+n.name+' до ручного возобновления? Текущая задача завершится.'))update('node-pause',{node:n.name,paused:!n.central_paused})
  })
@@ -457,16 +901,20 @@ async function update(action,data){
  for(const r of s.runs)if($('r'+r.id))$('r'+r.id).onclick=()=>{
  const confirmation=prompt('Сначала поставьте все этапы проекта на паузу. Проверьте остановку процесса на ПК и изменения в GitHub. Для снятия блокировки введите STOPPED '+r.id)
  if(confirmation)update('resolve',{id:r.id,confirmation})}
- await teamView(s,time)
+ try{await teamView(s,time)}catch(e){
+   workData={s,t:{members:[],jobs:[],offline:true}};renderWork()
+   $('team').hidden=true
+   throw e
+ }
  editing=false
  }catch(e){$('error').textContent=e.message}
 }
 $('login').onsubmit=e=>{e.preventDefault();auth=$('key').value.trim();$('key').value='';update()}
 $('refresh').onclick=()=>update()
-$('panel').oninput=()=>{editing=true}
+$('panel').oninput=e=>{if(!$('rates').contains(e.target))editing=true}
 setInterval(async()=>{
  if($('panel').hidden||document.hidden)return
- if(!editing&&!['SELECT','INPUT'].includes(document.activeElement.tagName))return update()
- try{showResources(await ask('status'))}catch{$('alerts').textContent='Нет связи с координатором. Замеры устарели.'}
+ if(!editing&&(!['SELECT','INPUT'].includes(document.activeElement.tagName)||$('workFeed').contains(document.activeElement)))return update()
+ try{const fresh=await ask('status');fresh.nodes=fresh.nodes.filter(n=>!testProject(n.repo));showResources(fresh)}catch{$('alerts').textContent='Нет связи с координатором. Замеры устарели.'}
 },15000)
 </script></html>
