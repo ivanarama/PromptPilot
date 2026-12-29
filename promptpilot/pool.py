@@ -838,6 +838,8 @@ class Coordinator:
         if owner and self.claim(db, node, {"stage": "review", "signed_review": True,
                                            "paired_review": True}, now, True).get("ok"):
             db.execute("UPDATE integration_offers SET notified=? WHERE run=?", (now, owner[0]))
+            db.execute("INSERT OR REPLACE INTO companion_wake VALUES(?,?,?,?)",
+                       (node["repo"], owner[0], node["name"], now))
             wake.append("review")
 
     def dispatch_idle(self, db, node, now, available, wake, filters=None):
@@ -958,6 +960,17 @@ class Coordinator:
             return pool_routing.defer(db, repo, node["name"], stage, "queued review due", now)
         integration = next((r["id"] for r in peers if db.execute(
             "SELECT 1 FROM bound_integration WHERE run=?", (r["id"],)).fetchone()), None)
+        # A local scheduled FIX may already be preparing its claim when the
+        # heartbeat wakes REVIEW. Yield briefly on that node only, before admission.
+        if (integration and stage == "fix" and rule and rule["adaptive"] and not recovery
+                and db.execute("""SELECT 1 FROM companion_wake w
+                    JOIN queue q ON q.repo=w.repo AND q.stage='review' AND q.enabled
+                    JOIN integration_offers o ON o.run=w.owner
+                    WHERE w.repo=? AND w.owner=? AND w.node=? AND w.sent>? AND o.expires>?
+                    AND NOT EXISTS (SELECT 1 FROM runs WHERE repo=w.repo AND id>w.owner
+                        AND stage='review' AND started>=w.sent)""",
+                    (repo, integration, node["name"], now-STALE, now)).fetchone()):
+            return {"wait": "parallel review invited"}
         if integration and stage != "fix":
             if (stage != "review" or not exact or not rule or not rule["adaptive"]
                     or (not check and data.get("paired_review") is not True)

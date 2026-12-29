@@ -1262,7 +1262,7 @@ def test_integration_first_requires_two_matching_elections(hub, tmp_path, monkey
     monkeypatch.setenv("PP_PIPELINE_LEASE_KEY_FILE", str(tmp_path / "key"))
     server.routing[REPO] = dict(order={}, max_parallel=3, adaptive=True)
     for name in ("first", "second", "third"):
-        req(None, "assign", node=name, stages=["review", "merge"])
+        req(None, "assign", node=name, stages=["review", "merge", "fix"])
     req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
     params = dict(offer("review", False), signed_review=True, paired_review=True)
     owner = dict(number=22, head="a"*40, stage="integration-review", review_depth=0)
@@ -1292,6 +1292,12 @@ def test_integration_first_requires_two_matching_elections(hub, tmp_path, monkey
             assert not req(1, "hello", **hello, paused=True)["wake"]
             assert req(1, "hello", **hello)["wake"] == ["review"]
             assert not req(1, "hello", **hello)["wake"]
+            assert req(1, "claim", **offer())["wait"] == "parallel review invited"
+            assert req(2, "check", **offer())["ok"]
+            with monkeypatch.context() as m:
+                m.setattr(pool.time, "time", lambda: now+pool.STALE+5)
+                assert req(0, "beat", ticket=first.ticket, attempt=params["attempt"])["ok"]
+                assert req(1, "check", **offer())["ok"]
         if fault == "old_worker":
             params.pop("paired_review")
         if fault == "stale":
