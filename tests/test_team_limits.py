@@ -22,15 +22,16 @@ def test_schedule(hours, hour, allowed):
     assert limits.in_hours(hours, datetime(2026, 1, 1, hour)) == allowed
 
 
-@pytest.mark.parametrize("value,reason", [
-    ({}, "quota unknown"), (quota(50), "reserve_5h"), (quota(0, 30), "reserve_week"),
-    (quota(49, 29), ""), (quota(-1), "quota unknown"), (quota(True), "quota unknown"),
-    (dict(quota(), primary=None), "quota unknown"),
-    (dict(quota(), limitId="other"), "quota unknown"),
-    (dict(quota(), spendControlReached=True), "quota exhausted"),
+@pytest.mark.parametrize("make_value,reason", [
+    (dict, "quota unknown"), (lambda: quota(50), "reserve_5h"), (lambda: quota(0, 30), "reserve_week"),
+    (lambda: quota(49, 29), ""), (lambda: quota(-1), "quota unknown"), (lambda: quota(True), "quota unknown"),
+    (lambda: dict(quota(), primary=None), "quota unknown"),
+    (lambda: dict(quota(), limitId="other"), "quota unknown"),
+    (lambda: dict(quota(), spendControlReached=True), "quota exhausted"),
 ])
-def test_quota(value, reason):
-    assert limits.quota_reason(limits.DEFAULTS, value) == reason
+def test_quota(make_value, reason):
+    # The full CI suite can take longer than the fixture's lifetime after collection.
+    assert limits.quota_reason(limits.DEFAULTS, make_value()) == reason
 
 
 def test_weekly_only_requires_local_opt_in():
