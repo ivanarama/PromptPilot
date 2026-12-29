@@ -7,6 +7,7 @@ now = int(time.time())
 repo = os.environ.get("PP_MONITOR_REPO", "ivanarama/onebase")
 old = json.loads(path.read_text()) if path.exists() else {}
 out = {"checked": now, "alerts": [], "actions": [], "restarts": old.get("restarts", {})}
+workers = {"pc-main", "pc-mac", "pc-notebook"}
 
 
 def service(name, action):
@@ -33,7 +34,40 @@ def recover(name):
     out["actions"].append(name + " start: " + service(name, "is-active"))
 
 
+def check_dispatch():
+    policy = base / "delivery-policy.json"
+    if not policy.is_file() or repo != "ivanarama/onebase":
+        return
+    try:
+        timer = "promptpilot-dispatch.timer"
+        def unit(action):
+            return subprocess.run(
+                ["systemctl", "--user", action, timer], capture_output=True,
+                text=True, timeout=8,
+            ).stdout.strip()
+        state = unit("is-active")
+        if (state == "failed" and unit("is-enabled") == "enabled"
+                and now - out["restarts"].get("dispatch.timer", 0) >= 1800):
+            out["restarts"]["dispatch.timer"] = now
+            unit("start")
+            state = unit("is-active")
+            out["actions"].append("dispatch timer start: " + state)
+        if state != "active":
+            out["alerts"].append("dispatch timer " + (state or "unknown"))
+        status = json.loads((base / "dispatch.json").read_bytes())
+        if status["repo"] != repo or not 0 <= now-status["at"] <= 360:
+            out["alerts"].append("external queue status stale")
+            return
+        errors = [key for key in ("errors", "review_error", "precheck_error") if status.get(key)]
+        out["dispatch"] = dict(at=status["at"], open=len(status["open"]), errors=errors)
+        if errors:
+            out["alerts"].append("dispatch error " + ", ".join(errors))
+    except (OSError, TypeError, ValueError, KeyError, subprocess.TimeoutExpired):
+        out["alerts"].append("external queue status unavailable")
+
+
 try:
+    check_dispatch()
     for name in ["coordinator", "github"]:
         if service(name, "is-active") == "failed":
             recover(name)
@@ -61,7 +95,8 @@ try:
         if (
             node["repo"] != repo
             or node["central_paused"]
-            or node["name"] not in ("pc-mac", "pc-main")
+            or node["name"] not in workers
+            or node.get("outside") or node["state"] == "paused"
         ):
             continue
         if now - node["seen"] > 300:
@@ -74,7 +109,8 @@ try:
         name = node["name"]
         if (
             node["repo"] != repo
-            or name not in ("pc-main", "pc-mac")
+            or name not in workers
+            or node.get("outside")
             or node["central_paused"]
             or node["state"] != "online"
             or now - node["seen"] > v["stale"]
@@ -109,6 +145,10 @@ try:
     flow = next((x for x in v.get("throughput", []) if x["repo"] == repo), None)
     if flow:
         out["throughput"] = flow
+        external = flow.get("external")
+        if external and out.get("dispatch") and external["slots"] < 3:
+            out["alerts"].append("external FIX reserve below 3")
+        out["routing"] = v.get("routing", {}).get(repo, {})
         since = old.get("ready_since", {})
         out["ready_since"] = {str(n): since.get(str(n), now) for n in flow["ready"]}
         for n, started in out["ready_since"].items():
@@ -116,8 +156,14 @@ try:
                 out["alerts"].append("MERGE #" + n + " ready for over an hour")
         if flow["merged"] == 0 and flow["counts"].get("total", 0) > 0:
             out["alerts"].append("No main merges for 24h")
-        if flow["idle"]["6"] >= 50 and flow["ready"]:
+        if flow["idle"]["6"] >= 50 and flow["ready"] and not live:
             out["alerts"].append("High idle time with merge candidates")
+        for stage in enabled:
+            recent = [r for r in runs if r["stage"] == stage and r["finished"] and now-r["finished"] < 3600][:3]
+            if len(recent) == 3 and all(
+                    r["status"] == "failed" or r.get("result") in ("НЕ СМОГ", "НУЖЕН ЧЕЛОВЕК")
+                    for r in recent):
+                out["alerts"].append(stage.upper() + " failed or blocked 3 times within 1h")
         if flow["counts"].get("budget", 0) * 4 >= max(
             20, flow["counts"].get("total", 0)
         ):
