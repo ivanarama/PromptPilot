@@ -178,6 +178,17 @@ def test_capacity_retry_checks_pin_tag_attempt_and_commit_again(tmp_path,monkeyp
         return replies[path]
     monkeypatch.setattr(release,'api',api)
     assert release.check(tmp_path)['state']=='retry'
+    workflow=replies['contents/.github/workflows/release.yml?ref='+sha]
+    workflow['sha']='78d96e2e94fdeb7ba478ad981e88a791ede984a7'
+    assert release.check(tmp_path,True)['state']=='inspect'
+    gate=next(j for j in jobs if j['name']==release.GATE)
+    gate['conclusion']='failure'
+    assert release.check(tmp_path)['state']=='retry'
+    workflow['sha']='0'*40
+    assert release.check(tmp_path,True)['state']=='workflow_changed'
+    assert not writes and not list(tmp_path.glob('*.intent'))
+    workflow['sha']=release.WORKFLOW
+    gate['conclusion']='success'
     ci['conclusion']='failure'
     assert release.check(tmp_path,True)['state']=='ci_failed'
     ci['conclusion']='success'

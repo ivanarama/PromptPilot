@@ -13,6 +13,7 @@ else:
 CI=265454103
 RELEASE=265454105
 WORKFLOW='af14bf56c4872525ccc908be4fcf7b8f2b855a93'
+LINUX_CROSS_BUILD='78d96e2e94fdeb7ba478ad981e88a791ede984a7'  # OneBase #3077
 GATE='Require green CI for this commit'
 BUILDS={'Build '+p for p in ('linux/amd64','linux/arm64','windows/amd64','windows/arm64',
                            'darwin/amd64','darwin/arm64')}
@@ -76,10 +77,14 @@ def decide(sha):
         return 'inspect',release
     # Either interruption must pass the same pinned workflow, unpublished tag
     # and current main checks before the single full rerun can be requested.
-    if not (recoverable(jobs['jobs']) or macos_capacity(jobs['jobs'],release['id'])):
+    ci_interrupted=recoverable(jobs['jobs'])
+    if not ci_interrupted and not macos_capacity(jobs['jobs'],release['id']):
         return 'inspect',release
-    if api(f'contents/.github/workflows/release.yml?ref={sha}')['sha']!=WORKFLOW:
+    workflow=api(f'contents/.github/workflows/release.yml?ref={sha}')['sha']
+    if workflow not in (WORKFLOW,LINUX_CROSS_BUILD):
         return 'workflow_changed',release
+    if workflow==LINUX_CROSS_BUILD and not ci_interrupted:
+        return 'inspect',release
     tag=f"build-{int(release['run_number'])}"
     if api('git/matching-refs/tags/'+tag)!=[]:
         return 'tag_exists',release
