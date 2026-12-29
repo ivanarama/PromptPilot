@@ -851,6 +851,9 @@ class Coordinator:
         reviewing = rule and not recovery and pool_routing.waiting_review(db, repo, now, STALE)
         if reviewing and stage != "review":
             return pool_routing.defer(db, repo, node["name"], stage, "integration review due", now)
+        if (rule and not peers and not recovery
+                and pool_routing.queued_review_due(db, repo, stage, now, STALE)):
+            return pool_routing.defer(db, repo, node["name"], stage, "queued review due", now)
         integration = any(db.execute("SELECT 1 FROM bound_integration WHERE run=?",
                                      (r["id"],)).fetchone() for r in peers)
         if integration and stage != "fix":

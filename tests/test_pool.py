@@ -1101,6 +1101,34 @@ def test_launcher_reload_finishes_worker_before_handoff(isolated_db, monkeypatch
     assert isolated_db.worker_runtime_status()["state"] != "online"
 
 
+def test_queued_review_has_a_bounded_turn_after_merge_before_scheduled_triage(hub, monkeypatch):
+    server, _, req = hub
+    server.routing[REPO] = dict(order={}, max_parallel=2, adaptive=True)
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "assign", node="third", stages=["triage"])
+    for stage in ("review", "triage"):
+        req(None, "schedule", repo=REPO, stage=stage, cooldown=0, enabled=True)
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    merge = req(0, "claim", **offer("merge", False))["ticket"]
+    req(None, "enqueue", repo=REPO, stage="review")
+    now += 300
+    req(0, "beat", ticket=merge)
+    assert not req(1, "hello", available=["review"])["wake"]
+    req(0, "finish", ticket=merge, status="completed", result="ПУСТО")
+    def triage():
+        return req(2, "check", **offer("triage", False))
+    assert triage()["wait"] == "queued review due"
+    assert req(0, "check", **offer("merge", False))["ok"]
+    req(None, "node-pause", node="second", paused=True)
+    assert triage()["ok"]
+    req(None, "node-pause", node="second", paused=False)
+    assert req(1, "hello", available=["review"])["wake"] == ["review"]
+    assert triage()["wait"] == "queued review due"
+    now += pool.STALE
+    assert triage()["ok"]
+
+
 def test_pending_review_can_wake_signed_peer_beside_bound_fix(hub):
     server, _, req = hub
     req(None, "assign", node="second", stages=["review"])

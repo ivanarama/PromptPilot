@@ -88,6 +88,27 @@ def waiting_review(db, repo, now, ttl):
         return False
     if not 0 <= now-row[2] < 1200:
         return False
+    return _reviewer_available(db, repo, now, ttl)
+
+
+def queued_review_due(db, repo, stage, now, ttl):
+    """Give a due review one heartbeat window when a whole-repo job releases the pool."""
+    if stage not in ("triage", "plan", "tail"):
+        return False
+    row = db.execute("""SELECT r.queued, q.due, r.notified_until,
+            (SELECT MAX(finished) FROM runs WHERE repo=r.repo AND finished>=r.queued)
+        FROM requests r JOIN queue q USING(repo,stage)
+        WHERE r.repo=? AND r.stage='review' AND q.enabled AND q.due<=?
+        AND NOT EXISTS (SELECT 1 FROM requests older WHERE older.repo=r.repo
+                        AND older.stage=? AND older.queued<=r.queued)""", (repo, now, stage)).fetchone()
+    if not row:
+        return False
+    queued, due, notified_until, released = row
+    deadline = notified_until or max(queued, due, released or 0) + ttl
+    return now < deadline and _reviewer_available(db, repo, now, ttl)
+
+
+def _reviewer_available(db, repo, now, ttl):
     return bool(db.execute("""SELECT 1 FROM nodes n JOIN availability a USING(name)
         JOIN queue q ON q.repo=n.repo AND q.stage='review' AND q.enabled AND q.due<=?
         WHERE n.repo=? AND n.state='online' AND n.seen>=?
