@@ -67,6 +67,24 @@ def fresh(mirror, now):
                 and mirror.get("scanned") == mirror.get("generation"))
 
 
+def waiting_review(db, repo, now, ttl):
+    """One bounded handoff after the MERGE preflight identifies its prerequisite."""
+    row = db.execute("""SELECT stage,result,finished FROM runs WHERE repo=? AND stage IN ('merge','review')
+                        ORDER BY id DESC LIMIT 1""", (repo,)).fetchone()
+    if not row or row[0] != "merge" or row[1] != "MERGE ждёт интеграционного REVIEW" or not row[2]:
+        return False
+    if not 0 <= now-row[2] < 1200:
+        return False
+    return bool(db.execute("""SELECT 1 FROM nodes n JOIN availability a USING(name)
+        JOIN queue q ON q.repo=n.repo AND q.stage='review' AND q.enabled AND q.due<=?
+        WHERE n.repo=? AND n.state='online' AND n.seen>=?
+        AND instr(','||n.stages||',', ',review,')>0 AND instr(','||a.available||',', ',review,')>0
+        AND NOT EXISTS (SELECT 1 FROM node_pauses p WHERE p.name=n.name)
+        AND NOT EXISTS (SELECT 1 FROM quota_retry t WHERE t.name=n.name AND t.stage='review' AND t.retry>?)
+        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.node=n.name AND r.finished IS NULL)""",
+        (now+ttl, repo, now-ttl, now)).fetchone())
+
+
 def limit(block, mirror, now):
     """Reduce only new intake while arrivals outpace delivery. Never raise a local cap."""
     hard = block["limit"]

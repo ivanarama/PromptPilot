@@ -346,6 +346,7 @@ function showFlow(s){
     const list=(title,ns)=>'<div style="line-height:1.8">'+esc(title)+' · '+ns.map(link).join(', ')+'</div>'
     const routing=s.routing?.[x.repo]
     const reasons={'preferred worker available':'уступил свободному узлу','intake at capacity':'лимит новых задач',
+     'integration review due':'MERGE ждёт интеграционного ревью',
      'recent empty queue':'очередь без изменений','no eligible targets':'нет подходящих задач',
      'review needs sole ownership':'ревью ждёт освобождения репозитория'}
     const dispatch=routing?details('Порядок выдачи · до '+Number(routing.max_parallel)+' независимых задач',[

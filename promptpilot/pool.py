@@ -333,7 +333,10 @@ class Coordinator:
                 wake = []
                 if not data.get("paused") and not db.execute(
                         "SELECT 1 FROM runs WHERE node=? AND finished IS NULL", (name,)).fetchone():
-                    if "merge" in assigned and "merge" in enabled:
+                    reviewing = node["repo"] in self.routing and pool_routing.waiting_review(db, node["repo"], now, STALE)
+                    if reviewing:
+                        self.wake_stage(db, node["repo"], "review", now)
+                    elif "merge" in assigned and "merge" in enabled:
                         self.prioritize_merge(db, node, now)
                     for row in db.execute("""SELECT r.stage FROM requests r JOIN queue q USING(repo,stage)
                         WHERE r.repo=? AND q.enabled AND r.notified_until<=? AND q.due<=?
@@ -341,6 +344,8 @@ class Coordinator:
                              (SELECT 1 FROM runs WHERE repo=r.repo AND finished IS NULL))
                         ORDER BY (r.stage='merge') DESC,r.queued""", (node["repo"], now, now)):
                         stage = row["stage"]
+                        if reviewing and stage != "review":
+                            continue
                         if stage in assigned and stage in enabled:
                             if node["repo"] in self.routing and self.prefer(db, node, stage, now):
                                 continue
@@ -831,6 +836,9 @@ class Coordinator:
         if any(r["node"] == node["name"] for r in busy):
             return {"wait": "node busy"}
         rule = self.routing.get(repo)
+        reviewing = rule and not recovery and pool_routing.waiting_review(db, repo, now, STALE)
+        if reviewing and stage != "review":
+            return pool_routing.defer(db, repo, node["name"], stage, "integration review due", now)
         integration = any(db.execute("SELECT 1 FROM bound_integration WHERE run=?",
                                      (r["id"],)).fetchone() for r in peers)
         if integration and stage != "fix":
@@ -838,7 +846,7 @@ class Coordinator:
         # A scheduled FIX can race a queued MERGE even without a refill
         # notification. Preserve one parallel slot only for FIX work that
         # already started before the request. Never preempt a running task.
-        if stage in ("fix", "review", "plan", "triage", "tail") and not recovery:
+        if stage in ("fix", "review", "plan", "triage", "tail") and not recovery and not reviewing:
             if rule and stage in ("fix", "review", "plan") and db.execute("""
                     SELECT 1 FROM queue q JOIN merge_observations o USING(repo)
                     WHERE q.repo=? AND q.stage='merge' AND q.enabled AND q.due<=?

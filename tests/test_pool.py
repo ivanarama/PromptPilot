@@ -432,6 +432,21 @@ def test_routing_drain_for_ready_merge_and_keep_other_repositories_unchanged(hub
     assert call(2, "hello", available=["merge"])["wake"] == ["merge"]
 
 
+def test_integration_wait_wakes_review_before_another_merge(hub, monkeypatch):
+    server, _, call = hub
+    enable_dispatch(server)
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE nodes SET stages='fix,review,merge'")
+    call(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    ticket = call(0, "claim", **offer("merge"))["ticket"]
+    call(0, "finish", ticket=ticket, status="completed", result="MERGE ждёт интеграционного REVIEW")
+    assert call(1,"hello",available=["review"])["wake"]==["review"]
+    assert call(0,"claim",**offer("merge"))["wait"]=="integration review due"
+    assert call(1,"check",**offer("review"))["ok"]
+    call(None, "node-pause", node="second", paused=True)
+    assert call(0,"check",**offer("merge"))["ok"]
+
+
 def test_dirty_review_only_yields_to_measured_alternative(hub):
     server, _, call = hub
     now = int(pool.time.time())
