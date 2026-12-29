@@ -123,6 +123,23 @@ def conflicts(mirror, now):
             and not set(r["labels"]) & {"manual", "hold", "needs-decision", "changes-requested"}}
 
 
+def _prefer_green_review(block, mirror, excluded):
+    """After a stalled scan, yield within the same priority only. No grant of ownership."""
+    clean = set()
+    behind = {}
+    for number, priority, *_ in block["items"]:
+        row = mirror["rows"].get(str(number))
+        if (number in excluded or not row or row.get("number") != number or not row.get("pr")
+                or not row.get("head") or row.get("draft") is not False or row.get("labels") != []
+                or row.get("review") or row.get("ci") != "SUCCESS"):
+            continue
+        if row.get("merge_state") == "CLEAN":
+            clean.add(priority)
+        elif row.get("merge_state") == "BEHIND":
+            behind[number] = priority
+    return {number for number, priority in behind.items() if priority in clean}
+
+
 def select(db, node, stage, now, peers, excluded, mirror, adaptive, requested):
     """Use the node's own pass masks. Bit 1 is current, bit 2 is at the WIP cap."""
     repo = node["repo"]
@@ -149,6 +166,12 @@ def select(db, node, stage, now, peers, excluded, mirror, adaptive, requested):
         if any(n not in dirty | excluded and mirror["rows"].get(str(n), {}).get("merge_state")
                in ("CLEAN", "BEHIND") for n in ids):
             denied.update(ids & dirty)
+        if (block and result == "ПУСТО" and not last["number"] and 0 <= now-last["finished"] < 1800
+                and not db.execute("""SELECT 1 FROM (SELECT result FROM runs WHERE repo=? AND stage=?
+                    AND finished IS NOT NULL ORDER BY id DESC LIMIT 1 OFFSET 1) WHERE result=?""",
+                                   (repo, stage, result)).fetchone()):
+            # A second empty scan restores ordinary order, even with a steady inflow of clean PRs.
+            denied.update(_prefer_green_review(block, mirror, excluded))
     if block and stage in ("plan", "fix") and not block["flags"] & 3 and block["limit"]:
         full = block["active"] >= (limit(block, mirror, now) if adaptive else block["limit"])
         mask = 2 if full else 1

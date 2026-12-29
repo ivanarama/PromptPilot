@@ -687,6 +687,72 @@ def _parallel_optin_config(tmp_path, monkeypatch, replicas):
     }
 
 
+@pytest.mark.parametrize("excluded", [True, False])
+@pytest.mark.parametrize("with_next", [True, False])
+def test_pool_escalation_after_skipped_head_requires_exact_review(
+        tmp_path, monkeypatch, excluded, with_next):
+    monkeypatch.setattr("promptpilot.review_routing_policy.off_fence", lambda *_: None)
+    config = _parallel_optin_config(tmp_path, monkeypatch, 1)
+    config["integration_only_handoff"] = True
+    monkeypatch.setenv("PP_POOL_CONFIG", "pool.json")
+    monkeypatch.setenv("PP_PIPELINE_EXCLUDED_NUMBERS", "[42]" if excluded else "[]")
+    first = dict(number=42, head=HEAD, stage="review", review_depth=2)
+    ordinary = dict(first, number=45, review_depth=0)
+    items = [first, dict(first, number=43), dict(first, number=44)]
+    if with_next:
+        items.append(ordinary)
+    health = dict(state="green", findings=[], integration_owner=None, review_candidates=items,
+                  content_review_candidates=items, merge_executable=[])
+    monkeypatch.setattr(pp, "run_health", lambda *_args, **_kwargs: health)
+    checked = []
+
+    def read(_gh, _config, number):
+        checked.append(number)
+        return dict(snapshot(), depth=0 if number == 45 else 2)
+
+    def pr(_cmd, path):
+        number = int(path.split("/")[-1])
+        assert not (excluded and number == 42)
+        return dict(number=number, head=dict(sha=HEAD), base=dict(ref="main"), state="open",
+                    draft=False, mergeable=number != 42,
+                    mergeable_state="dirty" if number == 42 else "clean")
+
+    monkeypatch.setattr(pp, "stable_timeline", read)
+    monkeypatch.setattr(pp, "committed_review_depth", lambda s, _: s["depth"])
+    result = pp.next_review(SimpleNamespace(json=pr), config)
+    assert checked == [43, 44] + ([45] if with_next else [])
+    assert health["review_candidates"][0] == first
+    if with_next:
+        assert result["action"] == "audit" and result["target"] == ordinary
+        assert pp.decode_signed_lease(result["lease"])["number"] == 45
+    else:
+        assert result["action"] == "wait" and result["number"] == 42
+
+
+def test_pool_exclusion_does_not_hide_recovery_or_change_unfenced_escalation(tmp_path, monkeypatch):
+    monkeypatch.setattr("promptpilot.review_routing_policy.off_fence", lambda *_: None)
+    config = _parallel_optin_config(tmp_path, monkeypatch, 1)
+    monkeypatch.setenv("PP_POOL_CONFIG", "pool.json")
+    items = [dict(number=n, head=HEAD, stage="review", review_depth=0) for n in (42, 43, 44)]
+    health = dict(state="green", findings=[], integration_owner=None, review_candidates=items,
+                  content_review_candidates=items, merge_executable=[])
+    monkeypatch.setattr(pp, "run_health", lambda *_args, **_kwargs: health)
+    outcome = {"action": "fallback", "reason": "third review round requires human-escalation rules"}
+    calls = []
+    def dispatch(_gh, _cfg, item, *args, **kwargs):
+        calls.append(item["number"])
+        return outcome
+    monkeypatch.setattr(pp, "_dispatch_review", dispatch)
+    monkeypatch.setenv("PP_PIPELINE_EXCLUDED_NUMBERS", "[44]")
+    assert pp.next_review(object(), config) is outcome
+    monkeypatch.setenv("PP_PIPELINE_EXCLUDED_NUMBERS", "[42]")
+    outcome["reason"] = "content REVIEW target contains recovery/protocol state"
+    assert pp.next_review(object(), config)["action"] == "wait"
+    outcome["handoff"] = "signed"
+    assert pp.next_review(object(), config) is outcome
+    assert calls == [42, 43, 43]
+
+
 def test_one_replica_optin_keeps_ordinary_review_executable(tmp_path, monkeypatch):
     config = _parallel_optin_config(tmp_path, monkeypatch, 1)
     content = {"number": 42, "head": HEAD, "stage": "review", "review_depth": 0}

@@ -498,6 +498,42 @@ def test_dirty_review_only_yields_to_measured_alternative(hub):
         assert not denied(set())
 
 
+def test_recent_empty_review_prefers_clean_green_peer_once(hub):
+    server, _, call = hub
+    now = int(pool.time.time())
+    m = dict(repo=REPO, captured=now, last_event=now, mode="app", scanned=1, generation=1, rows={})
+    for n in range(1, 8):
+        m["rows"][str(n)] = dict(number=n, labels=[], pr=True, draft=False, head="a"*40,
+                                 merge_state="CLEAN" if n == 2 else "BEHIND", ci="SUCCESS")
+    m["rows"]["4"]["labels"] = ["ship"]
+    m["rows"]["5"]["draft"] = True
+    m["rows"]["6"]["ci"] = "FAILURE"
+    m["rows"]["7"]["review"] = "APPROVED"
+    items = [[i, 1 if i == 3 else 2, 0, 0] for i in range(1, 8)]
+    call(0, "intake", report=dict(stages=dict(review=dict(items=items)), captured=now,
+                                 remaining=50, reset=now+60))
+    with sqlite3.connect(server.db) as db:
+        db.row_factory = sqlite3.Row
+        def denied(excluded=()):
+            return pool.pool_routing.select(db, dict(name="first", repo=REPO), "review", now,
+                                            [], set(excluded), m, True, True)[1]
+        def empty(key):
+            db.execute("INSERT INTO runs(token,repo,stage,started,finished,result) VALUES(?,?,?,?,?,?)",
+                       (key, REPO, "review", now-60, now-10, "ПУСТО"))
+        assert not denied()
+        empty("first")
+        assert denied() == {1}
+        assert not denied({2})
+        m["generation"] += 1
+        assert not denied()
+        m["scanned"] += 1
+        m["rows"]["2"]["ci"] = "PENDING"
+        assert not denied()
+        m["rows"]["2"]["ci"] = "SUCCESS"
+        empty("second")
+        assert not denied()
+
+
 def test_competing_claims_and_stale_ticket(hub):
     _, _, request = hub
     with ThreadPoolExecutor(2) as executor:

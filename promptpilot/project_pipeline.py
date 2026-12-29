@@ -1953,6 +1953,9 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
     unavailable = {_target_key(item) for item in candidates
                    if item.get("stage") == "review" and item.get("number") in excluded
                    and item.get("number") != owner.get("number")}
+    # The legacy escalation skill starts over from the unfiltered queue. Even
+    # sole ownership cannot make a skipped queue head safe to re-elect.
+    skipped_head = candidates[0] if unavailable and _target_key(candidates[0]) in unavailable else None
     if unavailable:
         health = _review_health_without_targets(health, unavailable)
         candidates = health.get("review_candidates") or []
@@ -1978,23 +1981,39 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
             first_fence = fence
         return False
 
-    item, reservation, election_health = _elect_review_candidate(
-        config, health, candidates, admissible)
-    if item is None:
-        if first_fence is not None:
+    while True:
+        item, reservation, election_health = _elect_review_candidate(
+            config, health, candidates, admissible)
+        if item is None:
+            if first_fence is not None:
+                return first_fence
+            return {
+                "action": "wait", "verdict": "ПУСТО",
+                "reason": "all current REVIEW targets are reserved by other replicas",
+            }
+        parallel_selected = any(_target_key(item) == _target_key(selected) for selected in parallel)
+        result = _dispatch_review(gh, config, item, reservation, election_health,
+                                  config_path=config_path, typed=routing_policy["enabled"],
+                                  parallel_selected=parallel_selected)
+        if result["action"] != "fallback" or "handoff" in result:
+            return result
+        if skipped_head and first_fence is None:
+            first_fence = {"action": "wait", "number": skipped_head["number"],
+                           "reason": "unbound REVIEW would re-elect an excluded queue head"}
+        if first_fence is None:
+            return result
+        # Only a confirmed, unbound third round may yield to independent
+        # content. Never bypass a reservation, recovery or integration gate.
+        if (not os.getenv("PP_POOL_CONFIG") or routing_policy["enabled"] or owner
+                or reservation is not None or parallel_selected or item.get("stage") != "review"
+                or config.get("review_completion_gate") != "target-v1"
+                or result != {"action": "fallback",
+                              "reason": "third review round requires human-escalation rules"}):
             return first_fence
-        return {
-            "action": "wait", "verdict": "ПУСТО",
-            "reason": "all current REVIEW targets are reserved by other replicas",
-        }
-    parallel_selected = any(_target_key(item) == _target_key(selected) for selected in parallel)
-    result = _dispatch_review(gh, config, item, reservation, election_health,
-                              config_path=config_path, typed=routing_policy["enabled"],
-                              parallel_selected=parallel_selected)
-    if first_fence and result["action"] == "fallback" and "handoff" not in result:
-        # A legacy full-skill fallback can pick the original, fenced queue head.
-        return first_fence
-    return result
+        candidates = candidates[candidates.index(item) + 1:]
+        if not candidates or candidates[0].get("stage") != "review":
+            return first_fence
+        health = _review_health_without_targets(election_health, {_target_key(item)})
 
 
 def _dispatch_review(gh, config, item, reservation, election_health, *,
