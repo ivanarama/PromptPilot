@@ -6,7 +6,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = 'ivanarama/onebase'
@@ -280,6 +280,33 @@ def recover(call, row, *, released_job=None):
     return 'submitted' if call(action,dict(row,pr=pr,revision=sha)) else 'assignment_changed'
 
 
+def confirmed_stamp(row, item, ev):
+    """On a one-second rollover, require independent evidence of the hold."""
+    if ev.get('created_at')==item['stamp']:
+        return True
+    n=row['number']
+    def epoch(value):
+        return datetime.strptime(value,'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
+    if (not ev.get('id') or ev.get('label',{}).get('name')!='hold'
+            or item['title']!=row['title'] or not ev.get('created_at')
+            or epoch(item['stamp'])-epoch(ev['created_at'])!=1
+            or not row['requested']<=epoch(ev['created_at'])<row['claim_by']):
+        return False
+    history=api(f'issues/{n}/timeline?per_page=100')
+    if not history or len(history)>=100 or history[-1].get('id')!=ev['id']:
+        return False
+    for prior in history[:-1]:
+        changed=max(prior.get('created_at') or '',prior.get('updated_at') or '')
+        if not changed or epoch(changed)>=row['requested']:
+            return False
+    query=('query{repository(owner:"ivanarama",name:"onebase"){issue(number:%d)'
+           '{number updatedAt lastEditedAt}}}' % n)
+    issue=gh('graphql','-f','query='+query)['data']['repository']['issue']
+    return (issue['number']==n and issue['updatedAt']==item['stamp']
+            and (issue['lastEditedAt'] or '')<=row['stamp']
+            and event(n)==ev and eligible(n,True)==item and time.time()<row['claim_by'])
+
+
 def handle(call, row, allowed):
     n, phase = row['number'],row['phase']
     now=int(time.time())
@@ -323,7 +350,7 @@ def handle(call, row, allowed):
         item=eligible(n,True)
         ev=event(n)
         if (not item or ev.get('event')!='labeled' or ev['actor']['login'].lower()!='ivanarama'
-                or ev['id']==prev.get('id') or ev['created_at']!=item['stamp']
+                or ev['id']==prev.get('id') or not confirmed_stamp(row,item,ev)
                 or not call('ready',dict(row,event=ev['id'],stamp_after=item['stamp']))):
             raise RuntimeError('verify hold')
     elif phase=='ready':

@@ -53,6 +53,47 @@ def test_delivery(setup):
     assert claim()['wait']=='unresolved'
 
 
+@pytest.mark.parametrize('case', ['one_second','two_seconds','other_event','edited','partial',
+                                  'changed_stamp','changed_event','different_title','old_hold'])
+def test_hold_confirmation_across_second_boundary(case,monkeypatch):
+    now=int(board.time.time())
+    def iso(delta):
+        return datetime.fromtimestamp(now+delta,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    row=dict(number=12,phase='requested',requested=now-30,claim_by=now+180,title='Bug',stamp=iso(-300))
+    stamp=iso(-1 if case=='two_seconds' else -2)
+    held=dict(number=12,stamp=stamp,title='Changed' if case=='different_title' else 'Bug')
+    ev=dict(id=20,event='labeled',label=dict(name='hold'),actor=dict(login='ivanarama'),created_at=iso(-3))
+    prior=dict(id=19,event='commented',created_at=iso(-300))
+    timeline=[prior,ev]
+    if case=='partial': timeline=[prior]*99+[ev]
+    if case=='other_event': timeline.insert(1,dict(id=18,created_at=iso(-4)))
+    if case=='old_hold': row['requested']=now-2
+    issue=dict(number=12,updatedAt=stamp,lastEditedAt=iso(-2) if case=='edited' else None)
+    if case=='changed_stamp': issue['updatedAt']=iso(-1)
+    def github(url,*args):
+        if url=='graphql': return dict(data=dict(repository=dict(issue=issue)))
+        if url=='user': return dict(login='ivanarama')
+        return dict(fork=True,parent=dict(full_name=board.REPO),owner=dict(login='one'))
+    events=iter([{},ev,dict(ev,id=21) if case=='changed_event' else ev])
+    monkeypatch.setattr(board,'event',lambda n:next(events))
+    monkeypatch.setattr(board,'eligible',lambda n,held_flag=False: held if held_flag else row)
+    monkeypatch.setattr(board,'gh',github)
+    monkeypatch.setattr(board,'api',lambda path,*args:timeline if 'timeline' in path else None)
+    ready=[]
+    def call(action,data):
+        if action=='prepare': return 'one'
+        assert action=='ready'
+        ready.append((data['event'],data['stamp_after']))
+        return True
+    if case=='one_second':
+        board.handle(call,row,True)
+        assert ready==[(20,stamp)]
+    else:
+        with pytest.raises(RuntimeError,match='verify hold'):
+            board.handle(call,row,True)
+        assert not ready
+
+
 @pytest.fixture
 def stopped(setup, monkeypatch):
     team,call,claim,_=setup
