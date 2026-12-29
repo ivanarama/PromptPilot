@@ -348,6 +348,35 @@ def test_handoff_is_bounded_and_primary_gets_wake(hub, monkeypatch):
     assert "ticket" in call(0, "claim", **offer())
 
 
+@pytest.mark.parametrize("status,result,alternate", [
+    ("completed","НЕ СМОГ",True), ("failed","Истекло время выполнения",True),
+    ("completed","ГОТОВО",False), ("completed","НУЖЕН ЧЕЛОВЕК",False)])
+def test_failed_integration_switches_primary_only(hub, monkeypatch, status, result, alternate):
+    server, _, call = hub
+    enable_dispatch(server, {"review": ["first","second","third"]})
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    for i,name in enumerate(("first","second","third")):
+        call(None, "assign", node=name, stages=["review"])
+        call(i, "hello", available=["review"])
+    call(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    params = dict(offer("review"), signed_review=True)
+    ticket=call(0,"claim",**params)["ticket"]
+    assert call(0,"bind",ticket=ticket,integration=True,number=42,revision="a"*40)["ok"]
+    call(0,"finish",ticket=ticket,status=status,result=result)
+    assert call(2,"check",**params)["wait"]=="preferred worker available"
+    assert call(int(alternate),"check",**params)["ok"]
+    assert "wait" in call(int(not alternate),"check",**params)
+    if alternate:
+        call(None,"node-pause",node="second",paused=True)
+        assert call(0,"check",**params)["ok"]
+        call(None,"node-pause",node="second",paused=False)
+        now += 3601
+        for i in (0,1):
+            call(i,"hello",available=["review"])
+        assert call(0,"check",**params)["ok"]
+
+
 def test_explicit_pause_falls_back_immediately(hub):
     server, _, call = hub
     enable_dispatch(server, {"fix": ["second", "first"]})

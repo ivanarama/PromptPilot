@@ -36,6 +36,15 @@ def load(path, stages):
 def handoff(db, repo, stage, name, rule, now, ttl, in_hours):
     """Prefer idle nodes for one heartbeat window. Never extend a failed handoff."""
     order = rule["order"].get(stage, [])
+    if stage == "review" and len(order) >= 2:
+        # A failed integration on the preferred host must not monopolize all
+        # subsequent elections. Keep the desktop behind both primary hosts.
+        last = db.execute("""SELECT r.node,r.status,r.result,r.finished,b.run FROM runs r
+            LEFT JOIN bound_integration b ON b.run=r.id WHERE r.repo=? AND r.stage='review'
+            AND r.number IS NOT NULL ORDER BY r.id DESC LIMIT 1""", (repo,)).fetchone()
+        if (last and last[4] and last[0] == order[0] and last[3] and 0 <= now-last[3] < 3600
+                and (last[1] == "failed" or (last[1] == "completed" and last[2] == "НЕ СМОГ"))):
+            order = [order[1], order[0], *order[2:]]
     if not order or name == order[0]:
         return
     prior = db.execute("SELECT started FROM dispatch_wait WHERE repo=? AND stage=?", (repo, stage)).fetchone()
@@ -121,7 +130,9 @@ def select(db, node, stage, now, peers, excluded, mirror, adaptive, requested):
     if (peers and stage == "review" and last and not last["number"]
             and result.startswith("Координатор не подтвердил запуск")
             and any(p["started"] <= last["started"] for p in peers)
-            and now-last["finished"] < 1200 and (mirror or {}).get("last_event", 0) <= last["finished"]):
+            and now-last["finished"] < 1200
+            and ((mirror or {}).get("last_event", 0) <= last["finished"]
+                 or any(p["stage"] == "review" and p["started"] <= last["started"] for p in peers))):
         return "review needs sole ownership", denied
     if not fresh(mirror, now):
         return None, denied

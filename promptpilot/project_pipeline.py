@@ -3191,6 +3191,10 @@ def run(argv=None) -> int:
     complete_lease.add_argument("--lease-file")
     complete_parser.add_argument("--report")
     args = parser.parse_args(argv)
+    # Windows PowerShell pipes each stdout line to ConvertFrom-Json separately.
+    # Keep gate replies (including admission and ownership errors) in one record.
+    gate_output = args.command in ("gate-fallback", "gate-fix-owner")
+    formatting = dict(ensure_ascii=gate_output, indent=None if gate_output else 2)
     if args.command == "budget-status":
         return pipeline_budget_status.execute(args)
     if args.command == "merge-checkpoint":
@@ -3318,11 +3322,11 @@ def run(argv=None) -> int:
                         not isinstance(lease.get("intent"), dict)):
                     raise PipelineError("lease belongs to another stage or repository")
                 value = recover_merge_cleanup(gh, config, lease["intent"])
-        print(json.dumps(value, ensure_ascii=False, indent=2))
+        print(json.dumps(value, **formatting))
         return 0
     except (PipelineError, OSError, ValueError, json.JSONDecodeError) as exc:
         error = str(exc)
-        print(json.dumps({"action": "error", "error": error}, ensure_ascii=False, indent=2))
+        print(json.dumps({"action": "error", "error": error}, **formatting))
         # Keep stdout machine-readable, but do not let a shell assignment hide
         # the only copy of the diagnostic when it branches on the exit code.
         print(f"pipelinectl {args.command}: {error}", file=sys.stderr)

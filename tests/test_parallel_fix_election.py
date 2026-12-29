@@ -209,6 +209,8 @@ def _cli(monkeypatch, capsys, tmp_path, *args):
     }), encoding="utf-8")
     code = pipelinectl.run(["--config", str(config), *args])
     output = capsys.readouterr()
+    if args[0] in ("gate-fallback", "gate-fix-owner"):
+        assert len(output.out.splitlines()) == 1 and output.out.isascii()
     return code, json.loads(output.out)
 
 
