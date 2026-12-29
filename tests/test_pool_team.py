@@ -370,8 +370,9 @@ def test_public_requests_are_scoped_and_independent(tmp_path, monkeypatch):
             with urlopen(base + "/join/project") as page:
                 assert b"--connect https://worker.example.com/join/example/project" in page.read()
             assert not b.call("status", {})["members"]
-            with pytest.raises(HTTPError):
+            with pytest.raises(HTTPError) as denied:
                 urlopen(base + "/join/other")
+            denied.value.close()
 
             def approve(_):
                 m = b.call("status", {})["members"][0]
@@ -380,6 +381,7 @@ def test_public_requests_are_scoped_and_independent(tmp_path, monkeypatch):
                 with pytest.raises(HTTPError) as exc:
                     worker.call(cfg, "claim", stages=["review"])
                 assert exc.value.code == 403
+                assert exc.value.closed
                 b.call("approve", dict(id=m["id"], fingerprint=m["fingerprint"]))
 
             monkeypatch.setattr(worker.time, "sleep", approve)

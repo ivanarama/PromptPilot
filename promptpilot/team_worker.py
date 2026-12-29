@@ -30,8 +30,14 @@ def call(config, action, **fields):
     digest(config["token"])
     req = Request(base + "/team/v1/" + action, json.dumps(fields, ensure_ascii=False).encode(),
                   headers={"Content-Type": "application/json", "Authorization": "Bearer " + config["token"]})
-    with build_opener(NoRedirect).open(req, timeout=20) as result:
-        return json.loads(result.read(131072))
+    try:
+        with build_opener(NoRedirect).open(req, timeout=20) as result:
+            return json.loads(result.read(131072))
+    except HTTPError as exc:
+        # open() raises before entering the response context. Callers use
+        # status and headers only, so release the socket even on denied claims.
+        exc.close()
+        raise
 
 
 _progress = threading.local()

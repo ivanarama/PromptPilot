@@ -28,7 +28,8 @@ def test_local_access_and_no_automatic_runs(panel):
             for key, origin in [("bad",base),("test-key","https://bad.example")]:
                 with pytest.raises(HTTPError) as exc:
                     urlopen(Request(base+"/start", b'{"count":1}', {"Origin":origin,"X-Panel":key}))
-                assert exc.value.code == 403
+                with exc.value as response:
+                    assert response.code == 403
             with urlopen(Request(base+"/status", b"{}", {"Origin":base,"X-Panel":"test-key"})) as r:
                 body = r.read()
                 assert b"test-secret" not in body
