@@ -54,6 +54,58 @@ def test_event_cache(gateway, monkeypatch):
     assert meter.observer_delay(None, dict(repo=g.repo, expires=0, captured=now-100), now) == 500
 
 
+@pytest.mark.parametrize("code", [502, 503, 504])
+def test_transient_snapshot_retry_preserves_query_and_generation(gateway, monkeypatch, code):
+    monkeypatch.setattr(gateway, "access", lambda: "read-only")
+    gateway.cache["delivery"] = {"at": int(time.time())}
+    queries = []
+    def api(path, token, body=None, **kwargs):
+        if path != "graphql":
+            return [], {}
+        queries.append(body)
+        if len(queries) == 1:
+            raise gw.error.HTTPError(path, code, "temporary", {}, None)
+        prs = dict(nodes=[], pageInfo=dict(hasNextPage=False))
+        return dict(data=dict(repository=dict(pullRequests=prs))), {}
+    monkeypatch.setattr(gw, "api", api)
+    monkeypatch.setattr(gw.time, "sleep", lambda _: send(gateway))
+    gateway.sync()
+    assert len(queries) == 2 and queries[0] == queries[1]
+    assert gateway.cache["requests"] == 3
+    assert gateway.cache["generation"] > gateway.cache["scanned"]
+    assert gateway.cache["changed"] == [7]
+
+
+@pytest.mark.parametrize("code,headers", [
+    (503, {"Retry-After": "20"}), (502, {"X-RateLimit-Remaining": "0"}),
+    (403, {}), (429, {}), (401, {}),
+])
+def test_snapshot_does_not_retry_throttling_or_auth(gateway, monkeypatch, code, headers):
+    calls = []
+    def api(path, *args, **kwargs):
+        calls.append(path)
+        raise gw.error.HTTPError(path, code, "defer", headers, None)
+    monkeypatch.setattr(gw, "api", api)
+    with pytest.raises(gw.error.HTTPError):
+        gateway.sync()
+    assert len(calls) == 1 and not gateway.cache["captured"]
+
+
+def test_only_one_extra_read_across_all_pages(gateway, monkeypatch):
+    calls = []
+    def api(path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) == 2:
+            return [], {}
+        raise gw.error.HTTPError(path, 504, "timeout", {}, None)
+    monkeypatch.setattr(gw, "api", api)
+    monkeypatch.setattr(gw.time, "sleep", lambda _: None)
+    with pytest.raises(gw.error.HTTPError):
+        gateway.sync()
+    assert len(calls) == 3 and calls[0] == calls[1] != calls[2]
+    assert not gateway.cache["captured"]
+
+
 def test_registration_once(gateway, monkeypatch):
     g = gateway
     gw.dump(g.root/"registration.json", dict(nonce="nonce", state="state", until=time.time()+100))
