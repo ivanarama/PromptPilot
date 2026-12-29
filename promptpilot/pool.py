@@ -530,6 +530,20 @@ class Coordinator:
                 return {"ok": True}
             if action == "bind":
                 require(run["phase"] == "selecting" and run["exact"])
+                if run["stage"] == "merge":
+                    # A parallel MERGE is a single direct completion. The worker
+                    # must independently elect the very same target before writing.
+                    if (data.get("direct_merge") is not True or data.get("exclusive") or data.get("integration")
+                            or type(data.get("number")) is not int or data["number"] != run["number"]
+                            or data.get("revision") != run["revision"] or run["seen"] < now-STALE
+                            or [run["number"],run["revision"]] not in pool_flow.candidates(
+                                pool_meter.cache(now,run["repo"]),now)):
+                        return {"ok": False}
+                    if not db.execute("SELECT 1 FROM queue WHERE repo=? AND stage='merge' AND enabled",
+                                      (run["repo"],)).fetchone() or self.node_paused(db,name):
+                        return {"ok": False}
+                    db.execute("UPDATE runs SET phase='running',exact=0,seen=? WHERE id=?", (now,rid))
+                    return {"ok": True}
                 if data.get("exclusive") is True:
                     require(run["stage"] == "review")
                     if db.execute("SELECT 1 FROM runs WHERE repo=? AND id<>? AND finished IS NULL",
@@ -539,9 +553,18 @@ class Coordinator:
                     return {"ok": True}
                 if data.get("integration") is True:
                     require(run["stage"] == "review")
-                    if db.execute("""SELECT 1 FROM runs WHERE repo=? AND id<>? AND finished IS NULL
-                                     AND stage<>'fix'""", (run["repo"], rid)).fetchone():
-                        return {"ok": False}
+                    other = db.execute("""SELECT * FROM runs WHERE repo=? AND id<>? AND finished IS NULL
+                                     AND stage<>'fix'""", (run["repo"], rid)).fetchall()
+                    if other:
+                        # Only a signed content review on the checker's explicit allowlist
+                        # can coexist with one integration owner. No fallback or recovery.
+                        peer = other[0]
+                        if (len(other)!=1 or not self.routing.get(run["repo"],{}).get("adaptive")
+                                or not peer["exact"] or peer["stage"]!="review" or peer["phase"]!="running"
+                                or not peer["number"] or peer["number"]==data["number"] or peer["seen"]<now-STALE
+                                or data.get("parallel_content") != [[peer["number"],peer["revision"]]]
+                                or db.execute("SELECT 1 FROM bound_integration WHERE run=?", (peer["id"],)).fetchone()):
+                            return {"ok": False}
                     db.execute("INSERT INTO bound_integration VALUES(?)", (rid,))
                 number, revision = data["number"], data["revision"]
                 require(type(number) is int and 0 < number < 2**63 and
@@ -913,8 +936,22 @@ class Coordinator:
                     (stage == "fix" or peers or now-waiting["queued"] >= STALE) and
                     (not peers or waiting["queued"] <= peers[0]["started"])):
                 return {"wait": "queued MERGE has priority"}
+        direct = None
+        if (peers and stage == "merge" and rule and rule["adaptive"] and not integration
+                and data.get("direct_merge") is True and len(peers) == 1
+                and peers[0]["stage"] == "review" and queue["due"] <= now):
+            snapshot = pool_meter.cache(now, repo)
+            peer = peers[0]
+            review = pool_routing.target(snapshot, repo, peer["number"], now)
+            choices = pool_flow.candidates(snapshot, now)
+            if (review.get("pr") and review.get("draft") is False and not review.get("labels")
+                    and review.get("head") == peer["revision"] and not snapshot.get("changed")
+                    and len(choices) == 1 and choices[0][0] != peer["number"]
+                    and not db.execute("SELECT 1 FROM fix_recovery WHERE repo=?", (repo,)).fetchone()):
+                direct = choices[0]
+                exact = True
         if peers:
-            # A whole-stage skill can touch any item. Only bound FIX and signed REVIEW work may overlap.
+            # Whole-stage skills remain exclusive. Direct MERGE additionally binds before completion.
             if (not exact or len(peers) >= (rule["max_parallel"] if rule else 2)
                     or any(not r["exact"] or not r["number"] or r["phase"] != "running"
                                                     or r["seen"] < now - STALE for r in peers)):
@@ -1019,6 +1056,8 @@ class Coordinator:
                     "selecting" if exact else "running", json.dumps(cost), exact))
         db.execute("DELETE FROM budget_wait WHERE name=?", (node["name"],))
         rid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        if direct:
+            db.execute("UPDATE runs SET number=?,revision=? WHERE id=?", (*direct,rid))
         if rule:
             if rule["adaptive"] and stage in ("fix", "plan") and not recovery:
                 key = pool_routing.intake_key(mirror, repo, now, set(cooldowns) | {p["number"] for p in peers})
@@ -1056,6 +1095,8 @@ class Coordinator:
                 db.execute("INSERT OR REPLACE INTO idle_notice VALUES(?,?,?,?)",
                            (repo, stage, digest(json.dumps(sorted(items))), now))
         reply = {"ticket": token, "excluded": sorted(excluded), "exact": exact}
+        if direct:
+            reply["direct_merge"] = direct
         if data.get("confirm_start") is True:
             db.execute("INSERT INTO pending_start VALUES(?,?)", (rid, now+STALE))
             reply["confirm_start"] = True

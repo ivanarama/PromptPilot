@@ -4273,6 +4273,19 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             }
 
         preflight_action = preflight["action"].lower()
+        if stage == "merge":
+            from .pool_worker import bind_direct_merge
+            if not bind_direct_merge(preflight):
+                if (preflight_action=="wait" and preflight.get("reason")==
+                        "single-flight owner is waiting for integration REVIEW"):
+                    return {"action":"complete_empty", "mode":"tool", "verdict":"ПУСТО",
+                            "reason":preflight["reason"], "preflight":preflight,
+                            "profile_id":profile_id, "queue_id":queue["id"]}
+                return {"action":"defer", "mode":"tool", "defer_for":"5m",
+                        "reason":"Parallel MERGE requires exclusive access ("+
+                                 (preflight_action if preflight_action in ("wait","empty","fallback","cleanup","error")
+                                  else "unconfirmed target")+")",
+                        "profile_id":profile_id, "queue_id":queue["id"]}
         if progress_releases:
             try:
                 lease = _validate_targeted_handoff(preflight, stage)

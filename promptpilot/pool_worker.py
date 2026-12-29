@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -259,6 +260,43 @@ def configure_scratch(config):
         pass
     os.environ.update(TEMP=directory, TMP=directory, TMPDIR=directory)
     tempfile.tempdir = directory
+
+
+def review_scratch(attempt, env):
+    """Keep high-write test data private to this audit. Leave the main scratch as fallback."""
+    if not getattr(attempt, "review_expires", None):
+        return
+    directory = attempt.client.config.get("review_scratch_dir")
+    if not directory or getattr(attempt, "scratch", None):
+        return
+    import tempfile
+    root = Path(directory)
+    try:
+        if (not root.is_absolute() or not root.is_dir() or root.resolve(strict=True) != root
+                or root.parent == root or shutil.disk_usage(root).free < 7*1024**3):
+            return
+        path = Path(tempfile.mkdtemp(prefix="pp-review-",dir=root))
+        attempt.scratch = (root,path,path.stat().st_ino)
+        env.update(TEMP=str(path), TMP=str(path), TMPDIR=str(path), GOTMPDIR=str(path))
+    except (OSError,RuntimeError):
+        print("Review SSD scratch unavailable, using the worker temp directory",flush=True)
+
+
+def cleanup_review_scratch(attempt):
+    scratch = getattr(attempt, "scratch", None)
+    if not scratch:
+        return
+    root,path,identity = scratch
+    try:
+        # Delete only the private directory created for this attempt. Refuse
+        # replacements, junctions, or a changed root after provider shutdown.
+        if (root.is_absolute() and root.parent != root and path.parent == root and path.name.startswith("pp-review-")
+                and path.resolve(strict=True) == path and root.resolve(strict=True) == root
+                and identity and path.stat().st_ino == identity and not path.is_symlink()):
+            shutil.rmtree(path)
+            attempt.scratch = None
+    except (OSError,RuntimeError):
+        print("Review temp cleanup deferred",flush=True)
 
 
 def sample_idle(client, login, requested):
@@ -526,6 +564,8 @@ def acquire(task):
     review = stage == "review" and client.config.get("signed_review") is True and review_tool(queue)
     if review:
         params["signed_review"] = True
+    if client.config.get("parallel_merge") is True and direct_merge_tool(queue):
+        params["direct_merge"] = True
     if client.config.get("adaptive_budget") is True:
         params["filters"] = queue.get("queries", [])
     check = client.call("check", **params)
@@ -558,7 +598,8 @@ def acquire(task):
                         model=f"{task.model or task.provider} {task.effort or ''}".strip())
     if "ticket" not in reply:
         return None, reply.get("wait", "not admitted")
-    if reply["exact"] and not (fix or review) or (fix and not reply["exact"]):
+    direct = stage == "merge" and params.get("direct_merge") and reply.get("direct_merge")
+    if reply["exact"] and not (fix or review or direct) or (fix and not reply["exact"]):
         raise RuntimeError("Unexpected pool assignment")
     if reply.get("confirm_start") is True:
         try:
@@ -583,6 +624,7 @@ class Attempt:
         self.sharing = stage == "merge" and client.config.get("merge_watch") is True
         self.merge_hint = reply.get("merge_hint") if self.sharing else None
         self.review = stage == "review" and reply.get("exact") is True
+        self.direct_merge = reply.get("direct_merge") if stage == "merge" and reply.get("exact") else None
         self.excluded = reply["excluded"]
         self.allowed = None
         self.login = None
@@ -607,6 +649,9 @@ class Attempt:
                 delay = 30
 
     def confirm(self, task, route):
+        if getattr(self, "direct_merge", None):
+            # No agent, re-election or fallback may share an ordinary review.
+            return False
         if route.get("queue_id") != self.stage:
             return False
         if self.review:
@@ -626,8 +671,10 @@ class Attempt:
                         or lease["repository"].lower() != self.client.config["repository"]
                         or target["number"] in self.excluded):
                     return False
+                peers = [p for p in lease.get("parallel_content", []) if p[0] in self.excluded]
+                extra = {"parallel_content":peers} if peers and not recovery else {}
                 return self.client.call("bind", ticket=self.ticket, number=target["number"],
-                                        revision=target["head"], integration=True)["ok"]
+                                        revision=target["head"], integration=True, **extra)["ok"]
             if preflight.get("action") != "audit":
                 # Escalation and integration skills may re-elect. Require sole ownership.
                 return self.client.call("bind", ticket=self.ticket, exclusive=True)["ok"]
@@ -641,7 +688,10 @@ class Attempt:
                     or number in self.excluded or number != lease.get("number")
                     or not head or head != lease.get("head") or lease.get("expires_at", 0) <= time.time()):
                 return False
-            return self.client.call("bind", ticket=self.ticket, number=number, revision=head)["ok"]
+            confirmed = self.client.call("bind", ticket=self.ticket, number=number, revision=head)["ok"]
+            if confirmed:
+                self.review_expires = lease["expires_at"]
+            return confirmed
         if not self.fix:
             return self.client.call("beat", ticket=self.ticket, attempt=self.attempt_id)["ok"]
         reservation = route.get("pipeline_target_reservation") or {}
@@ -665,6 +715,7 @@ class Attempt:
         current.reset(self.context)
         if not stopped:
             return
+        cleanup_review_scratch(self)
         from . import db
         latest = db.get_task(task.id)
         if latest is not None and latest.status.value != "running":
@@ -764,6 +815,44 @@ def adaptive_policy(policy, queue, route):
         return policy
 
 
+def direct_merge_tool(queue):
+    execution = queue.get("execution") or {}
+    cmd = execution.get("command") or []
+    return (queue.get("id") == "merge" and execution.get("stage") == "merge"
+            and execution.get("mode") in ("auto","tool") and execution.get("direct_complete") is True
+            and not execution.get("review_routing_protocol")
+            and cmd[1:4] == ["-m","promptpilot.project_pipeline","--config"]
+            and cmd[5:] == ["next","merge"])
+
+
+def bind_direct_merge(preflight):
+    attempt = current.get()
+    if not getattr(attempt, "direct_merge", None):
+        return True
+    from .project_pipeline import decode_lease
+    try:
+        token = preflight["lease"]
+        if preflight.get("action") != "merge" or "." in token:
+            return False
+        lease = decode_lease(token)
+        required = {"version","stage","repository","number","head","snapshot","proof"}
+        owner = {"owner_stage","ready_owner"} if lease.get("ready_owner") is True else set()
+        number, head = attempt.direct_merge
+        target = preflight["target"]
+        if (set(lease) != required | owner or lease["version"] != 1 or lease["stage"] != "merge"
+                or lease["repository"] != attempt.client.config["repository"]
+                or type(number) is not int or number in attempt.excluded
+                or (lease["number"],lease["head"]) != (number,head)
+                or (target["number"],target["head"]) != (number,head)
+                or lease["proof"].get("outcome") != "reviewed"
+                or (owner and lease["owner_stage"] not in ("integration-merge-ready","legacy-integration-merge-ready"))):
+            return False
+        return attempt.client.call("bind",ticket=attempt.ticket,number=number,revision=head,
+                                   direct_merge=True).get("ok") is True
+    except Exception:
+        return False
+
+
 def review_tool(queue):
     execution = queue.get("execution") or {}
     command = execution.get("command") or []
@@ -775,6 +864,11 @@ def review_tool(queue):
 
 def exact_election(task, queue):
     attempt = current.get()
+    if getattr(attempt, "direct_merge", None):
+        if not direct_merge_tool(queue):
+            raise RuntimeError("pool MERGE changed during admission")
+        # Preserve the canonical order. A different winner must wait for exclusivity.
+        return None
     if getattr(attempt, "review", False):
         if queue["id"] != "review" or not review_tool(queue):
             raise RuntimeError("pool REVIEW changed during admission")

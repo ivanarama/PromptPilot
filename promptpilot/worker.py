@@ -1086,6 +1086,25 @@ def _effective_timeout(task):
     return None if TASK_TIMEOUT == 0 else TASK_TIMEOUT
 
 
+def _review_time_hint(task, expires, now):
+    """Reserve time for publication within both the provider timeout and the signed lease."""
+    if not expires:
+        return ""
+    timeout = _effective_timeout(task)
+    seconds = max(0, int(min(expires-now, timeout or expires-now)))
+    reserve = min(600, max(60, seconds//6))
+    stop = datetime.fromtimestamp(now+max(0,seconds-reserve),timezone.utc)
+    return (
+        f"\n\nПланирование REVIEW. Завершите тесты к {stop:%Y-%m-%d %H:%M:%S} UTC, "
+        "чтобы оставить время на отчёт и проверку полномочий. Перед каждым долгим запуском "
+        "сверьте текущее время UTC. Ограничьте время команды оставшимся до этого срока "
+        "интервалом. Начинайте с воспроизведения и целевых проверок. Используйте штатные "
+        "TEMP и TMP этого запуска. Не повторяйте полный набор без новых оснований. "
+        "Все обязательные проверки проекта сохраняются. При нехватке времени зафиксируйте "
+        "выполненные проверки и причину остановки согласно процедуре. "
+        "Неполные проверки не дают права на одобрение.")
+
+
 def _recur_after_run(task, *, fix_cooldown_until=None):
     """Продлить расписание после завершившегося прогона — успешного или нет.
 
@@ -1742,6 +1761,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             from .review_routing_worker import execute as execute_technical_fix
             return execute_technical_fix(task,route)
         agent_prompt = route["prompt"]
+        if os.environ.get("PP_POOL_CONFIG"):
+            agent_prompt += _review_time_hint(task, getattr(attempt, "review_expires", None), time.time())
         if readiness and readiness["prompt_constraint"]:
             agent_prompt += "\n\n" + readiness["prompt_constraint"]
         prepared_review = route.get("prepared_review")
@@ -1972,6 +1993,9 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     env.pop("PP_PROVIDER_OWNERSHIP_KIND", None)
     env.pop("PP_PIPELINE_TARGET_TOKEN", None)
     apply_task_markers(env, task)
+    if os.environ.get("PP_POOL_CONFIG"):
+        from .pool_worker import current, review_scratch
+        review_scratch(current.get(), env)
     if pipeline_replicas is not None:
         env["PP_PIPELINE_REPLICAS"] = pipeline_replicas
         env["PP_TASK_STARTED_AT"] = pipeline_task_started_at

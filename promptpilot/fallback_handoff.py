@@ -288,6 +288,15 @@ def create(config: dict, health: dict, stage: str, target: dict, reason: str,
              "expires_at": issued + TTL}
     if recovery is not None:
         lease["review_recovery"] = recovery
+    if (stage == "review" and target["stage"] in INTEGRATION_REVIEW_STAGES
+            and recovery is None and config.get("parallel_content_review") is True
+            and config.get("review_completion_gate") == "target-v1"
+            and config.get("fallback_handoff") == "target-v1"
+            and health.get("parallel_review_candidates")):
+        # health_gate validated these exact, independent content targets and depths.
+        # This is only a compatibility proof for the scheduler, never a new target.
+        lease["parallel_content"] = [[p["number"],p["head"]]
+                                     for p in health["parallel_review_candidates"][:32]]
     if config.get("sync_base_before_health", False):
         # Sign the election checkout, not the agent's later audit worktree.
         # This is execution context only: fresh health and every gate still run.

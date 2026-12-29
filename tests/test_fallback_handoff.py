@@ -43,6 +43,21 @@ def config(monkeypatch, tmp_path):
             "fallback_handoff": "target-v1", "review_completion_gate": "target-v1"}
 
 
+def test_parallel_content_pairs_are_bound_to_signed_owner(config):
+    value=health()
+    content=dict(number=43,head="c"*40,stage="review",review_depth=0)
+    value.update(parallel_review_candidates=[content],content_review_candidates=[content])
+    def issue():
+        item=handoff.create(config,value,"review",value["integration_owner"],"integration")
+        return handoff.validate(item,"review")
+    assert "parallel_content" not in issue()
+    config["parallel_content_review"]=True
+    assert issue()["parallel_content"]==[[43,"c"*40]]
+    value["parallel_review_candidates"]=[dict(content,head="d"*40)]
+    with pytest.raises(pp.PipelineError):
+        issue()
+
+
 def health(target_stage="integration-review"):
     target = {"number": 42, "head": HEAD, "stage": target_stage, "review_depth": 2}
     if target_stage == handoff.PRE_REVIEW_VALIDATION_STAGE:
