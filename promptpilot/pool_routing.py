@@ -37,14 +37,18 @@ def handoff(db, repo, stage, name, rule, now, ttl, in_hours):
     """Prefer idle nodes for one heartbeat window. Never extend a failed handoff."""
     order = rule["order"].get(stage, [])
     if stage == "review" and len(order) >= 2:
-        # A failed integration on the preferred host must not monopolize all
-        # subsequent elections. Keep the desktop behind both primary hosts.
+        # Only a finished, bound REVIEW can affect the next election. For a
+        # normal review, require the worker's explicit execution timeout.
         last = db.execute("""SELECT r.node,r.status,r.result,r.finished,b.run FROM runs r
             LEFT JOIN bound_integration b ON b.run=r.id WHERE r.repo=? AND r.stage='review'
             AND r.number IS NOT NULL ORDER BY r.id DESC LIMIT 1""", (repo,)).fetchone()
-        if (last and last[4] and last[0] == order[0] and last[3] and 0 <= now-last[3] < 3600
-                and (last[1] == "failed" or (last[1] == "completed" and last[2] == "НЕ СМОГ"))):
-            order = [order[1], order[0], *order[2:]]
+        if last and last[0] == order[0] and last[3] and 0 <= now-last[3] < 3600:
+            _, status, result, _, integration = last
+            timeout = status == "failed" and result == "Истекло время выполнения"
+            failed_integration = integration and (
+                status == "failed" or (status == "completed" and result == "НЕ СМОГ"))
+            if timeout or failed_integration:
+                order = [order[1], order[0], *order[2:]]
     if not order or name == order[0]:
         return
     prior = db.execute("SELECT started FROM dispatch_wait WHERE repo=? AND stage=?", (repo, stage)).fetchone()
