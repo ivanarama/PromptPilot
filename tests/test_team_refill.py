@@ -53,6 +53,33 @@ def test_review_reserve_and_waits(tmp_path, monkeypatch):
         assert db.execute('select count(*) from jobs').fetchone()[0]==1
 
 
+def test_coordinator_reviews_paginate_and_avoid_occupied_pr(tmp_path):
+    import json
+    b=pool_team.Team(tmp_path/"db")
+    repo=mod.REPO
+    b.call("feed",dict(repo=repo,stage="review",enabled=True))
+    src=tmp_path/"catalog.db"
+    with sqlite3.connect(src) as db:
+        db.execute("create table catalog(repo,captured,entries)")
+        db.execute("create table runs(repo,number,finished)")
+        db.execute("insert into catalog values(?,?,?)",(repo,int(mod.time.time()),json.dumps({"review":[2,3,4]})))
+        db.execute("insert into runs values(?,3,null)",(repo,))
+    calls=[]
+    def github(path):
+        calls.append(path)
+        if path.endswith("page=1"):
+            return [dict(number=n) for n in range(100,200)]
+        row=dict(number=2,state='open',draft=False,labels=[],user=dict(login="ivanarama"),
+                 base=dict(ref='main',repo=dict(full_name=repo,private=False)),
+                 head=dict(repo=dict(full_name=repo)))
+        return [row,dict(row,number=3),dict(row,number=4,draft=True)]
+    with sqlite3.connect(b.path,uri=True) as db:
+        assert mod.coordinator_reviews(db,github,src)==[2]
+        assert len(calls)==2
+        assert not mod.review_buffer(db)
+        assert db.execute("select number from jobs").fetchall()==[(2,)]
+
+
 def test_managed_triage(tmp_path):
     b=pool_team.Team(tmp_path/"db")
     repo=mod.REPO

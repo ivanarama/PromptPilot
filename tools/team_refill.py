@@ -88,7 +88,7 @@ def has_source(item, comments):
     return any(re.search(r"\b(?:internal|cmd)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.(?:go|js):[1-9]\d{0,5}\b", t) for t in texts)
 
 
-def review_buffer(db, checked=None):
+def review_buffer(db, checked=None, *, coordinator=False):
     """A catalog nominates PRs. Only a fresh public GitHub read renews an offer."""
     repo = 'ivanarama/onebase'
     now = int(time.time())
@@ -96,13 +96,24 @@ def review_buffer(db, checked=None):
         db.execute("BEGIN IMMEDIATE")
         if not db.execute("SELECT 1 FROM feeds WHERE repo=? AND stage='review'", (repo,)).fetchone():
             return []
+        if coordinator:
+            # The timer attaches the coordinator's catalog read-only.
+            occupied = {r[0] for r in db.execute(
+                "SELECT number FROM pool.runs WHERE repo=? AND finished IS NULL", (repo,))}
+        else:
+            occupied = set()
+            if (checked is None and db.execute("""SELECT 1 FROM sqlite_master
+                    WHERE type='table' AND name='team_review_service'""").fetchone()
+                    and db.execute("SELECT 1 FROM team_review_service WHERE repo=? AND seen BETWEEN ? AND ?",
+                                   (repo,now-360,now)).fetchone()):
+                return []
         row = db.execute("SELECT captured,entries FROM catalog WHERE repo=?", (repo,)).fetchone()
         if not row or not now-21600 < row[0] <= now:
             return []
         candidates = json.loads(row[1]).get('review') or []
         result = []
         for n in candidates:
-            if type(n) is not int or not 0 < n < 10**9:
+            if type(n) is not int or not 0 < n < 10**9 or n in occupied:
                 continue
             if db.execute("""SELECT 1 FROM team_exclusions WHERE repo=? AND number=?
                 UNION ALL SELECT 1 FROM jobs WHERE repo=? AND number=? AND state!='cancelled'
@@ -131,17 +142,42 @@ def renew_reviews(host, github):
         return json.loads(subprocess.check_output(
             ["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8",host,"python3 -B -"],
             input=code.encode(),timeout=20,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)))
-    wanted = send()
+    return offer_reviews(send,github)
+
+
+def offer_reviews(send, github):
+    wanted = set(send())
     if not wanted:
         return []
     stamp = int(time.time())
-    pulls = github("repos/"+REPO+"/pulls?state=open&per_page=100")
+    pulls = []
+    for page in range(1, 6):
+        rows = github("repos/"+REPO+"/pulls?state=open&per_page=100&page="+str(page))
+        pulls.extend(rows)
+        if len(rows)<100 or wanted <= {p['number'] for p in pulls}:
+            break
+    if len({p['number'] for p in pulls}) != len(pulls):
+        return []
     verified = [p['number'] for p in pulls if p['number'] in wanted and p['state']=='open'
                 and p['draft'] is False and p['base']['ref']=='main'
                 and p['base']['repo']['full_name']==REPO and p['base']['repo']['private'] is False
                 and p['head']['repo'] and p['head']['repo']['full_name']==REPO
                 and p['user']['login']==REPO.split('/')[0] and p['labels']==[]]
     return send((stamp,verified)) if verified else []
+
+
+def coordinator_reviews(db, github, pool_path):
+    db.execute("ATTACH DATABASE ? AS pool", (pool_path.resolve().as_uri()+"?mode=ro",))
+    try:
+        def send(checked=None):
+            return review_buffer(db,checked,coordinator=True)
+        result=offer_reviews(send,github)
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS team_review_service(repo TEXT PRIMARY KEY,seen INTEGER)")
+            db.execute("INSERT OR REPLACE INTO team_review_service VALUES(?,?)",(REPO,int(time.time())))
+        return result
+    finally:
+        db.execute("DETACH DATABASE pool")
 
 
 def refill(host, github):

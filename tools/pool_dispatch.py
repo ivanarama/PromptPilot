@@ -108,6 +108,10 @@ def main():
             else:
                 import team_refill
             try:
+                report['reviews']=team_refill.coordinator_reviews(db,read,ROOT/'pool.sqlite')
+            except Exception as exc:
+                report['review_error']=type(exc).__name__
+            try:
                 def send(candidates=None):
                     return team_refill.manage(db,candidates,coordinator=True)
                 report['prechecks']=team_refill.offer_prechecks(
