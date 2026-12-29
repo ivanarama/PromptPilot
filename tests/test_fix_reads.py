@@ -76,13 +76,40 @@ def test_reads_only_for_signed_onebase_pr(repository, stage, enabled):
                 "target": {"stage": stage, "number": 42}}},
                 "command": [sys.executable, "-m", "promptpilot.project_pipeline", "next", "fix"]}
     prompt = pipeline_insights._fix_target_prompt(envelope, "skill")
+    assert ("сразу после финализации" in prompt and "требования CI сохраняются" in prompt) == (
+        repository == fix_reads.REPOSITORY)
     rendered = json.loads(prompt.split("```json\n")[1].split("\n```")[0])
+    if repository == fix_reads.REPOSITORY and stage == "fix-issue":
+        assert rendered["related_read_command"] == [sys.executable, "-m", "promptpilot.fix_reads", "related", "42"]
+    else:
+        assert "related_read_command" not in rendered
     for kind in ("pr", "timeline"):
         key = kind + "_read_command"
         if enabled:
             assert rendered[key] == [sys.executable, "-m", "promptpilot.fix_reads", kind, "42"]
         else:
             assert key not in rendered
+
+
+def test_related_reads_every_page_and_uses_local_matching():
+    class Listing:
+        def json(self, *args):
+            assert args == ("api","--paginate","--slurp","repos/ivanarama/onebase/pulls?state=open&per_page=100")
+            return [[dict(number=8,state="open",title="#420",body=None)],
+                    [dict(number=9,state="open",title="title",body="Closes #42."),
+                     dict(number=6,state="open",title="Fix #42",body=None)]]
+    result = fix_reads.read(Listing(),42,"related")
+    assert result["related"] == [6,9] and result["openCount"] == 3 and result["pages"] == 2
+    assert result["mutation_authorized"] is False
+
+
+@pytest.mark.parametrize("raw", [[],[{}],[[{"number":1}]],[[dict(number=2,state="open",title="",body=None)]*2]])
+def test_related_rejects_incomplete_listing(raw):
+    class Listing:
+        def json(self,*args):
+            return raw
+    with pytest.raises(PipelineError):
+        fix_reads.read(Listing(),42,"related")
 
 
 def test_second_review_keeps_full_history_and_uses_current_head(monkeypatch):

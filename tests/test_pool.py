@@ -326,6 +326,131 @@ def test_recovery_rejects_issue(hub):
         request(None, "pin-fix", id=1)
 
 
+def enable_dispatch(server, order=None):
+    policy = dict(order=order or {}, adaptive=True, max_parallel=3)
+    path = server.db.parent / "dispatch-policy.json"
+    path.write_text(json.dumps({REPO: policy}))
+    server.routing = pool.pool_routing.load(path, pool.STAGES)
+
+
+def test_handoff_is_bounded_and_primary_gets_wake(hub, monkeypatch):
+    server, _, call = hub
+    enable_dispatch(server, {"fix": ["second", "first"]})
+    now = int(pool.time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    call(1, "hello", available=["fix"])
+    assert "preferred" in call(0, "check", **offer())["wait"]
+    assert call(1, "hello", available=["fix"])["wake"] == ["fix"]
+    assert call(1, "hello", available=["fix"])["wake"] == []
+    assert "preferred" in call(0, "claim", **offer())["wait"]
+    now += pool.STALE + 1
+    call(1, "hello", available=["fix"])
+    assert "ticket" in call(0, "claim", **offer())
+
+
+def test_explicit_pause_falls_back_immediately(hub):
+    server, _, call = hub
+    enable_dispatch(server, {"fix": ["second", "first"]})
+    call(1, "hello", available=["fix"])
+    call(None, "node-pause", node="second", paused=True)
+    assert "ticket" in call(0, "claim", **offer())
+
+
+def test_third_slot_needs_two_bound_peers_and_full_budget(hub):
+    server, _, call = hub
+    enable_dispatch(server, {"fix": ["first", "second", "third"]})
+    for i in range(2):
+        call(i, "hello", available=["fix"])
+        t = call(i, "claim", **offer())["ticket"]
+        assert "wait" in call(2, "claim", **offer()) and "wait" in call(2, "claim", **offer("merge"))
+        call(i, "bind", ticket=t, number=i+1, revision="a"*40)
+    assert "budget" in call(2, "claim", **offer())["wait"]
+    third = call(2, "claim", **{**offer(), "remaining": vector(35)})
+    assert third["excluded"] == [1, 2]
+    with pytest.raises(sqlite3.IntegrityError):
+        call(2, "bind", ticket=third["ticket"], number=2, revision="c"*40)
+    assert call(2, "bind", ticket=third["ticket"], number=3, revision="c"*40)["ok"]
+
+
+def test_dispatch_narrows_new_intake_preserves_fix_and_detects_change(hub, monkeypatch):
+    server, _, call = hub
+    enable_dispatch(server)
+    now = int(pool.time.time())
+    m = dict(repo=REPO, captured=now, last_event=now-1, rows={}, mode="app", scanned=1, generation=1,
+             delivery=dict(at=now, merged=3, prs_in=16))
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: m)
+    block = dict(items=[[-7, 1, 1, 0]], limit=10, active=8, flags=0, pool=1, local=1, full=1)
+    report = dict(stages=dict(fix=block), captured=now, remaining=100, reset=now+60)
+    call(0, "intake", report=report)
+    assert call(0, "check", **offer())["wait"] == "intake at capacity"
+    m["last_event"] = now+1
+    assert call(0, "check", **offer())["ok"]
+    m["last_event"] = now-1
+    block["items"].append([8, 1, 3, 0])
+    call(0, "intake", report=report)
+    result = call(0, "claim", **offer())
+    assert result["excluded"] == [7]
+    with pytest.raises(ValueError):
+        call(0, "bind", ticket=result["ticket"], number=7, revision="a"*40)
+    assert call(0, "bind", ticket=result["ticket"], number=8, revision="a"*40)["ok"]
+    m["delivery"].update(merged=16)
+    assert pool.pool_routing.limit(block, m, now) == 10
+    assert pool.pool_routing.limit(block, m, now+3601) == 10
+
+
+def test_no_repeated_exclusive_election_until_peer_finishes(hub):
+    server, _, call = hub
+    enable_dispatch(server)
+    with sqlite3.connect(server.db) as db:
+        db.execute("UPDATE nodes SET stages='fix,review,merge'")
+    call(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    t = call(0, "claim", **offer())["ticket"]
+    call(0, "bind", ticket=t, number=1, revision="a"*40)
+    params = dict(offer("review"), signed_review=True)
+    review = call(1, "claim", **params)["ticket"]
+    assert not call(1, "bind", ticket=review, exclusive=True)["ok"]
+    call(1, "finish", ticket=review, status="pending", result="Координатор не подтвердил запуск")
+    assert call(2, "claim", **params)["wait"] == "review needs sole ownership"
+    call(0, "finish", ticket=t, status="completed")
+    assert "ticket" in call(2, "claim", **params)
+
+
+def test_routing_drain_for_ready_merge_and_keep_other_repositories_unchanged(hub, monkeypatch):
+    server, _, call = hub
+    enable_dispatch(server)
+    t = call(0, "claim", **offer())["ticket"]
+    call(0, "bind", ticket=t, number=1, revision="a"*40)
+    call(2, "hello", available=["merge"])
+    with sqlite3.connect(server.db) as db:
+        db.execute("""INSERT INTO merge_observations
+             (repo,number,head,facts,origin,created,probe_after,ready)
+             VALUES(?,2,?,'{}','third',?,0,1)""",(REPO, "b"*40, int(pool.time.time())))
+    monkeypatch.setattr(pool.pool_flow, "candidates", lambda *args: [[2, "b"*40]])
+    assert call(1, "check", **offer())["wait"] == "queued MERGE has priority"
+    assert call(2, "check", **offer("merge"))["wait"] == "repository busy"
+    call(0, "finish", ticket=t, status="completed")
+    assert call(2, "hello", available=["merge"])["wake"] == ["merge"]
+
+
+def test_dirty_review_only_yields_to_measured_alternative(hub):
+    server, _, call = hub
+    now = int(pool.time.time())
+    m = dict(repo=REPO, captured=now, last_event=now, mode="app", scanned=1, generation=1, rows={})
+    for n, state in [(1,"DIRTY"),(2,"CLEAN"),(3,"DIRTY")]:
+        m["rows"][str(n)] = dict(number=n, labels=["hold"] if n==3 else [], pr=True, draft=False,
+                                 head="a"*40, merge_state=state)
+    report = dict(stages=dict(review=dict(items=[[1,1,0,0],[2,1,0,0]])),captured=now,remaining=50,reset=now+60)
+    call(0, "intake", report=report)
+    with sqlite3.connect(server.db) as db:
+        node = dict(name="first", repo=REPO)
+        def denied(excluded):
+            return pool.pool_routing.select(db, node, "review", now, [], excluded, m, True, False)[1]
+        assert denied(set()) == {1}
+        assert not denied({2})
+        m["generation"] += 1
+        assert not denied(set())
+
+
 def test_competing_claims_and_stale_ticket(hub):
     _, _, request = hub
     with ThreadPoolExecutor(2) as executor:

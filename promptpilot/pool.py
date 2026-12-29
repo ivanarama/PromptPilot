@@ -15,11 +15,12 @@ import sys
 import time
 
 if __package__:
-    from . import pool_meter, pool_intake, pool_flow
+    from . import pool_meter, pool_intake, pool_flow, pool_routing
 else:
     import pool_meter
     import pool_flow
     import pool_intake
+    import pool_routing
 
 STAGES = ("triage", "plan", "fix", "review", "merge", "tail")
 RESOURCES = ("core", "graphql", "search")
@@ -199,6 +200,7 @@ class Coordinator:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = directory / "pool.sqlite"
         self.fix_routes = pool_flow.load_routes(directory/"fix-routes.json")
+        self.routing = pool_routing.load(directory/"dispatch-policy.json", STAGES)
         hours = directory / "hours.json"
         self.hours = json.loads(hours.read_text(encoding="utf-8-sig")) if hours.exists() else {}
         for window in self.hours.values():
@@ -217,7 +219,7 @@ class Coordinator:
             self.key.chmod(0o600)
         self.admin = digest(self.key.read_text(encoding="ascii").strip())
         with closing(sqlite3.connect(self.db)) as db:
-            db.executescript(SCHEMA + pool_meter.SCHEMA)
+            db.executescript(SCHEMA + pool_meter.SCHEMA + pool_routing.SCHEMA)
         self.db.chmod(0o600)
 
     def add(self, name, repo, allowed):
@@ -340,10 +342,22 @@ class Coordinator:
                         ORDER BY (r.stage='merge') DESC,r.queued""", (node["repo"], now, now)):
                         stage = row["stage"]
                         if stage in assigned and stage in enabled:
+                            if node["repo"] in self.routing and self.prefer(db, node, stage, now):
+                                continue
                             db.execute("UPDATE requests SET notified_until=? WHERE repo=? AND stage=?",
                                        (now + STALE, node["repo"], stage))
                             wake.append(stage)
                             break
+                    if not wake and node["repo"] in self.routing:
+                        for stage, in db.execute("""SELECT stage FROM dispatch_wait
+                                WHERE repo=? AND preferred=? AND started>? AND notified=0
+                                ORDER BY (stage='merge') DESC,started""", (node["repo"], name, now-STALE)):
+                            if stage in enabled and stage in assigned and self.claim(
+                                    db, node, {"stage": stage, "exact": True, "signed_review": True}, now, True).get("ok"):
+                                db.execute("UPDATE dispatch_wait SET notified=? WHERE repo=? AND stage=?",
+                                           (now, node["repo"], stage))
+                                wake.append(stage)
+                                break
                     if not wake and db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (node["repo"],)).fetchone():
                         self.dispatch_idle(db, node, now, set(assigned) & set(enabled), wake, data.get("filters"))
                     # Only wake a pending local FIX. Admission, budgets and binding remain mandatory.
@@ -508,6 +522,8 @@ class Coordinator:
                 number, revision = data["number"], data["revision"]
                 require(type(number) is int and 0 < number < 2**63 and
                         re.fullmatch(r"[a-f0-9]{40}([a-f0-9]{24})?", revision))
+                denied = db.execute("SELECT numbers FROM dispatch_denied WHERE run=?", (rid,)).fetchone()
+                require(not denied or number not in json.loads(denied[0]))
                 require(not db.execute("SELECT 1 FROM fix_recovery WHERE repo=? AND number=? AND node<>?",
                                        (run["repo"], number, name)).fetchone())
                 if run["stage"] == "fix":
@@ -782,6 +798,10 @@ class Coordinator:
     def node_paused(db, name):
         return bool(db.execute("SELECT 1 FROM node_pauses WHERE name=?", (name,)).fetchone())
 
+    def prefer(self, db, node, stage, now):
+        return pool_routing.handoff(db, node["repo"], stage, node["name"], self.routing[node["repo"]],
+                                    now, STALE, lambda n: in_hours(self.hours.get(n), now))
+
     def claim(self, db, node, data, now, check):
         if self.node_paused(db, node["name"]):
             return {"wait": "node paused"}
@@ -810,14 +830,21 @@ class Coordinator:
         peers = [r for r in busy if r["repo"] == repo]
         if any(r["node"] == node["name"] for r in busy):
             return {"wait": "node busy"}
-        integration = bool(peers and db.execute("SELECT 1 FROM bound_integration WHERE run=?",
-                                                (peers[0]["id"],)).fetchone())
+        rule = self.routing.get(repo)
+        integration = any(db.execute("SELECT 1 FROM bound_integration WHERE run=?",
+                                     (r["id"],)).fetchone() for r in peers)
         if integration and stage != "fix":
             return {"wait": "repository busy"}
         # A scheduled FIX can race a queued MERGE even without a refill
         # notification. Preserve one parallel slot only for FIX work that
         # already started before the request. Never preempt a running task.
         if stage in ("fix", "review", "plan", "triage", "tail") and not recovery:
+            if rule and stage in ("fix", "review", "plan") and db.execute("""
+                    SELECT 1 FROM queue q JOIN merge_observations o USING(repo)
+                    WHERE q.repo=? AND q.stage='merge' AND q.enabled AND q.due<=?
+                      AND o.ready AND NOT o.confirmed AND o.created>?""", (repo, now, now-86400)).fetchone():
+                if pool_flow.candidates(pool_meter.cache(now, repo), now):
+                    self.wake_stage(db, repo, "merge", now)
             waiting = db.execute("""SELECT r.queued FROM requests r JOIN queue q USING(repo,stage)
                 WHERE r.repo=? AND r.stage='merge' AND q.enabled AND q.due<=?
                 AND EXISTS (SELECT 1 FROM nodes n JOIN availability a USING(name)
@@ -831,18 +858,31 @@ class Coordinator:
                 (repo, now, now-STALE, now)).fetchone()
             # Do not let a new REVIEW/PLAN take an idle repository while an
             # available MERGE has already waited through a heartbeat window.
+            if waiting and rule and not integration and (peers or now-waiting["queued"] < STALE):
+                return {"wait": "queued MERGE has priority"}
             if (waiting and not integration and
                     (stage == "fix" or peers or now-waiting["queued"] >= STALE) and
                     (not peers or waiting["queued"] <= peers[0]["started"])):
                 return {"wait": "queued MERGE has priority"}
         if peers:
             # A whole-stage skill can touch any item. Only bound FIX and signed REVIEW work may overlap.
-            if (not exact or len(peers) >= 2 or any(not r["exact"] or not r["number"] or r["phase"] != "running"
+            if (not exact or len(peers) >= (rule["max_parallel"] if rule else 2)
+                    or any(not r["exact"] or not r["number"] or r["phase"] != "running"
                                                     or r["seen"] < now - STALE for r in peers)):
                 return {"wait": "repository busy"}
         elif queue["due"] > now and not (stage == "fix" and exact and self.retry_selection(db, node, queue, now)):
             return {"wait": "cooldown"}
-        mirror = pool_meter.cache(now, repo) if "filters" in data else None
+        mirror = pool_meter.cache(now, repo) if "filters" in data or rule else None
+        denied = set()
+        if rule and not recovery:
+            reason = None
+            if (exact or stage == "plan") and stage in ("review", "fix", "plan"):
+                requested = db.execute("SELECT 1 FROM requests WHERE repo=? AND stage=?", (repo, stage)).fetchone()
+                reason, denied = pool_routing.select(db, node, stage, now, peers,
+                    {p["number"] for p in peers} | set(cooldowns), mirror, rule["adaptive"], requested)
+            reason = reason or self.prefer(db, node, stage, now)
+            if reason:
+                return pool_routing.defer(db, repo, node["name"], stage, reason, now)
         preview = pool_meter.preview(mirror, stage, data.get("filters"), now)
         signature = digest(json.dumps(preview, sort_keys=True)) if preview is not None else None
         if check:
@@ -930,6 +970,11 @@ class Coordinator:
                     "selecting" if exact else "running", json.dumps(cost), exact))
         db.execute("DELETE FROM budget_wait WHERE name=?", (node["name"],))
         rid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        if rule:
+            db.execute("DELETE FROM dispatch_wait WHERE repo=? AND stage=?", (repo, stage))
+            db.execute("DELETE FROM dispatch_denied WHERE run IN (SELECT id FROM runs WHERE finished IS NOT NULL)")
+            if denied:
+                db.execute("INSERT INTO dispatch_denied VALUES(?,?)", (rid, json.dumps(sorted(denied))))
         if margin:
             db.execute("DELETE FROM merge_floor WHERE run IN (SELECT id FROM runs WHERE finished IS NOT NULL)")
             db.execute("INSERT INTO merge_floor VALUES(?,?)", (rid, reserve["core"]))
@@ -942,7 +987,7 @@ class Coordinator:
             pool_meter.record(db, rid, remaining["core"], reset)
         db.execute("UPDATE queue SET due=?+cooldown WHERE repo=? AND stage=?", (now, repo, stage))
         db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
-        excluded = {row["number"] for row in peers} | set(cooldowns)
+        excluded = {row["number"] for row in peers} | set(cooldowns) | denied
         excluded.update(row["number"] for row in recovery if row["node"] != node["name"])
         db.execute("DELETE FROM pool_preview WHERE repo=? AND stage=?", (repo, stage))
         if signature:
@@ -1041,12 +1086,16 @@ class Coordinator:
                         THEN seen ELSE coalesce(finished,?) END)-max(started,?))),0)
                     FROM runs WHERE node=? AND (finished IS NULL OR finished>?)""",
                     (now, now-STALE, now, now-86400, n["name"], now-86400)).fetchone()[0]
+            mirror = pool_meter.cache(now)
             return {"now": now, "stale": STALE, "resources": coordinator_resources(self.db.parent),
+                    "routing": {repo: pool_routing.describe(db, repo, now, rule,
+                                mirror if mirror and mirror["repo"] == repo else None)
+                                for repo, rule in self.routing.items()},
                     "refill": [r[0] for r in db.execute("SELECT repo FROM refill")],
                     "team_enabled": self.team is not None,
                     "economy": pool_meter.metrics(db, now),
                     "github": pool_meter.overview(now),
-                    "throughput": pool_flow.report(db, now, pool_meter.cache(now), STALE,
+                    "throughput": pool_flow.report(db, now, mirror, STALE,
                                                    getattr(self.team,'path',None)),
                     "quota": rows("""SELECT name,stage,remaining,checked,reset FROM quota_samples
                                      WHERE reset>%d ORDER BY checked DESC LIMIT 1""" % now),

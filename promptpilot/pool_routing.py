@@ -1,0 +1,154 @@
+"""Optional scheduler preferences. Hints only narrow a worker's live election."""
+import json
+import re
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS dispatch_wait(
+ repo TEXT, stage TEXT, preferred TEXT, started INTEGER, notified INTEGER,
+ PRIMARY KEY(repo,stage));
+CREATE TABLE IF NOT EXISTS dispatch_denied(
+ run INTEGER PRIMARY KEY, numbers TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS dispatch_feedback(
+ repo TEXT, node TEXT, stage TEXT, reason TEXT, at INTEGER, skips INTEGER,
+ PRIMARY KEY(repo,node,stage));
+"""
+
+
+def load(path, stages):
+    policies = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    if not isinstance(policies, dict):
+        raise ValueError("invalid dispatch policies")
+    for repo, rule in policies.items():
+        if (not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", repo)
+                or not isinstance(rule, dict) or set(rule) != {"order", "max_parallel", "adaptive"}
+                or type(rule["max_parallel"]) is not int or not 1 <= rule["max_parallel"] <= 3
+                or type(rule["adaptive"]) is not bool or not isinstance(rule["order"], dict)
+                or not set(rule["order"]) <= set(stages)):
+            raise ValueError("invalid dispatch policy")
+        for names in rule["order"].values():
+            if (not isinstance(names, list) or not names or
+                    any(not isinstance(n, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", n)
+                        for n in names) or len(names) != len(set(names))):
+                raise ValueError("invalid dispatch order")
+    return policies
+
+
+def handoff(db, repo, stage, name, rule, now, ttl, in_hours):
+    """Prefer idle nodes for one heartbeat window. Never extend a failed handoff."""
+    order = rule["order"].get(stage, [])
+    if not order or name == order[0]:
+        return
+    prior = db.execute("SELECT started FROM dispatch_wait WHERE repo=? AND stage=?", (repo, stage)).fetchone()
+    if prior and now-prior[0] >= ttl:
+        return
+    ready = {r[0] for r in db.execute("""
+        SELECT n.name FROM nodes n JOIN availability a USING(name)
+        WHERE n.repo=? AND n.state='online' AND n.seen>=?
+          AND instr(','||n.stages||',', ','||?||',')>0
+          AND instr(','||a.available||',', ','||?||',')>0
+          AND NOT EXISTS (SELECT 1 FROM node_pauses p WHERE p.name=n.name)
+          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.node=n.name AND r.finished IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM quota_retry t WHERE t.name=n.name AND t.stage=? AND t.retry>?)
+          AND NOT EXISTS (SELECT 1 FROM fix_scan_wait w WHERE w.name=n.name AND ?='fix' AND w.expires>?)
+        """, (repo, now-ttl, stage, stage, stage, now, stage, now))}
+    for candidate in order:
+        if candidate == name:
+            break
+        if candidate in ready and in_hours(candidate):
+            db.execute("""INSERT INTO dispatch_wait VALUES(?,?,?,?,0)
+                ON CONFLICT(repo,stage) DO UPDATE SET preferred=excluded.preferred, notified=0
+                WHERE preferred<>excluded.preferred""", (repo, stage, candidate, now))
+            return "preferred worker available"
+
+
+def fresh(mirror, now):
+    return bool(mirror and mirror.get("mode") == "app" and not mirror.get("failure")
+                and 0 <= now-mirror.get("captured", 0) < 900
+                and mirror.get("scanned") == mirror.get("generation"))
+
+
+def limit(block, mirror, now):
+    """Reduce only new intake while arrivals outpace delivery. Never raise a local cap."""
+    hard = block["limit"]
+    d = (mirror or {}).get("delivery") or {}
+    if (not 0 <= now-d.get("at", 0) < 3600
+            or not all(type(d.get(k)) is int and d[k] >= 0 for k in ("prs_in", "merged"))
+            or d["prs_in"] <= d["merged"]):
+        return hard
+    return min(hard, max(4, 2*d["merged"]+2))
+
+
+def snapshot(db, name, now):
+    row = db.execute("SELECT report FROM intake WHERE name=? AND captured BETWEEN ? AND ?",
+                     (name, now-1800, now)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def conflicts(mirror, now):
+    if not fresh(mirror, now):
+        return None
+    return {r["number"] for r in mirror["rows"].values() if r["pr"] and r.get("head")
+            and r.get("merge_state") == "DIRTY" and r.get("draft") is False
+            and not set(r["labels"]) & {"manual", "hold", "needs-decision", "changes-requested"}}
+
+
+def select(db, node, stage, now, peers, excluded, mirror, adaptive, requested):
+    """Use the node's own pass masks. Bit 1 is current, bit 2 is at the WIP cap."""
+    repo = node["repo"]
+    denied = set()
+    last = db.execute("""SELECT result,started,finished,number FROM runs
+        WHERE repo=? AND stage=? AND finished IS NOT NULL ORDER BY id DESC LIMIT 1""",
+                      (repo, stage)).fetchone()
+    result = (last["result"] or "") if last else ""
+    if (peers and stage == "review" and last and not last["number"]
+            and result.startswith("Координатор не подтвердил запуск")
+            and any(p["started"] <= last["started"] for p in peers)
+            and now-last["finished"] < 1200 and (mirror or {}).get("last_event", 0) <= last["finished"]):
+        return "review needs sole ownership", denied
+    if not fresh(mirror, now):
+        return None, denied
+    report = snapshot(db, node["name"], now)
+    block = report.get("stages", {}).get(stage)
+    if stage == "review":
+        dirty = conflicts(mirror, now)
+        ids = {n for n, *_ in block["items"]} if block else set()
+        # A lone conflict must still reach the canonical integration procedure.
+        if any(n not in dirty | excluded and mirror["rows"].get(str(n), {}).get("merge_state")
+               in ("CLEAN", "BEHIND") for n in ids):
+            denied.update(ids & dirty)
+    if block and stage in ("plan", "fix") and not block["flags"] & 3 and block["limit"]:
+        full = block["active"] >= (limit(block, mirror, now) if adaptive else block["limit"])
+        mask = 2 if full else 1
+        eligible = {abs(n) for n, _, flags, _ in block["items"] if flags & mask}
+        if full and stage == "fix":
+            denied.update(-n for n, _, flags, _ in block["items"] if n < 0 and not flags & mask)
+        # A changed input, an explicit wake, or expiry always gets a fresh scan.
+        if (not requested and block["items"] and not eligible - excluded
+                and mirror["last_event"] <= report["captured"] and now-report["captured"] < 900):
+            return "intake at capacity" if full else "no eligible targets", denied
+    if (not requested and last and not last["number"] and now-last["finished"] < 1200
+            and mirror["last_event"] <= last["finished"] and report.get("captured", 0) <= last["finished"]
+            and (result == "ПУСТО" or result.startswith("Ограничение приёма задач"))
+            and (stage != "fix" or (block and not any(
+                f & 1 and abs(n) not in excluded for n, _, f, _ in block["items"])))):
+        return "recent empty queue", denied
+    return None, denied
+
+
+def defer(db, repo, name, stage, reason, now):
+    db.execute("""INSERT INTO dispatch_feedback VALUES(?,?,?,?,?,1)
+        ON CONFLICT(repo,node,stage) DO UPDATE SET reason=excluded.reason,at=excluded.at,skips=skips+1""",
+               (repo, name, stage, reason, now))
+    return {"wait": reason}
+
+
+def describe(db, repo, now, policy, mirror):
+    dirty = conflicts(mirror, now)
+    caps = {}
+    for name, in db.execute("SELECT name FROM nodes WHERE repo=?", (repo,)):
+        block = snapshot(db, name, now).get("stages", {}).get("fix")
+        if block and block["limit"]:
+            caps[name] = [block["active"], limit(block, mirror, now) if policy["adaptive"] else block["limit"]]
+    return dict(policy, caps=caps, conflicts=sorted(dirty) if dirty is not None else None,
+                deferred=[dict(r) for r in db.execute("""SELECT node,stage,reason,at,skips FROM dispatch_feedback
+                    WHERE repo=? AND at>? ORDER BY at DESC""", (repo, now-1800))])

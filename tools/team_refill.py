@@ -9,12 +9,18 @@ import sqlite3
 REPO = "ivanarama/onebase"
 
 
-def manage(db, candidates=None):
+def manage(db, candidates=None, *, coordinator=False):
     repo = "ivanarama/onebase"
     with db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS team_prechecks(job INTEGER PRIMARY KEY)")
         now = int(time.time())
+        db.execute("CREATE TABLE IF NOT EXISTS team_precheck_service(repo TEXT PRIMARY KEY, seen INTEGER)")
+        if coordinator:
+            db.execute("INSERT OR REPLACE INTO team_precheck_service VALUES(?,?)",(repo,now))
+        elif candidates is None and db.execute("""SELECT 1 FROM team_precheck_service
+                WHERE repo=? AND seen BETWEEN ? AND ?""",(repo,now-360,now)).fetchone():
+            return {}
         # Expired and excluded automatic snapshots are never eligible to claim.
         db.execute("""UPDATE jobs SET state='cancelled',finished=? WHERE repo=? AND state='queued'
             AND member IS NULL AND automatic=1 AND (created<=? OR EXISTS
@@ -26,22 +32,30 @@ def manage(db, candidates=None):
             (now,repo,now-1800,repo))
         if not db.execute("SELECT 1 FROM feeds WHERE repo=? AND stage='triage'",(repo,)).fetchone():
             return {}
-        if not db.execute("""SELECT 1 FROM members WHERE repo=? AND revoked=0 AND expires>?
+        # Keep a small buffer for returning contributors. No volunteers in a
+        # day means no background GitHub reads for this feed.
+        people, recent=db.execute("""SELECT count(*),sum(seen>?) FROM members
+             WHERE repo=? AND revoked=0 AND expires>?
              AND seen>? AND credential IS NOT NULL AND ','||stages||',' LIKE '%,triage,%'""",
-             (repo,now,now-3600)).fetchone():
+             (now-3600,repo,now,now-86400)).fetchone()
+        if not people:
             return {}
-        # Keep a buffer of 5 eligible assignments per recently active contributor.
-        people=db.execute("""SELECT count(*) FROM members WHERE repo=? AND revoked=0 AND expires>?
-             AND seen>? AND credential IS NOT NULL AND ','||stages||',' LIKE '%,triage,%'""",
-             (repo,now,now-3600)).fetchone()[0]
         active=db.execute("""SELECT count(*) FROM jobs j WHERE repo=? AND stage='triage' AND state='queued'
              AND NOT EXISTS (SELECT 1 FROM team_exclusions x WHERE x.repo=j.repo AND x.stage=j.stage AND x.number=j.number)""",(repo,)).fetchone()[0]
-        target=min(20,5*people)
+        target=min(20,max(3,5*recent))
         if active >= target:
             return {}
+        if candidates is None and not recent:
+            db.execute("CREATE TABLE IF NOT EXISTS team_precheck_polls(repo TEXT PRIMARY KEY, checked INTEGER)")
+            if not db.execute("""INSERT INTO team_precheck_polls VALUES(?,?)
+                       ON CONFLICT(repo) DO UPDATE SET checked=excluded.checked
+                       WHERE checked<=? OR checked>?""",(repo,now,now-900,now)).rowcount:
+                return {}
         skip = {r[0] for r in db.execute("""SELECT number FROM jobs WHERE repo=? AND
                     (state!='cancelled' OR (member IS NOT NULL AND finished>?))
                     UNION SELECT number FROM team_exclusions WHERE repo=?""",(repo,now-86400,repo))}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fix_board'").fetchone():
+            skip.update(r[0] for r in db.execute("SELECT number FROM fix_board WHERE repo=?", (repo,)))
         if candidates is None:
             return dict(skip=sorted(skip),needed=target-active)
         added=[]
@@ -138,6 +152,14 @@ def refill(host, github):
         return json.loads(subprocess.check_output(
             ["ssh","-o","BatchMode=yes","-o","ConnectTimeout=8",host,"python3 -B -"],
             input=code.encode(),timeout=25,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)))
+    from pathlib import Path
+    cursor=Path(__file__).with_name('offer_cursor.txt')
+    policy=cursor.with_name("team_fix_board.policy.json")
+    reserve=json.loads(policy.read_text(encoding="utf-8-sig")).get("reserve", []) if policy.is_file() else []
+    return offer_prechecks(send, github, cursor, reserve)
+
+
+def offer_prechecks(send, github, cursor, reserve, budget=14):
     state=send()
     if "skip" not in state:
         return []
@@ -145,8 +167,7 @@ def refill(host, github):
     if github(base)["private"] is not False:
         return []
     offers=[]
-    from pathlib import Path
-    cursor=Path(__file__).with_name('offer_cursor.txt')
+    state["skip"].extend(reserve)
     last=int(cursor.read_text()) if cursor.exists() else 0
     items=[]
     for page in range(1,6):
@@ -154,7 +175,6 @@ def refill(host, github):
         items.extend(rows)
         if len(rows)<100:break
     items.sort(key=lambda i:(i['number']>=last,-i['number']))
-    budget=14
     for item in items:
         n=item["number"]
         if n in state["skip"] or not eligible(item):

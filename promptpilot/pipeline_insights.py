@@ -3885,6 +3885,24 @@ def _fix_target_prompt(envelope: dict, fallback_prompt: str) -> str:
             "На опубликованном PP-Fix-Transition сначала проверь recovery и исходный "
             "отчёт отправившего узла. Не повторяй push и тесты опубликованного дерева.\n\n"
         )
+    if handoff["repository"].lower() == "ivanarama/onebase" and target["stage"] == "fix-issue":
+        runtime = _checkpoint_command(envelope["command"], "fix")[0]
+        envelope = dict(envelope, related_read_command=[
+            runtime, "-m", "promptpilot.fix_reads", "related", str(target["number"])])
+        reads += (
+            "Для проверки ссылок на заявку в открытых PR используй related_read_command "
+            "без собственного фильтра --jq. Команда обходит все страницы REST и ищет "
+            "ссылки в title и body локально. Проверь exit=0, JSON, repository, number и "
+            "массив related. При ошибке или непустом related остановись без изменений. "
+            "Это только чтение. Соблюдай все остальные проверки скилла.\n\n"
+        )
+    if handoff["repository"].lower() == "ivanarama/onebase":
+        reads += (
+            "После публикации выполни обязательные проверки и всю финализацию FIX по скиллу. "
+            "Если для завершения FIX не требуется результат удалённого CI, освободи слот "
+            "сразу после финализации. Не запускай ожидание GitHub Actions. В итоговом "
+            "ответе отметь незавершённые проверки. Для REVIEW и MERGE требования CI сохраняются.\n\n"
+        )
     return (
         "PromptPilot уже выбрал одну FIX-цель. Прочитай канонический fix-approved "
         "и его раздел promptpilot-fix-target-v1. Не запускай next повторно, не "

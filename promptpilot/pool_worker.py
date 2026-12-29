@@ -80,7 +80,8 @@ class Client:
             # Allow a slow SSH startup within the 120s lease, without replaying claims.
             timeout = 25 if action in ("beat", "hello") else 16
             result = subprocess.run(
-                ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
+                [os.environ.get("PP_POOL_SSH_EXE") or "ssh", "-T", "-o", "BatchMode=yes",
+                 "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
                  self.ssh, "python3 ~/.local/share/promptpilot-coordinator/pool.py exchange"],
                 input=json.dumps(envelope).encode() + b"\n", capture_output=True, timeout=timeout, check=True,
                 # Task Scheduler starts workers below normal. A short lease RPC

@@ -74,6 +74,53 @@ def test_managed_triage(tmp_path):
         assert list(db.execute("select number,state from jobs order by id"))==[(4,"submitted")]+[(i,"cancelled") for i in range(5,10)]
 
 
+def test_buffer_for_returning_volunteers_excludes_fix_board(tmp_path):
+    b=pool_team.Team(tmp_path/"db")
+    repo=mod.REPO
+    inv=b.call("invite",dict(repo=repo,login="helper",stages=["triage"],capacity=3))
+    b.call("join",dict(login="helper"),bearer=inv["invitation"])
+    b.call("feed",dict(repo=repo,stage="triage",enabled=True))
+    with sqlite3.connect(b.path) as db:
+        db.execute("update members set seen=seen-7200")
+        db.execute("insert into fix_board(repo,number,title,stamp,valid) values(?,1,'a','b',1)",(repo,))
+        db.commit()
+        assert mod.manage(db)["needed"] == 3
+        assert not mod.manage(db)
+        assert mod.manage(db,[1,2,3,4,5])==dict(added=[2,3,4])
+        assert not mod.manage(db)
+        db.execute("update members set seen=seen-86400")
+        db.execute("update jobs set state='cancelled'")
+        db.commit()
+        assert not mod.manage(db)
+
+
+def test_coordinator_buffer_and_windows_failover(tmp_path):
+    b=pool_team.Team(tmp_path/"db")
+    repo=mod.REPO
+    inv=b.call("invite",dict(repo=repo,login="helper",stages=["triage"],capacity=3))
+    b.call("join",dict(login="helper"),bearer=inv["invitation"])
+    b.call("feed",dict(repo=repo,stage="triage",enabled=True))
+    def github(path):
+        if path=="repos/"+repo:
+            return {"private": False}
+        if path.startswith("search/"):
+            assert path.endswith("%2342")
+            return {"incomplete_results": False, "total_count": 0}
+        if "matching-refs" in path or "/comments" in path:
+            return []
+        row=dict(labels=[dict(name="bug"),dict(name="ready-fix")],state="open",assignees=[],
+                 number=42,title="format",body="internal/format/fmt.go:123")
+        return [dict(row,number=43),row] if "issues?" in path else row
+    with sqlite3.connect(b.path) as db:
+        def send(candidates=None):
+            return mod.manage(db,candidates,coordinator=True)
+        assert mod.offer_prechecks(send,github,tmp_path/"cursor",[43],budget=1)==[42]
+        assert not mod.manage(db)
+        db.execute("update team_precheck_service set seen=seen-361")
+        db.commit()
+        assert mod.manage(db)["needed"]==4
+
+
 def test_only_unassigned_public_bugs():
     good=dict(title="rounding",state="open",labels=[dict(name="ready-fix"),dict(name="bug")],assignees=[])
     assert mod.eligible(good)

@@ -94,13 +94,31 @@ def main():
     if gateway.repo!=REPO or not gateway.app:
         raise ValueError('unbound GitHub App')
     def read(path,*args):
-        if args or not path.startswith(('repos/'+REPO+'/', 'search/issues?q=repo:'+REPO+'+')):
+        if args or (path != 'repos/'+REPO and not path.startswith(
+                ('repos/'+REPO+'/', 'search/issues?q=repo:'+REPO+'+'))):
             raise ValueError('unexpected endpoint')
         return pool_github.api(path,gateway.access())[0]
     board.gh=read
     with sqlite3.connect(DB.as_uri()+'?mode=rw',uri=True,timeout=6) as db:
         projections=project(db,gateway.cache,now)
         report=refill(db,dict(policy,retry=last.get('retry',{})),now,board.eligible)
+        if policy.get('prechecks') is True:
+            if __package__:
+                from . import team_refill
+            else:
+                import team_refill
+            try:
+                def send(candidates=None):
+                    return team_refill.manage(db,candidates,coordinator=True)
+                report['prechecks']=team_refill.offer_prechecks(
+                    send,read,ROOT/'precheck_cursor.txt',policy['reserve'],budget=4)
+            except Exception as exc:
+                # Keep the independent FIX board available. The next tick can retry.
+                report['precheck_error']=type(exc).__name__
+                with db:
+                    for table in ('team_precheck_service', 'team_precheck_polls'):
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():
+                            db.execute("DELETE FROM "+table+" WHERE repo=?",(REPO,))
     report.update(at=now,repo=REPO,phases=projections)
     tmp=out.with_suffix('.tmp')
     tmp.write_text(json.dumps(report))

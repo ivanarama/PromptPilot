@@ -310,6 +310,7 @@ function tab(i){
 $('nav').onclick=e=>{if(e.target.dataset.tab)tab(+e.target.dataset.tab)}
 tab(remote?8:0)
 function showFlow(s){
+ const expanded=new Set(Array.from($('flow').querySelectorAll('details[open]'),e=>e.dataset.repo))
  const scope=$('scope').value
  const items=(s.throughput||[]).filter(x=>scope==='*'?s.nodes.some(n=>n.repo===x.repo)&&!x.repo.startsWith('example/'):x.repo===scope)
  $('flow').innerHTML=items.map(x=>{
@@ -343,6 +344,17 @@ function showFlow(s){
       '<div><small>Токены без кэша / слияние</small><strong>'+(samples.length&&d.merged?fmt((sum(1)-sum(2))/d.merged):'—')+'</strong>По узлам на связи</div></div>'
     const details=(title,lines)=>lines.length?'<div style="margin:8px 0"><b>'+title+'</b>'+lines.join('')+'</div>':''
     const list=(title,ns)=>'<div style="line-height:1.8">'+esc(title)+' · '+ns.map(link).join(', ')+'</div>'
+    const routing=s.routing?.[x.repo]
+    const reasons={'preferred worker available':'уступил свободному узлу','intake at capacity':'лимит новых задач',
+     'recent empty queue':'очередь без изменений','no eligible targets':'нет подходящих задач',
+     'review needs sole ownership':'ревью ждёт освобождения репозитория'}
+    const dispatch=routing?details('Порядок выдачи · до '+Number(routing.max_parallel)+' независимых задач',[
+     ...Object.entries(routing.order).map(([stage,names])=>'<div>'+esc(stage.toUpperCase())+' · '+names.map(esc).join(' → ')+'</div>'),
+     ...Object.entries(routing.caps).map(([name,[active,cap]])=>'<div>'+esc(name)+' · активных PR по оценке узла '+Number(active)+' · порог для новых '+Number(cap)+'</div>'),
+     ...routing.deferred.slice(0,4).map(a=>'<div><small>'+stamp(a.at)+' · '+esc(a.node)+' · '+esc(a.stage.toUpperCase())+' · '+esc(reasons[a.reason]||a.reason)+'</small></div>'),
+     routing.conflicts===null?'<div>Конфликты · нет свежего снимка</div>':routing.conflicts.length?
+      '<details data-repo="'+esc(x.repo)+'" '+(expanded.has(x.repo)?'open':'')+'><summary>Очередь конфликтов · '+routing.conflicts.length+'</summary>'+list('Открытые PR без ручной блокировки',routing.conflicts)+'</details>':''
+    ]):''
     const waitingFor=details('Внешние PR',Object.keys(labels).filter(k=>groups[k]?.length).map(k=>list(labels[k],groups[k])))+
       (sync?details('Синхронизация веток',[['Обновить',sync.BEHIND],['Конфликты',sync.DIRTY]].filter(x=>x[1].length).map(x=>list(...x))):'')
   return '<article><div class="line"><b>'+esc(x.repo)+' · последние 24 часа</b><small>'+(x.merged==null?'Нет полной истории GitHub':'Снимок GitHub · '+stamp(x.captured))+'</small></div>'+
@@ -350,7 +362,7 @@ function showFlow(s){
    '<div><small>Все узлы свободны</small><strong>'+x.idle['24']+'%</strong>За 6 часов · '+x.idle['6']+'%</div>'+
    '<div><small>Отложено из-за GitHub API</small><strong>'+(c.budget||0)+'</strong>Из '+(c.total||0)+' завершённых запусков</div>'+
    '<div><small>Причины остановок</small>Пусто · '+(c.empty||0)+'<br>Ошибка · '+(c.failed||0)+'<br>Нет снимка · '+(c.snapshot||0)+'</div></div>'+
-     notice+results+split+consumption+waitingFor+
+     notice+results+split+consumption+dispatch+waitingFor+
    (g?'<div>Ждут ship · '+(g.waiting||0)+' (из них CLEAN с зелёным CI · '+(g.clean||0)+') · ship со стоп-метками · '+(g.blocked||0)+'</div>':'')+
    '<div>Кандидаты MERGE по данным GitHub · '+(waiting||'—')+' &nbsp; Нужен человек · '+(c.human||0)+' запусков</div>'+
    (blocked.length?'<div>Временная пауза FIX · '+blocked.map(i=>'#'+i.number+' до '+stamp(i.until)).join(', ')+'</div>':'')+'</article>'
@@ -607,10 +619,14 @@ function activity(s,n,live){
  if(n.fleet?.scheduled)return 'По локальному расписанию'
  if(n.fleet?.balance&&Object.values(n.fleet.limits).some(([used,reset])=>used>=90&&reset>s.now))return 'Экономия лимита · без досрочных запусков'
  if(!ready.length)return 'Нет ожидающих задач на ПК'
- if(runs.length&&(runs.length>1||runs.some(r=>r.stage!=='fix'||!r.number||s.now-r.seen>s.stale)||!ready.some(q=>q.stage==='fix')))return 'Репозиторий занят'
+ const routing=s.routing?.[n.repo]
+ const parallel=q=>q.stage==='fix'||q.stage==='review'
+ if(runs.length&&(runs.length>=(routing?.max_parallel||2)||runs.some(r=>!parallel(r)||!r.number||r.phase!=='running'||s.now-r.seen>s.stale)||!ready.some(parallel)))return 'Репозиторий занят'
  const b=n.budget_wait
  if(b&&ready.some(q=>q.stage===b.stage))return b.stage.toUpperCase()+' · бюджет GitHub '+b.resource+' при последней попытке '+b.remaining+' из необходимых '+b.needed+(b.retry>s.now?' · проверка после '+new Date(b.retry*1000).toLocaleTimeString('ru-RU')+' · пропущено опросов '+b.skipped:'')
- if(runs.length&&ready.some(q=>q.queued&&q.stage!=='fix'))return 'Ожидание завершения FIX для '+ready.find(q=>q.queued&&q.stage!=='fix').stage.toUpperCase()
+ if(runs.length&&ready.some(q=>q.queued&&!parallel(q)))return 'Освобождаем репозиторий для '+ready.find(q=>q.queued&&!parallel(q)).stage.toUpperCase()
+ const handoff=routing?.deferred.find(v=>v.node===n.name&&v.reason==='preferred worker available'&&s.now-v.at<s.stale)
+ if(handoff)return 'Резерв · '+handoff.stage.toUpperCase()+' передан приоритетному узлу'
  if(!runs.length&&ready.every(q=>q.due>s.now))return 'Интервал до '+new Date(Math.min(...ready.map(q=>q.due))*1000).toLocaleTimeString('ru-RU')
  return ready.some(q=>q.queued)?'Запрошен запуск':'Ожидание планировщика'
 }

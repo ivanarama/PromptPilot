@@ -13,7 +13,28 @@ REPOSITORY = "ivanarama/onebase"
 def read(gh, number, kind):
     if type(number) is not int or number <= 0:
         raise PipelineError("invalid PR number")
-    if kind == "timeline":
+    if kind == "related":
+        # Keep quoting and matching out of the worker's command shell.
+        pages = gh.json("api", "--paginate", "--slurp",
+                        f"repos/{REPOSITORY}/pulls?state=open&per_page=100")
+        if not isinstance(pages, list) or not pages:
+            raise PipelineError("missing open PR listing")
+        seen, matches = set(), []
+        reference = re.compile(rf"#{number}(?![0-9])")
+        for page in pages:
+            if not isinstance(page, list):
+                raise PipelineError("invalid open PR page")
+            for pr in page:
+                if (not isinstance(pr, dict) or type(pr.get("number")) is not int or pr["number"] <= 0
+                        or pr["number"] in seen or pr.get("state") != "open"
+                        or not isinstance(pr.get("title"), str) or "body" not in pr
+                        or (pr["body"] is not None and not isinstance(pr["body"], str))):
+                    raise PipelineError("invalid or duplicate open PR")
+                seen.add(pr["number"])
+                if reference.search(pr["title"]) or reference.search(pr["body"] or ""):
+                    matches.append(pr["number"])
+        data = dict(openCount=len(seen), pages=len(pages), related=sorted(matches))
+    elif kind == "timeline":
         snapshot = stable_timeline(gh, {"repository": REPOSITORY}, number)
         if not snapshot["labelsComplete"] or not snapshot["updatedAt"]:
             raise PipelineError("incomplete timeline")
@@ -47,7 +68,7 @@ def read(gh, number, kind):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("pr", "timeline"))
+    parser.add_argument("kind", choices=("pr", "timeline", "related"))
     parser.add_argument("number", type=int)
     args = parser.parse_args()
     try:
