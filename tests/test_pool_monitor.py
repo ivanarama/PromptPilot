@@ -1,5 +1,6 @@
 import io
 import json
+import sqlite3
 from pathlib import Path
 import runpy
 import subprocess
@@ -45,3 +46,37 @@ def test_monitor_dispatch_and_workers(tmp_path, monkeypatch, state, enabled, res
     assert "dispatch error review_error" in out["alerts"]
     assert "FIX failed or blocked 3 times within 1h" in out["alerts"]
     assert starts == ["promptpilot-dispatch.timer"]*restarts
+
+
+def test_monitor_distinguishes_idle_from_lost_wake(tmp_path, monkeypatch):
+    repo = "ivanarama/onebase"
+    now = int(time.time())
+    monkeypatch.setenv("PP_MONITOR_DIR", str(tmp_path))
+    monkeypatch.setenv("PP_MONITOR_REPO", repo)
+    (tmp_path/"admin.key").write_text("test")
+    monkeypatch.setattr(subprocess, "run", lambda *a,**k: SimpleNamespace(stdout="active"))
+    flow = dict(repo=repo, merged=5, counts={}, idle={"6":30}, ready=[],
+                delivery=dict(at=now, prs_in=19, prs_out=5))
+    node = dict(repo=repo, name="pc-mac", central_paused=False, state="online", seen=now,
+                stages="review", available="review", fleet={})
+    run = dict(repo=repo,node="pc-notebook",stage="review",phase="running",id=1,number=42,status="",
+               started=now-1900,seen=now,finished=None)
+    data = dict(github={"mode":"app"}, stale=120, throughput=[flow], nodes=[node], runs=[run],
+                queue=[dict(repo=repo,stage="review",enabled=True)])
+    monkeypatch.setattr(urllib.request,"urlopen",lambda *a,**k:io.BytesIO(json.dumps(data).encode()))
+    with sqlite3.connect(tmp_path/"pool.sqlite") as db:
+        db.executescript("""CREATE TABLE integration_offers(run,notified,expires);
+            CREATE TABLE runs(id,repo,number,stage,started,seen,finished);
+            CREATE TABLE queue(repo,stage,enabled);""")
+        db.execute("INSERT INTO queue VALUES(?,'review',1)",(repo,))
+        db.execute("INSERT INTO runs VALUES(1,?,42,'review',?,?,NULL)",(repo,now-1900,now))
+        db.execute("INSERT INTO integration_offers VALUES(1,0,?)",(now+3600,))
+        for alerted in (False,True,False):
+            db.commit()
+            runpy.run_path(str(Path(__file__).parents[1]/"tools"/"pool_monitor.py"))
+            out=json.loads((tmp_path/"monitor.json").read_bytes())
+            assert out["efficiency"]["net_open_24h"] == 14 and out["efficiency"]["idle"] == ["pc-mac"]
+            assert any("unclaimed" in a for a in out["alerts"]) is alerted
+            if alerted:
+                db.execute("INSERT INTO runs VALUES(2,?,17,'review',?,?,?)",(repo,now-650,now,now))
+            db.execute("UPDATE integration_offers SET notified=?", (now-700,))

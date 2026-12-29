@@ -34,6 +34,42 @@ def recover(name):
     out["actions"].append(name + " start: " + service(name, "is-active"))
 
 
+def check_progress(flow, nodes, live, stale):
+    busy = {r["node"] for r in live if r.get("node")}
+    idle = sorted(n["name"] for n in nodes if n["repo"] == repo and n["name"] not in busy
+                  and n["state"] == "online" and not n["central_paused"] and not n.get("outside")
+                  and now - n["seen"] <= stale and n.get("available"))
+    delivery = flow.get("delivery") or {}
+    outgoing, incoming = delivery.get("prs_out"), delivery.get("prs_in")
+    metric = dict(idle=idle, busy=sorted(busy), merged=flow["merged"],
+                  simultaneous_reviews=sum(r["stage"] == "review" and r.get("phase") == "running"
+                                           for r in live))
+    if type(incoming) is int and type(outgoing) is int and 0 <= now-delivery.get("at", 0) <= 3600:
+        metric["net_open_24h"] = incoming - outgoing
+        if incoming - outgoing >= 10:
+            out["alerts"].append(f"PR backlog growing: +{incoming-outgoing} in 24h")
+    # A free node during an exclusive job is expected. Detect a lost invitation
+    # only when an eligible peer was notified and no second REVIEW ever claimed.
+    if idle and any(r["stage"] == "review" for r in live) and (base/"pool.sqlite").exists():
+        with sqlite3.connect((base/"pool.sqlite").resolve().as_uri()+"?mode=ro", uri=True, timeout=2) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_offers'").fetchone():
+                for number, at in db.execute("""SELECT r.number,o.notified FROM integration_offers o
+                        JOIN runs r ON r.id=o.run JOIN queue q ON q.repo=r.repo AND q.stage='review'
+                        WHERE r.repo=? AND r.finished IS NULL AND q.enabled AND r.seen>=?
+                        AND o.expires>? AND o.notified>0 AND o.notified<=?
+                        AND NOT EXISTS (SELECT 1 FROM runs s WHERE s.repo=r.repo AND s.stage='review'
+                            AND s.id>r.id AND s.started>=o.notified)""",
+                        (repo,now-stale,now,now-600)):
+                    if any(n["name"] in idle and "review" in n["available"].split(",") for n in nodes):
+                        out["alerts"].append(f"Parallel REVIEW beside #{number} unclaimed for {(now-at)//60} min")
+    out["efficiency"] = metric
+    history = old.get("efficiency_history", [])
+    if not history or now-history[-1][0] >= 1800:
+        history.append([now, len(busy), len(idle), metric["simultaneous_reviews"],
+                        metric["merged"], metric.get("net_open_24h")])
+    out["efficiency_history"] = history[-336:]
+
+
 def check_dispatch():
     policy = base / "delivery-policy.json"
     if not policy.is_file() or repo != "ivanarama/onebase":
@@ -145,6 +181,10 @@ try:
     flow = next((x for x in v.get("throughput", []) if x["repo"] == repo), None)
     if flow:
         out["throughput"] = flow
+        try:
+            check_progress(flow, v["nodes"], live, v["stale"])
+        except sqlite3.Error:
+            out["alerts"].append("Parallel review statistics unavailable")
         external = flow.get("external")
         if external and out.get("dispatch") and external["slots"] < 3:
             out["alerts"].append("external FIX reserve below 3")
