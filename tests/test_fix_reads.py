@@ -112,6 +112,26 @@ def test_related_rejects_incomplete_listing(raw):
         fix_reads.read(Listing(),42,"related")
 
 
+def test_source_review_pins_both_parents_and_uses_the_canonical_epoch(monkeypatch):
+    from promptpilot import base_sync_carry as carry
+    old, base, head = "a"*40, "b"*40, "c"*40
+    snapshot = dict(state="OPEN", labelsComplete=True, headRefOid=head, baseRefName="main", isDraft=False)
+    class Source:
+        def json(self,*args):
+            assert args == ("api","repos/ivanarama/onebase/commits/"+head)
+            return dict(sha=head,parents=[dict(sha=old),dict(sha=base)])
+    def facts(data, trusted, previous, current, parent):
+        assert (data,trusted,previous,current,parent)==(snapshot,"ivanarama",old,head,base)
+        return dict(from_info=dict(hash="e"*64,anchor_id="reset"),from_proof=dict(review_id=5))
+    monkeypatch.setattr(fix_reads, "stable_timeline", lambda *args: snapshot)
+    monkeypatch.setattr(carry, "timeline_facts", facts)
+    result = fix_reads.source_review(Source(),42,head)
+    assert result["anchor"]=="reset" and result["epoch"]=="e"*64 and not result["mutation_authorized"]
+    snapshot["headRefOid"] = "f"*40
+    with pytest.raises(PipelineError):
+        fix_reads.source_review(Source(),42,head)
+
+
 def test_second_review_keeps_full_history_and_uses_current_head(monkeypatch):
     from promptpilot import project_pipeline as pp
     head = 'a'*40

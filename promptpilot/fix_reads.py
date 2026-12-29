@@ -1,4 +1,4 @@
-"""Read-only OneBase FIX inputs. No scheduling, authorization or GitHub writes."""
+"""Read-only OneBase FIX and source REVIEW inputs. No authorization or GitHub writes."""
 import argparse
 import json
 import re
@@ -8,6 +8,32 @@ from .project_pipeline import GitHub, PipelineError, epoch, proof, stable_timeli
 
 
 REPOSITORY = "ivanarama/onebase"
+
+
+def source_review(gh, number, head):
+    """Read the previous review's server evidence. Does not prove the sync tree or grant carry."""
+    from . import base_sync_carry
+    if type(number) is not int or number <= 0 or not re.fullmatch("[0-9a-f]{40}", head or ""):
+        raise PipelineError("invalid review target")
+    commit = gh.json("api", f"repos/{REPOSITORY}/commits/{head}")
+    parents = [p["sha"] for p in commit["parents"]]
+    if (commit["sha"] != head or len(parents) != 2 or len(set(parents)) != 2
+            or not all(re.fullmatch("[0-9a-f]{40}", p) for p in parents)):
+        raise PipelineError("expected the pinned two-parent sync commit")
+    previous, base = parents
+    snapshot = stable_timeline(gh, {"repository": REPOSITORY}, number)
+    if (snapshot["headRefOid"] != head or not snapshot["labelsComplete"]
+            or snapshot["baseRefName"] != "main" or snapshot["isDraft"] is not False
+            or snapshot["state"] != "OPEN"):
+        raise PipelineError("review target no longer matches")
+    try:
+        facts = base_sync_carry.timeline_facts(snapshot, "ivanarama", previous, head, base)
+    except base_sync_carry._Refused as exc:
+        raise PipelineError("source proof unavailable: " + str(exc)) from exc
+    info = facts["from_info"]
+    return dict(repository=REPOSITORY, number=number, head=head, previous=previous, base=base,
+                epoch=info["hash"], anchor=info["anchor_id"], proof=facts["from_proof"],
+                mutation_authorized=False, scope="source-review-timeline-only")
 
 
 def read(gh, number, kind):
@@ -68,11 +94,13 @@ def read(gh, number, kind):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("pr", "timeline", "related"))
+    parser.add_argument("kind", choices=("pr", "timeline", "related", "source-review"))
     parser.add_argument("number", type=int)
+    parser.add_argument("--head")
     args = parser.parse_args()
     try:
-        result = read(GitHub(), args.number, args.kind)
+        result = (source_review(GitHub(), args.number, args.head) if args.kind == "source-review"
+                  else read(GitHub(), args.number, args.kind))
     except (PipelineError, KeyError, TypeError, ValueError, OSError) as exc:
         print(json.dumps({"mutation_authorized": False, "error": str(exc)}))
         return 1

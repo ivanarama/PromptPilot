@@ -5099,6 +5099,21 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         "ветки по-прежнему требует канонической сверки. Это правило владения done имеет приоритет "
                         "над поручением публиковать done в исходном скилле.\n\n"
                     )
+                if (stage == "review" and fallback_lease.get("repository", "").lower() == "ivanarama/onebase"
+                        and fallback_lease["target"]["stage"] in ("integration-review", "legacy-integration-review")
+                        and not fallback_lease.get("review_recovery")):
+                    pinned = fallback_lease["target"]
+                    envelope["source_review_command"] = [
+                        _checkpoint_command(command, stage)[0], "-m", "promptpilot.fix_reads",
+                        "source-review", str(pinned["number"]), "--head", pinned["head"]]
+                    pre_review_guard += (
+                        "Если проверяешь перенос исходного REVIEW через один base-sync, до затратных "
+                        "тестов выполни source_review_command. Сверь exit=0, JSON, номер, обе ревизии, "
+                        "родителей, anchor, epoch и proof. Учитывай доверенный pp:review-again "
+                        "перед новым ревью. Именно его node ID может быть якорем эпохи исходного HEAD. "
+                        "При расхождении остановись без записи. Команда проверяет только историю "
+                        "исходного ревью. Все проверки скилла, дерева, CI, ship и gate обязательны.\n\n"
+                    )
                 if fallback_lease["target"]["stage"] == "pre-review-validation":
                     pre_review_guard = (
                         "Это специальный content-lane этап pre-review-validation, а не "
