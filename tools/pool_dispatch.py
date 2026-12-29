@@ -47,11 +47,21 @@ def project(db, source, now):
                    job INTEGER PRIMARY KEY,pr INTEGER,revision TEXT,phase TEXT,checked INTEGER)""")
         db.execute("""CREATE TABLE IF NOT EXISTS team_attention(
                    job INTEGER PRIMARY KEY,revision TEXT,phase TEXT,checked INTEGER)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS team_acceptance(
+                   job INTEGER,pr INTEGER,revision TEXT,decision TEXT,note TEXT,checked INTEGER,
+                   PRIMARY KEY(job,pr,revision))""")
         for job,pr,sha in db.execute("""SELECT id,pr,revision FROM jobs WHERE repo=? AND stage='fix'
                   AND state='submitted' AND pr IS NOT NULL""",(REPO,)).fetchall():
             if pr in source.get('changed',[]):
                 continue
             phase=status(source['rows'].get(str(pr)),sha)
+            decision=db.execute("""SELECT decision FROM team_acceptance WHERE job=? AND pr=?
+                                AND revision=?""",(job,pr,sha)).fetchone()
+            if decision and phase in ('sync','audit','failure'):
+                if decision[0]=='revision' or (decision[0]=='ci_fix' and phase=='failure'):
+                    phase='revision'
+                elif decision[0]=='owner' and phase!='failure':
+                    phase='owner'
             if phase in ('sync','audit') and db.execute("""SELECT 1 FROM team_attention
                     WHERE job=? AND revision=? AND phase=? AND checked BETWEEN ? AND ?""",
                     (job,sha,phase,now-3600,now)).fetchone():

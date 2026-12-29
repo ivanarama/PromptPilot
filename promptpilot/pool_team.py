@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS assessments(
  job INTEGER PRIMARY KEY, reason TEXT NOT NULL, checked INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS team_delivery(
  job INTEGER PRIMARY KEY,pr INTEGER,revision TEXT,phase TEXT,checked INTEGER);
+CREATE TABLE IF NOT EXISTS team_acceptance(
+ job INTEGER,pr INTEGER,revision TEXT,decision TEXT,note TEXT,checked INTEGER,
+ PRIMARY KEY(job,pr,revision));
 CREATE TABLE IF NOT EXISTS fix_board(
  repo TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, stamp TEXT NOT NULL,
  valid INTEGER NOT NULL, phase TEXT NOT NULL DEFAULT 'open', member INTEGER,
@@ -242,6 +245,12 @@ class Team:
                                  (ident,job["pr"],job["revision"],now-1800,now)).fetchone()
                             if delivery:
                                 item["delivery"]=delivery[0]
+                                if delivery[0]=="revision":
+                                    finding=db.execute("""SELECT note FROM team_acceptance WHERE job=?
+                                        AND pr=? AND revision=? AND decision IN ('revision','ci_fix')""",
+                                        (ident,job["pr"],job["revision"])).fetchone()
+                                    if finding:
+                                        item["acceptance"]=finding[0]
                     items.append(item)
                 return dict(repo=m["repo"], reputation=reputation(db, who), stages=m["stages"], capacity=None if unlimited else m["capacity"],
                             used=total, jobs=items, fixes=[

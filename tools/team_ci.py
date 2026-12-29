@@ -46,7 +46,7 @@ def check_files(pr, files):
                             '\n'.join(added)), 'manual inspection')
 
 
-def check_run(row, pr, run, trusted):
+def check_run(row, pr, run, trusted, *, failed=False):
     actor=run['actor']
     owner_sync=(actor.get('login','').lower()=='ivanarama' and actor['id']==83814559
                 and row.get('sync_previous') and row.get('sync_base'))
@@ -55,13 +55,22 @@ def check_run(row, pr, run, trusted):
         check(commit['sha']==row['revision'] and [p['sha'] for p in commit['parents']]==
               [row['sync_previous'],row['sync_base']], 'sync parents')
     check(run['event']=='pull_request' and run['path']==WORKFLOW and run['workflow_id']==WORKFLOW_ID
-          and run['run_attempt']==1 and run['status']=='completed' and run['conclusion']=='action_required'
+          and run['run_attempt']==1 and run['status']=='completed'
+          and (run['conclusion'] in ('failure','cancelled') if failed else run['conclusion']=='action_required')
           and run['repository']['id']==BASE_ID and run['head_sha']==row['revision']
           and run['head_repository']['id']==trusted['fork'] and (actor['id']==trusted['user'] or owner_sync)
           and run['head_branch']==pr['head']['ref']
           and [p['number'] for p in run['pull_requests']] in ([],[row['pr']])
           and datetime.fromisoformat(run['created_at'].replace('Z','+00:00')).timestamp()>=row['started'],
           'run changed')
+
+
+def check_workflows(row, pr):
+    for repo, ref in [(board.REPO,'main'),(board.REPO,pr['base']['sha']),
+                      (row['login']+'/onebase',row['revision'])]:
+        obj=board.gh(f'repos/{repo}/contents/{WORKFLOW}?ref={ref}')
+        allowed=(WORKFLOW_BLOB,) if repo==board.REPO else (WORKFLOW_BLOB,PREVIOUS_FORK_BLOB)
+        check(obj['type']=='file' and obj['sha'] in allowed, 'workflow changed')
 
 
 def inspect(row, trusted, reread, apply=False):
@@ -79,11 +88,7 @@ def inspect(row, trusted, reread, apply=False):
     check_pr(row,pr,trusted)
     check_run(row,pr,run,trusted)
     check_files(pr,board.api(path+'/files?per_page=100'))
-    for repo, ref in [(board.REPO,'main'),(board.REPO,pr['base']['sha']),
-                      (row['login']+'/onebase',sha)]:
-        obj=board.gh(f'repos/{repo}/contents/{WORKFLOW}?ref={ref}')
-        allowed=(WORKFLOW_BLOB,) if repo==board.REPO else (WORKFLOW_BLOB,PREVIOUS_FORK_BLOB)
-        check(obj['type']=='file' and obj['sha'] in allowed, 'workflow changed')
+    check_workflows(row,pr)
     issue=board.api(f"issues/{row['number']}")
     ev=board.event(row['number'])
     check(issue['state']=='open' and {l['name'] for l in issue['labels']}=={'bug','ready-fix','hold'}

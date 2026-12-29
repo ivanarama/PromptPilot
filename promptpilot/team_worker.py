@@ -524,6 +524,10 @@ def feedback(job):
             'revision':'Есть замечания. Можно исправить в том же PR',
             'failure':'CI не прошёл. Проверьте Checks и при необходимости исправьте в том же PR'
         }.get(job.get('delivery'))
+        if job.get('delivery')=='revision' and isinstance(job.get('acceptance'),str):
+            note=job['acceptance'][:320]
+            if note and note.isprintable():
+                hint=f"ACCEPT · {note} · Исправьте в том же PR. Новый коммит проверим повторно"
         if hint:
             return f"PR #{job['pr']} · {hint}"
     code = job.get("reason", "")

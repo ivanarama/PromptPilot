@@ -123,6 +123,25 @@ def stopped(setup, monkeypatch):
     return team,call,row,replies
 
 
+def test_acceptance_cannot_replace_a_job_or_confer_owner_identity(stopped):
+    team,call,row,_=stopped
+    with sqlite3.connect(team.path) as db:
+        db.execute("UPDATE jobs SET state='submitted',revision=?,pr=90 WHERE id=?",('a'*40,row['job']))
+    data=dict(call('read')[0],updated_head='b'*40,base='c'*40,decision='revision',note='Please fix')
+    assert not call('reply_head',data)
+    for k,v in [('member',None),('pr',99),('revision','d'*40),('note','test\ncmd'),('decision','ready')]:
+        assert not call('acceptance',dict(data,**{k:v}))
+    assert call('acceptance',dict(data,decision='ci_fix'))
+    assert call('acceptance',data)
+    assert not call('acceptance',dict(data,decision='owner'))
+    assert call('read')[0]['acceptance']=='revision'
+    assert call('reply_head',data)
+    assert not call('reply_head',data)
+    fresh=call('read')[0]
+    assert fresh['job_state']=='submitted' and fresh['revision']=='b'*40
+    assert fresh['acceptance'] is fresh['sync_previous'] is fresh['sync_base'] is None
+
+
 def test_sync_only_rebinds_the_verified_submission_once(stopped):
     team,call,row,_=stopped
     with sqlite3.connect(team.path) as db:

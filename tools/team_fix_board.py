@@ -18,6 +18,9 @@ def transact(db, repo, action, data):
     now = int(time.time())
     with db:
         db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS team_acceptance(
+            job INTEGER,pr INTEGER,revision TEXT,decision TEXT,note TEXT,checked INTEGER,
+            PRIMARY KEY(job,pr,revision))""")
         if action=='attention':
             db.execute("""CREATE TABLE IF NOT EXISTS team_attention(
                        job INTEGER PRIMARY KEY,revision TEXT,phase TEXT,checked INTEGER)""")
@@ -40,10 +43,11 @@ def transact(db, repo, action, data):
                        PRIMARY KEY(job,previous))""")
             return [dict(r) for r in db.execute("""SELECT b.*,j.state AS job_state,j.started,m.login,j.pr,j.revision,
                 j.finished,j.report='Execution stopped: fix:stop' AS legacy_stop,
-                s.previous AS sync_previous,s.base AS sync_base
+                s.previous AS sync_previous,s.base AS sync_base,a.decision AS acceptance
                 FROM fix_board b LEFT JOIN jobs j ON j.id=b.job AND j.member=b.member
                 AND j.repo=b.repo AND j.number=b.number AND j.stage='fix'
                 LEFT JOIN team_sync_history s ON s.job=j.id AND s.head=j.revision
+                LEFT JOIN team_acceptance a ON a.job=j.id AND a.revision=j.revision AND a.pr=j.pr
                 LEFT JOIN members m ON m.id=j.member AND m.repo=b.repo AND m.revoked=0
                 WHERE b.repo=?""", (repo,))]
         n = data['number']
@@ -61,13 +65,35 @@ def transact(db, repo, action, data):
         if not row or (row['phase'],row['requested'],row['member']) != (
                 data['phase'],data['requested'],data['member']):
             return False
-        if action == 'sync_head' and row['phase']=='taken':
+        if action == 'acceptance' and row['phase']=='taken':
+            decision,note=data['decision'],data['note']
+            if (decision not in ('owner','revision','ci_fix') or not isinstance(note,str)
+                    or not 0<len(note)<=320 or not note.isprintable()
+                    or not row['hold_event'] or any(row[k]!=data[k] for k in ('job','hold_event','held_stamp'))):
+                return False
+            return db.execute("""INSERT INTO team_acceptance
+                SELECT j.id,j.pr,j.revision,?,?,? FROM jobs j JOIN members m ON j.member=m.id
+                WHERE j.repo=? AND j.number=? AND j.stage='fix' AND j.state='submitted'
+                AND j.id=? AND j.pr=? AND j.revision=? AND j.member=?
+                AND m.repo=j.repo AND m.login=? AND m.revoked=0 AND m.expires>?
+                AND ','||m.stages||',' LIKE '%,fix,%'
+                AND NOT EXISTS(SELECT 1 FROM team_exclusions WHERE repo=j.repo AND number=j.number)
+                ON CONFLICT(job,pr,revision) DO UPDATE SET decision=excluded.decision,
+                    note=excluded.note,checked=excluded.checked
+                WHERE team_acceptance.decision='ci_fix' AND excluded.decision IN ('owner','revision')""",
+                (decision,note,now,repo,n,row['job'],data['pr'],data['revision'],row['member'],
+                 data['login'],now)).rowcount==1
+        if action in ('sync_head','reply_head') and row['phase']=='taken':
             import re
             previous=data['revision']
             head=data['updated_head']
             if (not row['hold_event'] or any(row[k]!=data[k] for k in ('job','hold_event','held_stamp'))
                     or not all(re.fullmatch('[0-9a-f]{40}',s) for s in (head,previous,data['base']))
                     or head==previous or not data.get('pr') or not data.get('login')):
+                return False
+            if action=='reply_head' and not db.execute("""SELECT 1 FROM team_acceptance
+                   WHERE job=? AND pr=? AND revision=? AND decision IN ('revision','ci_fix')""",
+                   (row['job'],data['pr'],previous)).fetchone():
                 return False
             # Never replace an assignment or erase the contributor's original SHA.
             changed=db.execute("""UPDATE jobs SET revision=? WHERE repo=? AND id=? AND stage='fix'
@@ -78,7 +104,13 @@ def transact(db, repo, action, data):
                 (head,repo,row['job'],n,row['member'],previous,data['pr'],data['login'],now,repo,n))
             if changed.rowcount!=1:
                 return False
-            db.execute("INSERT INTO team_sync_history VALUES (?,?,?,?,?)",(row['job'],previous,head,data['base'],now))
+            if action=='reply_head':
+                # A participant's push never establishes an owner-authored base sync.
+                db.execute("""CREATE TABLE IF NOT EXISTS team_revisions(
+                    job INTEGER,previous TEXT,head TEXT,observed INTEGER,PRIMARY KEY(job,previous))""")
+                db.execute("INSERT INTO team_revisions VALUES (?,?,?,?)",(row['job'],previous,head,now))
+            else:
+                db.execute("INSERT INTO team_sync_history VALUES (?,?,?,?,?)",(row['job'],previous,head,data['base'],now))
             return True
         if action == 'cancel_unpublished' and row['phase']=='taken':
             # Keep the issue on hold and the board slot taken. Release only

@@ -110,11 +110,36 @@ def verdict(payload):
     return out
 
 
-def supported(answer,files):
+def supported(answer,files,outcome='ready'):
     quote=answer.get('quote','')
-    return (answer.get('outcome')=='ready' and isinstance(quote,str) and quote.startswith('+')
+    return (answer.get('outcome')==outcome and isinstance(quote,str) and quote.startswith('+')
+            and not quote.startswith('+++ ')
             and len(quote.strip())>=12 and bool(answer.get('reason','').strip())
             and any(answer.get('file')==f['filename'] and quote in f['patch'].splitlines() for f in files))
+
+
+def revision_note(answer,files):
+    if not supported(answer,files,'revise'):
+        return None
+    reason=' '.join(answer['reason'].split())
+    if not reason.isprintable() or re.search(
+            r'(?i)https?://|www\.|@|[<>\x60]|gh[pousr]_|github_pat_|bearer |token=|[a-z0-9_/-]{48}',reason):
+        return None
+    return f"{answer['file']} — {reason}"[:320]
+
+
+def correction(old,head,relation):
+    commits=relation.get('commits',[])
+    if (relation.get('status')!='ahead' or relation.get('behind_by')!=0
+            or relation['base_commit']['sha']!=old or relation['merge_base_commit']['sha']!=old
+            or not 1<=len(commits)<=20 or relation['ahead_by']!=len(commits)
+            or relation['total_commits']!=len(commits)):
+        return False
+    for commit in commits:
+        if [p['sha'] for p in commit['parents']]!=[old]:
+            return False
+        old=commit['sha']
+    return old==head
 
 
 def verify_parents(commit,sha,previous,base):
@@ -134,6 +159,81 @@ def sync_required(pr,main,sha):
     return behind
 
 
+def failed_leaf(data,run):
+    jobs=data['jobs']
+    check(len(jobs)==data['total_count']<100 and all(j.get('run_attempt')==1
+          and j.get('status')=='completed' and j.get('run_id')==run['id']
+          and j.get('head_sha')==run['head_sha'] for j in jobs),'ambiguous jobs')
+    failed=[j for j in jobs if j['conclusion'] not in ('skipped','success','neutral')]
+    check(len(failed)==1 and failed[0]['name'] in REQUIRED and type(failed[0]['id']) is int
+          and failed[0]['id']>0,'non-leaf or multiple failures')
+    return failed[0]
+
+
+def classify_failure(job,notes,files):
+    # Only an unassigned hosted runner can prove this infrastructure failure.
+    # A string printed by a test, or a benchmark regression, cannot authorize a retry.
+    if (job.get('runner_id')==0 and job.get('runner_name')=='' and job.get('steps')==[]
+            and job.get('labels') in (['ubuntu-latest'],['windows-latest'],['macos-latest'])
+            and job.get('conclusion') in ('cancelled','failure') and any(
+                a.get('message')=='The job was not acquired by Runner of type hosted even after multiple attempts'
+                for a in notes)):
+        return 'runner'
+    if job['conclusion']=='failure' and job['name'] in ('lint','build','test-windows'):
+        for a in notes:
+            if (a.get('annotation_level')=='failure' and type(a.get('start_line')) is int
+                    and 0<a['start_line']<10**7 and a.get('path') in {f['filename'] for f in files}):
+                return f"CI · {job['name']} · {a['path']}:{a['start_line']} · Проверьте замечание в Checks"
+    return None
+
+
+def retry_once(job,sha):
+    # Atomic before the POST. On interrupted/ambiguous writes require inspection.
+    path=ROOT/f"job-{job['id']}-{sha}.intent"
+    try:
+        with path.open('x') as f:
+            f.write(str(int(time.time())))
+    except FileExistsError:
+        return 'retry already requested'
+    subprocess.run(['gh','api','--hostname','github.com','--silent','-X','POST',
+                    f"repos/{b.REPO}/actions/jobs/{job['id']}/rerun"],
+                   check=True,timeout=35,stderr=subprocess.DEVNULL,
+                   creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    return 'runner retry'
+
+
+def diagnose(row,trusted,call,read,apply):
+    sha=row['revision']
+    check(re.fullmatch('[0-9a-f]{40}',sha),'sha')
+    path=f"pulls/{row['pr']}"
+    pr=b.api(path)
+    _,files=inspect(row,trusted,pr,sha,False)
+    runs=b.api(f'actions/workflows/{ci.WORKFLOW_ID}/runs?event=pull_request&head_sha={sha}')
+    check(runs['total_count']==len(runs['workflow_runs'])==1,'ambiguous run')
+    run=runs['workflow_runs'][0]
+    ci.check_run(row,pr,run,trusted,failed=True)
+    url=f"actions/runs/{int(run['id'])}"
+    job=failed_leaf(b.api(url+'/jobs?filter=all&per_page=100'),run)
+    notes=b.api(f"check-runs/{job['id']}/annotations?per_page=100")
+    kind=classify_failure(job,notes,files)
+    if not kind:
+        return 'CI needs inspection'
+    if not apply:
+        return 'eligible retry' if kind=='runner' else 'eligible CI feedback'
+    check(b.gh('user')['login'].lower()=='ivanarama','identity')
+    ci.check_workflows(row,pr)
+    fresh=b.api(path)
+    check(inspect(row,trusted,fresh,sha,False)[1]==files and fresh['base']['sha']==pr['base']['sha']
+          and fresh['updated_at']==pr['updated_at'] and fresh['head']['ref']==pr['head']['ref'],'target changed')
+    again=b.api(url)
+    ci.check_run(row,fresh,again,trusted,failed=True)
+    check(again['id']==run['id'] and read()==row,'assignment changed')
+    if kind=='runner':
+        return retry_once(job,sha)
+    check(call('acceptance',dict(row,decision='ci_fix',note=kind)),'assignment changed')
+    return 'revision'
+
+
 def operate(row,trusted,call,read,save,entry,apply):
     n,sha=row['pr'],row['revision']
     path=f'pulls/{n}'
@@ -143,16 +243,24 @@ def operate(row,trusted,call,read,save,entry,apply):
     head=pr['head']['sha']
     check(re.fullmatch('[0-9a-f]{40}',head) and re.fullmatch('[0-9a-f]{40}',sha),'sha')
     if head!=sha:
-        check(entry.get('sync_requested') and entry.get('previous')==sha and entry.get('job')==row['job']
-              and verify_parents(b.api('commits/'+head),head,sha,entry['base']),'author updated')
-        inspect(row,trusted,pr,head,False)
+        reply=row.get('acceptance') in ('revision','ci_fix') and not entry.get('sync_requested')
+        if reply:
+            check(not entry.get('ready_requested') and
+                  correction(sha,head,b.api(f'compare/{sha}...{head}?per_page=21')),'nonlinear correction')
+        else:
+            check(entry.get('sync_requested') and entry.get('previous')==sha and entry.get('job')==row['job']
+                  and verify_parents(b.api('commits/'+head),head,sha,entry['base']),'author updated')
+        _,files=inspect(row,trusted,pr,head,False)
         fresh=b.api(path)
         check_draft(row,trusted,fresh,head)
+        if reply:
+            check(inspect(row,trusted,fresh,head,False)[1]==files,'correction changed')
         check(fresh['base']['sha']==pr['base']['sha'] and fresh['head']['ref']==pr['head']['ref']
               and fresh['updated_at']==pr['updated_at'] and read()==row,'head changed')
         if not apply:
             return 'rebind'
-        check(call('sync_head',dict(row,updated_head=head,base=entry['base'])),'assignment changed')
+        check(call('reply_head' if reply else 'sync_head',
+                   dict(row,updated_head=head,base=pr['base']['sha'] if reply else entry['base'])),'assignment changed')
         return 'rebound'
     check(pr.get('mergeable') is True and pr['mergeable_state'] in ('behind','clean','blocked','unstable'),'conflict or unknown')
     if entry.get('sync_requested') or entry.get('ready_requested'):
@@ -170,19 +278,26 @@ def operate(row,trusted,call,read,save,entry,apply):
     if not apply:
         return 'eligible_sync' if behind else 'eligible_audit'
     check(b.gh('user')['login'].lower()=='ivanarama','identity')
-    if not behind:
-        if not entry.get('audit'):
-            check(not entry.get('audit_started'),'audit interrupted')
-            if not audit_memory(entry.get('state')=='memory_wait'):
-                return 'memory_wait'
-            entry['audit_started']=int(time.time())
-            save()
-            answer=verdict(dict(issue=issue['body'],description=pr['body'],
-                                files=[dict(filename=f['filename'],patch=f['patch']) for f in files]))
-            entry.update(audit=answer,base=main,job=row['job'],description=pr['updated_at'])
-            save()
-        check(entry['job']==row['job'] and entry['base']==main and entry['description']==pr['updated_at']
-              and supported(entry['audit'],files),'independent review')
+    if not behind and not entry.get('audit'):
+        check(not entry.get('audit_started'),'audit interrupted')
+        if not audit_memory(entry.get('state')=='memory_wait'):
+            return 'memory_wait'
+        entry['audit_started']=int(time.time())
+        save()
+        answer=verdict(dict(issue=issue['body'],description=pr['body'],
+                            files=[dict(filename=f['filename'],patch=f['patch']) for f in files]))
+        entry.update(audit=answer,base=main,job=row['job'],description=pr['updated_at'])
+        save()
+    answer=entry.get('audit',{})
+    note=revision_note(answer,files)
+    if answer:
+        check(entry['job']==row['job'],'assignment changed')
+        if not note:
+            check(supported(answer,files),'independent review')
+            if not behind:
+                check(entry['base']==main and entry['description']==pr['updated_at'],'stale audit')
+    else:
+        check(behind,'independent review')
     fresh=b.api(path)
     issue2,files2=inspect(row,trusted,fresh,sha)
     check(issue2['updated_at']==issue['updated_at'] and fresh['updated_at']==pr['updated_at']
@@ -190,6 +305,9 @@ def operate(row,trusted,call,read,save,entry,apply):
           and fresh['base']['sha']==pr['base']['sha'] and files2==files,'target changed')
     check(read()==row,'assignment changed')
     check(b.api('commits/main')['sha']==main,'main changed')
+    if note:
+        check(call('acceptance',dict(row,decision='revision',note=note)),'assignment changed')
+        return 'revision'
     if behind:
         entry.update(sync_requested=int(time.time()),job=row['job'],base=main,previous=sha)
         save()
@@ -249,7 +367,8 @@ def main():
         return phases.get((row['job'],row['revision']))
     def order(n):
         e=saved.get(str(n)+'-'+jobs[n]['revision'],{})
-        return (0 if e.get('sync_requested') and phase(n)=='changed' else 1 if phase(n)=='audit' else 2,
+        return (0 if phase(n)=='changed' else 1 if phase(n)=='audit' or e.get('audit') else
+                2 if phase(n)=='failure' else 3,
                 e.get('at',0),n)
     for n in sorted(jobs,key=order):
         row=jobs[n]
@@ -261,23 +380,36 @@ def main():
                 call('attention',dict(row,phase=phase(n)))
             continue
         entry=saved.setdefault(str(n)+'-'+row['revision'],{})
-        if not args.pr and phase(n) not in ('sync','audit') and not (
-                phase(n)=='changed' and entry.get('sync_requested')):
+        if not args.pr and phase(n) not in ('sync','audit','failure') and not (
+                phase(n)=='changed' and (entry.get('sync_requested') or row.get('acceptance') in ('revision','ci_fix'))):
             continue
-        if phase(n)=='sync' and not entry.get('sync_requested') and not sync_capacity(saved,jobs,phase,now):
+        if row.get('acceptance') in ('revision','owner') and phase(n)!='changed':
             continue
-        if not args.pr and entry.get('next',0)>now:
+        if row.get('acceptance')=='ci_fix' and phase(n)=='failure':
+            continue
+        if (phase(n)=='sync' and not entry.get('sync_requested')
+                and entry.get('audit',{}).get('outcome') not in ('revise','manual')
+                and not sync_capacity(saved,jobs,phase,now)):
+            continue
+        if not args.pr and entry.get('phase')==phase(n) and entry.get('next',0)>now:
             continue
         try:
-            state=operate(row,trusted,call,lambda:rows().get(n),save,entry,args.apply)
+            if phase(n)=='failure':
+                state=diagnose(row,trusted,call,lambda:rows().get(n),args.apply)
+            else:
+                state=operate(row,trusted,call,lambda:rows().get(n),save,entry,args.apply)
         except Exception as exc:
             state=str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
         delay=120 if state in ('sync_requested','verify_previous_request','memory_wait') else 1800
-        entry.update(state=state,at=now,next=now+delay)
+        if phase(n)=='failure' and state not in ('runner retry','CalledProcessError','TimeoutExpired'):
+            delay=21600
+        entry.update(state=state,at=now,next=now+delay,phase=phase(n))
         save()
         if args.apply and phase(n) in ('audit','sync') and state in {
-                'path or binary','manual inspection','independent review','assignment','issue changed',
-                'scope','tests required','audit interrupted','author control','review too large',
+                'path or binary','manual inspection','independent review','scope','tests required','review too large'}:
+            call('acceptance',dict(row,decision='owner',note=state))
+        elif args.apply and phase(n) in ('audit','sync') and state in {
+                'assignment','issue changed','audit interrupted','author control','stale audit',
                 'review requested','competing PR','competing branch','workflow changed'}:
             call('attention',dict(row,phase=phase(n)))
         print(n,state,flush=True)

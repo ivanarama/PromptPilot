@@ -5,6 +5,70 @@ from tools import pool_dispatch as dispatch, team_delivery as delivery, release_
 from promptpilot import team_worker
 
 
+def test_accept_feedback_bound_to_exact_head():
+    db=sqlite3.connect(':memory:')
+    db.execute("CREATE TABLE jobs(id,pr,revision,stage,state,repo)")
+    db.execute("INSERT INTO jobs VALUES(1,42,'a','fix','submitted',?)",(dispatch.REPO,))
+    p=dict(pr=True,head='a',ci='SUCCESS',draft=True,merge_state='BEHIND',labels=[])
+    data=dict(mode='app',repo=dispatch.REPO,captured=10000,rows={'42':p})
+    assert dispatch.project(db,data,10000)=={42:'sync'}
+    db.execute("INSERT INTO team_acceptance VALUES (1,42,'a','revision','check edge case',100)")
+    assert dispatch.project(db,data,10000)=={42:'revision'}
+    job=dict(stage='fix',pr=42,delivery='revision',state='submitted',acceptance='check edge case')
+    assert 'check edge case' in team_worker.feedback(job)
+    assert 'check edge case' not in team_worker.feedback(dict(job,delivery='changed'))
+    p.update(labels=['hold'])
+    assert dispatch.project(db,data,10000)=={42:'hold'}
+    p.update(head='b',labels=[])
+    assert dispatch.project(db,data,10000)=={42:'changed'}
+    db.execute("UPDATE jobs SET revision='b'")
+    assert dispatch.project(db,data,10000)=={42:'sync'}
+
+
+def test_correction_is_linear_and_review_is_evidenced():
+    files=[dict(filename='a.go',patch='+return nil, err')]
+    a=dict(outcome='revise',file='a.go',quote='+return nil, err',reason='missing error check')
+    assert delivery.revision_note(a,files)
+    assert not delivery.revision_note(dict(a,reason='https://example.org'),files)
+    assert not delivery.revision_note(dict(a,quote='+return old, err'),files)
+    before=dict(sha='a')
+    rel=dict(commits=[dict(sha='b',parents=[before])],base_commit=before,merge_base_commit=before,
+             total_commits=1,ahead_by=1,behind_by=0,status='ahead')
+    assert delivery.correction('a','b',rel)
+    for k,v in [('status','diverged'),('total_commits',2),('ahead_by',0)]:
+        assert not delivery.correction('a','b',dict(rel,**{k:v}))
+    rel['commits'][0]['parents'].append(dict(sha='c'))
+    assert not delivery.correction('a','b',rel)
+
+
+def test_retry_only_unassigned_single_job_once_even_on_timeout(monkeypatch,tmp_path):
+    r=dict(id=10,head_sha='a')
+    j=dict(id=11,run_id=10,run_attempt=1,name='test-windows',status='completed',conclusion='failure',
+           runner_id=0,runner_name='',steps=[],labels=['windows-latest'],head_sha='a')
+    def leaf(*jobs):
+        return delivery.failed_leaf(dict(jobs=jobs,total_count=len(jobs)),r)
+    note=dict(message='The job was not acquired by Runner of type hosted even after multiple attempts')
+    assert delivery.classify_failure(leaf(j),[note],[])=='runner'
+    assert not delivery.classify_failure(dict(j,runner_id=1),[note],[])
+    assert not delivery.classify_failure(j,[],[])
+    for jobs in [[dict(j,name='bench')],[dict(j,run_attempt=2)],[j,j],[dict(j,head_sha='b')]]:
+        with pytest.raises(ValueError):
+            leaf(*jobs)
+    annotation=dict(annotation_level='failure',path='a.go',start_line=10)
+    assert not delivery.classify_failure(j,[annotation],[])
+    assert 'a.go:10' in delivery.classify_failure(j,[annotation],[dict(filename='a.go')])
+    sent=[]
+    def timeout(cmd,**kw):
+        sent.append(cmd)
+        raise TimeoutError
+    monkeypatch.setattr(delivery,'ROOT',tmp_path)
+    monkeypatch.setattr(delivery.subprocess,'run',timeout)
+    with pytest.raises(TimeoutError):
+        delivery.retry_once(j,'a')
+    assert delivery.retry_once(j,'a')=='retry already requested'
+    assert len(sent)==1 and sent[0][-1].endswith('/jobs/11/rerun')
+
+
 def test_external_disposition_is_per_head_and_never_accepts():
     db=sqlite3.connect(':memory:')
     db.execute("CREATE TABLE jobs(id,pr,revision,stage,state,repo)")
