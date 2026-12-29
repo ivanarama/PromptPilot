@@ -383,7 +383,11 @@ class Coordinator:
                                 wake.append(stage)
                                 break
                     if not wake and db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (node["repo"],)).fetchone():
-                        self.dispatch_idle(db, node, now, set(assigned) & set(enabled), wake, data.get("filters"))
+                        available = set(assigned) & set(enabled)
+                        if data.get("paired_review") is True and "review" in available:
+                            self.wake_companion(db, node, now, wake)
+                        if not wake:
+                            self.dispatch_idle(db, node, now, available, wake, data.get("filters"))
                     # Only wake a pending local FIX. Admission, budgets and binding remain mandatory.
                     if (not wake and "fix" in assigned and "fix" in enabled
                             and db.execute("SELECT 1 FROM refill WHERE repo=?", (node["repo"],)).fetchone()):
@@ -530,6 +534,20 @@ class Coordinator:
                 return {"ok": True}
             if action == "bind":
                 require(run["phase"] == "selecting" and run["exact"])
+                pair = db.execute("SELECT owner FROM paired_reviews WHERE run=?", (rid,)).fetchone()
+                if pair:
+                    proof = pool_routing.companion(db, run["repo"], pair[0],
+                        pool_meter.cache(now, run["repo"]), now, STALE, set())
+                    if (not proof or data.get("integration") or data.get("exclusive")
+                            or not self.routing.get(run["repo"], {}).get("adaptive")
+                            or data.get("review_owner") != proof["owner"]
+                            or [data.get("number"), data.get("revision")] not in proof["targets"]
+                            or self.node_paused(db, name) or not db.execute(
+                                "SELECT 1 FROM queue WHERE repo=? AND stage='review' AND enabled",
+                                (run["repo"],)).fetchone()):
+                        return {"ok": False}
+                elif "review_owner" in data:
+                    return {"ok": False}
                 if run["stage"] == "merge":
                     # A parallel MERGE is a single direct completion. The worker
                     # must independently elect the very same target before writing.
@@ -566,6 +584,8 @@ class Coordinator:
                                 or db.execute("SELECT 1 FROM bound_integration WHERE run=?", (peer["id"],)).fetchone()):
                             return {"ok": False}
                     db.execute("INSERT INTO bound_integration VALUES(?)", (rid,))
+                    if self.routing.get(run["repo"], {}).get("adaptive"):
+                        pool_routing.offer_reviews(db, rid, data["number"], data, now)
                 number, revision = data["number"], data["revision"]
                 require(type(number) is int and 0 < number < 2**63 and
                         re.fullmatch(r"[a-f0-9]{40}([a-f0-9]{24})?", revision))
@@ -577,6 +597,12 @@ class Coordinator:
                     require(number not in pool_flow.excluded(self.fix_routes, run["repo"], name))
                     require(not any(item["repo"] == run["repo"] and item["number"] == number
                                     for item in self.fix_cooldowns(db, now)))
+                if pair:
+                    try:
+                        if number in self.assigned_reviews(run["repo"], now, reserve=number):
+                            return {"ok": False}
+                    except sqlite3.Error:
+                        return {"ok": False}
                 # A different PR can be admitted only after the first election is durable.
                 db.execute("UPDATE runs SET phase='running',number=?,revision=? WHERE id=?",
                            (number, revision, rid))
@@ -584,6 +610,22 @@ class Coordinator:
                 raise ValueError
             db.execute("UPDATE runs SET seen=? WHERE id=?", (now, rid))
             return {"ok": True}
+
+    def assigned_reviews(self, repo, now, *, reserve=None):
+        """An assigned contributor wins. Withdraw only unclaimed automatic advice at bind."""
+        if not self.team:
+            return set()
+        with closing(sqlite3.connect(self.team.path, timeout=.3)) as team, team:
+            if reserve:
+                team.execute("BEGIN IMMEDIATE")
+            taken = {row[0] for row in team.execute("""SELECT number FROM jobs WHERE repo=? AND stage='review'
+                    AND (state IN ('running','quarantine') OR (state='queued'
+                    AND (automatic IS NOT 1 OR member IS NOT NULL)))""", (repo,))}
+            if reserve and reserve not in taken:
+                team.execute("""UPDATE jobs SET state='cancelled',finished=? WHERE repo=? AND number=?
+                    AND stage='review' AND state='queued' AND automatic=1 AND member IS NULL""",
+                    (now, repo, reserve))
+            return taken
 
     @staticmethod
     def fix_cooldowns(db, now):
@@ -787,6 +829,17 @@ class Coordinator:
             self.wake_stage(db, repo, "merge", now)
             db.execute("INSERT OR REPLACE INTO merge_priority VALUES(?,?,?)", (repo, signature, now))
 
+    def wake_companion(self, db, node, now, wake):
+        """One hint per owner. Never override pauses, admission checks or the provider budget."""
+        owner = db.execute("""SELECT o.run FROM integration_offers o JOIN runs r ON r.id=o.run
+            WHERE r.repo=? AND r.finished IS NULL AND o.expires>? AND o.notified=0
+            AND NOT EXISTS (SELECT 1 FROM paired_reviews p WHERE p.owner=o.run)""",
+            (node["repo"], now)).fetchone()
+        if owner and self.claim(db, node, {"stage": "review", "signed_review": True,
+                                           "paired_review": True}, now, True).get("ok"):
+            db.execute("UPDATE integration_offers SET notified=? WHERE run=?", (now, owner[0]))
+            wake.append("review")
+
     def dispatch_idle(self, db, node, now, available, wake, filters=None):
         """Notify one idle worker. The usual live election and admission still run."""
         repo = node["repo"]
@@ -903,10 +956,13 @@ class Coordinator:
         if (rule and not peers and not recovery
                 and pool_routing.queued_review_due(db, repo, stage, now, STALE)):
             return pool_routing.defer(db, repo, node["name"], stage, "queued review due", now)
-        integration = any(db.execute("SELECT 1 FROM bound_integration WHERE run=?",
-                                     (r["id"],)).fetchone() for r in peers)
+        integration = next((r["id"] for r in peers if db.execute(
+            "SELECT 1 FROM bound_integration WHERE run=?", (r["id"],)).fetchone()), None)
         if integration and stage != "fix":
-            return {"wait": "repository busy"}
+            if (stage != "review" or not exact or not rule or not rule["adaptive"]
+                    or (not check and data.get("paired_review") is not True)
+                    or any(p["id"] != integration and p["stage"] != "fix" for p in peers)):
+                return {"wait": "repository busy"}
         # A scheduled FIX can race a queued MERGE even without a refill
         # notification. Preserve one parallel slot only for FIX work that
         # already started before the request. Never preempt a running task.
@@ -969,6 +1025,18 @@ class Coordinator:
             reason = reason or self.prefer(db, node, stage, now)
             if reason:
                 return pool_routing.defer(db, repo, node["name"], stage, reason, now)
+        paired = None
+        if integration and stage == "review":
+            paired = pool_routing.companion(db, repo, integration, mirror, now, STALE,
+                                            {p["number"] for p in peers} | denied)
+            if paired and self.team:
+                try:
+                    taken = self.assigned_reviews(repo, now)
+                except sqlite3.Error:
+                    return {"wait": "contributor assignments unavailable"}
+                paired["targets"] = [p for p in paired["targets"] if p[0] not in taken]
+            if not paired or not paired["targets"]:
+                return {"wait": "repository busy"}
         preview = pool_meter.preview(mirror, stage, data.get("filters"), now)
         signature = digest(json.dumps(preview, sort_keys=True)) if preview is not None else None
         if check:
@@ -1056,6 +1124,11 @@ class Coordinator:
                     "selecting" if exact else "running", json.dumps(cost), exact))
         db.execute("DELETE FROM budget_wait WHERE name=?", (node["name"],))
         rid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        if stage == "review":
+            db.execute("DELETE FROM paired_reviews WHERE run IN (SELECT id FROM runs WHERE finished IS NOT NULL)")
+            db.execute("DELETE FROM integration_offers WHERE run IN (SELECT id FROM runs WHERE finished IS NOT NULL)")
+            if paired:
+                db.execute("INSERT INTO paired_reviews VALUES(?,?)", (rid, integration))
         if direct:
             db.execute("UPDATE runs SET number=?,revision=? WHERE id=?", (*direct,rid))
         if rule:
@@ -1095,6 +1168,8 @@ class Coordinator:
                 db.execute("INSERT OR REPLACE INTO idle_notice VALUES(?,?,?,?)",
                            (repo, stage, digest(json.dumps(sorted(items))), now))
         reply = {"ticket": token, "excluded": sorted(excluded), "exact": exact}
+        if paired:
+            reply["paired_review"] = paired
         if direct:
             reply["direct_merge"] = direct
         if data.get("confirm_start") is True:

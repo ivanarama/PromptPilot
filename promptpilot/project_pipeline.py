@@ -1924,6 +1924,26 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
     parallel = parallel_content_candidates(config, health)
     excluded = admission_exclusions()
     owner = health.get("integration_owner") or {}
+    raw_pair = os.getenv("PP_POOL_REVIEW_PAIR")
+    if raw_pair:
+        # The two workers have separate local schedulers. Never impersonate
+        # a local replica or elect any fallback from the second worker.
+        from .fallback_handoff import INTEGRATION_REVIEW_STAGES
+        pair = json.loads(raw_pair)
+        if (not os.getenv("PP_POOL_CONFIG") or _configured_replica_count() != 1
+                or not config.get("parallel_content_review") or routing_policy["enabled"]
+                or config.get("review_completion_gate") != "target-v1"
+                or config.get("fallback_handoff") != "target-v1"
+                or owner.get("stage") not in INTEGRATION_REVIEW_STAGES
+                or owner["number"] not in excluded or not isinstance(pair, dict)
+                or pair.get("owner") != [owner["number"], owner["head"]]
+                or not isinstance(pair.get("targets"), list)):
+            return {"action": "wait", "reason": "parallel REVIEW owner unavailable"}
+        candidates = []
+        parallel = [p for p in health.get("parallel_review_candidates", [])
+                    if p["number"] not in excluded and [p["number"], p["head"]] in pair["targets"]]
+        if not parallel:
+            return {"action": "wait", "reason": "no compatible parallel REVIEW target"}
     if (config.get("integration_ci_preflight") is True and candidates
             and owner.get("stage") in ("integration-review", "legacy-integration-review")
             and _target_key(candidates[0]) == _target_key(owner) and owner["number"] not in excluded):
@@ -2090,6 +2110,9 @@ def _dispatch_review(gh, config, item, reservation, election_health, *,
              "snapshot": content_review_digest(snapshot), "epoch": info["hash"],
              "anchor": info["anchor_id"], "depth": depth,
              "completion_gate": completion_gate}
+    if parallel_selected and replica_count == 1 and os.getenv("PP_POOL_REVIEW_PAIR"):
+        owner = election_health["integration_owner"]
+        lease["pool_review_owner"] = [owner["number"], owner["head"]]
     if explicit is not None:
         lease["explicit_full_current_review"] = explicit
     if reservation is not None:

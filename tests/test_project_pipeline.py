@@ -667,6 +667,38 @@ def test_opt_in_parallel_content_review_uses_native_target_gate(tmp_path, monkey
     assert (lease["number"], lease["head"], lease["pipeline_replicas"]) == (42, HEAD, 2)
 
 
+@pytest.mark.parametrize("fault", ["ok", "other_owner", "head", "excluded", "no_list", "opt_out"])
+def test_pool_review_pair_requires_fresh_checker_and_exact_owner(tmp_path, monkeypatch, fault):
+    config = _parallel_optin_config(tmp_path, monkeypatch, 1)
+    owner = dict(number=10, head="b"*40, stage="integration-review")
+    content = dict(number=42, head=HEAD, stage="review", review_depth=0)
+    other = dict(content, number=43)
+    health = dict(state="yellow", integration_owner=owner, review_candidates=[owner], merge_executable=[],
+                  findings=[dict(code="single_flight_barrier", severity="yellow", pr=10)],
+                  content_review_candidates=[other, content], parallel_review_candidates=[other, content])
+    monkeypatch.setenv("PP_POOL_CONFIG", "pool.json")
+    monkeypatch.setenv("PP_PIPELINE_EXCLUDED_NUMBERS", "[10,42]" if fault == "excluded" else "[10]")
+    monkeypatch.setenv("PP_POOL_REVIEW_PAIR", json.dumps(dict(owner=[10, "b"*40], targets=[[42, HEAD]])))
+    if fault == "other_owner":
+        owner["head"] = "c"*40
+    if fault == "head":
+        content["head"] = "d"*40
+    if fault == "no_list":
+        health.pop("parallel_review_candidates")
+    if fault == "opt_out":
+        config["parallel_content_review"] = False
+    monkeypatch.setattr(pp, "run_health", lambda *_args, **_kwargs: health)
+    monkeypatch.setattr("promptpilot.review_routing_policy.off_fence", lambda *_: None)
+    monkeypatch.setattr(pp, "stable_timeline", lambda *_args: snapshot())
+    result = pp.next_review(object(), config)
+    if fault != "ok":
+        assert result["action"] == "wait"
+        return
+    assert result["action"] == "audit" and result["target"] == content
+    lease = pp.decode_signed_lease(result["lease"])
+    assert lease["pool_review_owner"] == [10, "b"*40] and "target_reservation" not in lease
+
+
 def test_parallel_content_review_disables_opt_in_without_checker_allowlist(monkeypatch):
     monkeypatch.setenv("PP_PIPELINE_REPLICAS", "2")
     config = {

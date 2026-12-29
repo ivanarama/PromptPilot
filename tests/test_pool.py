@@ -1253,6 +1253,117 @@ def test_integration_review_only_with_exact_allowlisted_peer(hub,tmp_path,monkey
     assert "wait" in req(2,"check",**review)
 
 
+@pytest.mark.parametrize("fault", ["ok", "old_worker", "stale", "expired", "held", "changed",
+                                   "finished", "lost", "disabled", "pause", "new_owner_head"])
+def test_integration_first_requires_two_matching_elections(hub, tmp_path, monkeypatch, fault):
+    from types import SimpleNamespace
+    from promptpilot import fallback_handoff as fh
+    server, clients, req = hub
+    monkeypatch.setenv("PP_PIPELINE_LEASE_KEY_FILE", str(tmp_path / "key"))
+    server.routing[REPO] = dict(order={}, max_parallel=3, adaptive=True)
+    for name in ("first", "second", "third"):
+        req(None, "assign", node=name, stages=["review", "merge"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    params = dict(offer("review", False), signed_review=True, paired_review=True)
+    owner = dict(number=22, head="a"*40, stage="integration-review", review_depth=0)
+    peer = dict(number=11, head="b"*40, stage="review", review_depth=0)
+    health = dict(state="yellow", integration_owner=owner, review_candidates=[owner], merge_executable=[],
+                  findings=[dict(code="single_flight_barrier", severity="yellow", pr=22)],
+                  content_review_candidates=[peer], parallel_review_candidates=[peer])
+    cfg = dict(repository=REPO, trusted_account="owner", base_branch="main", health_command=["checker"],
+               parallel_content_review=True, review_completion_gate="target-v1", fallback_handoff="target-v1")
+    now = int(time.time())
+    mirror = dict(repo=REPO, mode="app", generation=1, scanned=1, captured=now, last_event=now,
+                  rows={str(p["number"]):dict(p, pr=True, draft=False, labels=[]) for p in [owner, peer]})
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *a: mirror)
+    def attempt(i, reply):
+        client = SimpleNamespace(config=clients[i], call=lambda action, **kw: req(i, action, **kw))
+        return pool_worker.Attempt(client, reply, "review", None)
+    first = attempt(0, req(0, "claim", **params))
+    preflight = fh.create(cfg, health, "review", owner, "integration")
+    route = dict(queue_id="review", mode="skill", preflight=preflight, target=preflight["target"],
+                 next_already_run=True, integration_review_provider="local", gate_command=["gate"])
+    try:
+        assert first.confirm(None, route)
+        assert "wait" in req(1, "check", **offer("merge", False))
+        if fault == "ok":
+            req(None, "idle-dispatch", repo=REPO, enabled=True)
+            hello = dict(available=["review"], paired_review=True)
+            assert not req(1, "hello", **hello, paused=True)["wake"]
+            assert req(1, "hello", **hello)["wake"] == ["review"]
+            assert not req(1, "hello", **hello)["wake"]
+        if fault == "old_worker":
+            params.pop("paired_review")
+        if fault == "stale":
+            mirror["generation"] += 1
+        if fault == "held":
+            mirror["rows"]["11"]["labels"] = ["hold"]
+        reply = req(1, "claim", **params)
+        if fault in ("old_worker", "stale", "held"):
+            assert "wait" in reply
+            return
+        assert reply["paired_review"] == {"owner":[22,"a"*40], "targets":[[11,"b"*40]]}
+        assert 22 in reply["excluded"]
+        args = dict(ticket=reply["ticket"], number=11, revision="b"*40, review_owner=[22,"a"*40])
+        for bad in [dict(integration=True), dict(exclusive=True), dict(number=22), dict(number=12),
+                    dict(review_owner=[22,"c"*40]), dict(revision="c"*40)]:
+            assert not req(1, "bind", **{**args, **bad})["ok"]
+        if fault == "changed":
+            mirror["rows"]["11"]["head"] = "d"*40
+        if fault == "new_owner_head":
+            mirror["rows"]["22"]["head"] = "d"*40
+        if fault == "finished":
+            req(0, "finish", ticket=first.ticket, status="completed", result="ГОТОВО")
+        if fault in ("lost", "expired"):
+            later = now + (150 if fault == "lost" else 7300)
+            monkeypatch.setattr(pool.time, "time", lambda: later)
+            mirror.update(captured=later)
+            assert req(1, "beat", ticket=reply["ticket"], attempt=params["attempt"])["ok"]
+            if fault == "expired":
+                assert req(0, "beat", ticket=first.ticket, attempt=params["attempt"])["ok"]
+        if fault == "disabled":
+            server.routing[REPO]["adaptive"] = False
+        if fault == "pause":
+            req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=False)
+        if fault != "ok":
+            assert not req(1, "bind", **args)["ok"]
+            return
+        second = attempt(1, reply)
+        try:
+            assert not second.confirm(None, route)
+            lease = dict(version=1, number=11, head="b"*40, stage="review", repository=REPO,
+                         expires_at=now+3600, completion_gate="target-v1")
+            def audit():
+                pre = dict(action="audit", target=peer, lease=pp.encode_signed_lease(lease))
+                return second.confirm(None, dict(queue_id="review", mode="tool", preflight=pre))
+            assert not audit()
+            lease["pool_review_owner"] = [22, "a"*40]
+            assert audit()
+            assert "wait" in req(2, "check", **params)
+        finally:
+            second.close(None, False)
+    finally:
+        first.close(None, False)
+
+
+def test_pair_respects_contributor_assignments(hub, tmp_path):
+    import sqlite3
+    from types import SimpleNamespace
+    server, _, _ = hub
+    server.team = SimpleNamespace(path=tmp_path/"team.db")
+    with sqlite3.connect(server.team.path) as db:
+        db.execute("CREATE TABLE jobs(repo,number,stage,state,automatic,member,finished)")
+        for n, state, auto, member in [(1, "queued", 1, None), (2, "running", 1, 7),
+                                       (3, "queued", 0, None), (4, "quarantine", 1, 7)]:
+            db.execute("INSERT INTO jobs VALUES(?,?,'review',?,?,?,NULL)", (REPO,n,state,auto,member))
+        db.commit()
+        assert server.assigned_reviews(REPO, 10) == {2,3,4}
+        assert db.execute("SELECT count(*) FROM jobs WHERE state='cancelled'").fetchone()[0] == 0
+        for n in (1,2,3,4):
+            assert server.assigned_reviews(REPO, 10, reserve=n) == {2,3,4}
+        assert db.execute("SELECT number FROM jobs WHERE state='cancelled'").fetchall() == [(1,)]
+
+
 def test_review_scratch_is_private_and_only_cleaned_after_stop(tmp_path,monkeypatch):
     from types import SimpleNamespace
     root=tmp_path.resolve()

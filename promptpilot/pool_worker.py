@@ -411,6 +411,7 @@ def announce(stop):
                     watch = None
                 reply = client.call("hello", filters=filters, fleet=info, activity=window(), models=", ".join(sorted(models))[:500],
                                     available=list(ready), paused=db.is_paused(), merge_watch=bool(watch),
+                                    paired_review=client.config.get("signed_review") is True,
                                     idle_meter=bool(idle_login), sync=(pi.DB_DIR/'pool-sync.enabled').is_file())
                 if 'sync' in reply:
                     from .pool_sync import save
@@ -564,6 +565,7 @@ def acquire(task):
     review = stage == "review" and client.config.get("signed_review") is True and review_tool(queue)
     if review:
         params["signed_review"] = True
+        params["paired_review"] = True
     if client.config.get("parallel_merge") is True and direct_merge_tool(queue):
         params["direct_merge"] = True
     if client.config.get("adaptive_budget") is True:
@@ -624,6 +626,7 @@ class Attempt:
         self.sharing = stage == "merge" and client.config.get("merge_watch") is True
         self.merge_hint = reply.get("merge_hint") if self.sharing else None
         self.review = stage == "review" and reply.get("exact") is True
+        self.paired_review = reply.get("paired_review") if self.review else None
         self.direct_merge = reply.get("direct_merge") if stage == "merge" and reply.get("exact") else None
         self.excluded = reply["excluded"]
         self.allowed = None
@@ -658,6 +661,9 @@ class Attempt:
             preflight = route.get("preflight") or {}
             recovery = route.get("review_recovery_provider")
             integration = route.get("integration_review_provider")
+            pair = self.paired_review
+            if pair and (integration or recovery or preflight.get("action") != "audit"):
+                return False
             if recovery or integration and "handoff" in preflight:
                 if recovery and (integration or "handoff" not in preflight):
                     return False
@@ -673,6 +679,8 @@ class Attempt:
                     return False
                 peers = [p for p in lease.get("parallel_content", []) if p[0] in self.excluded]
                 extra = {"parallel_content":peers} if peers and not recovery else {}
+                if not recovery and lease.get("parallel_content"):
+                    extra.update(review_choices=lease["parallel_content"], review_until=lease["expires_at"])
                 confirmed = self.client.call("bind", ticket=self.ticket, number=target["number"],
                                              revision=target["head"], integration=True, **extra)["ok"]
                 if confirmed and integration and not recovery:
@@ -691,7 +699,15 @@ class Attempt:
                     or number in self.excluded or number != lease.get("number")
                     or not head or head != lease.get("head") or lease.get("expires_at", 0) <= time.time()):
                 return False
-            confirmed = self.client.call("bind", ticket=self.ticket, number=number, revision=head)["ok"]
+            extra = {}
+            if pair:
+                if (lease.get("pool_review_owner") != pair["owner"]
+                        or [number, head] not in pair["targets"] or pair["owner"][0] not in self.excluded):
+                    return False
+                extra["review_owner"] = pair["owner"]
+            elif "pool_review_owner" in lease:
+                return False
+            confirmed = self.client.call("bind", ticket=self.ticket, number=number, revision=head, **extra)["ok"]
             if confirmed:
                 self.review_expires = lease["expires_at"]
             return confirmed

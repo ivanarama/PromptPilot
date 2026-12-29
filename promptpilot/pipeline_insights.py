@@ -3699,6 +3699,7 @@ def _tool_environment(env_extra=None):
     environment.pop("PP_PROVIDER_OWNERSHIP_KIND", None)
     environment.pop("PP_PIPELINE_TARGET_TOKEN", None)
     environment.pop("PP_PIPELINE_EXCLUDED_NUMBERS", None)
+    environment.pop("PP_POOL_REVIEW_PAIR", None)
     environment.pop("PP_PIPELINE_READY_OWNER_REPO", None)
     environment.pop("PP_TECHNICAL_EXECUTION_NONCE",None)
     if env_extra:
@@ -4239,9 +4240,14 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     }
                 preflight = _tool_preflight(execution, command, working_dir, env_extra=attempt_env)
             else:
-                preflight = (_tool_preflight(execution, command, working_dir,
-                    env_extra={"PP_PIPELINE_EXCLUDED_NUMBERS": json.dumps(exclusions)})
-                    if exclusions else _tool_preflight(execution, command, working_dir))
+                extra = {"PP_PIPELINE_EXCLUDED_NUMBERS": json.dumps(exclusions)} if exclusions else {}
+                if stage == "review" and os.environ.get("PP_POOL_CONFIG"):
+                    from .pool_worker import current
+                    pair = getattr(current.get(), "paired_review", None)
+                    if pair:
+                        extra["PP_POOL_REVIEW_PAIR"] = json.dumps(pair)
+                preflight = (_tool_preflight(execution, command, working_dir, env_extra=extra)
+                             if extra else _tool_preflight(execution, command, working_dir))
         except _GitHubScanLeaseFailure as exc:
             return _budget_defer_route(
                 _replace_admission_with_lease_failure(

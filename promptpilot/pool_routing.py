@@ -5,6 +5,10 @@ import json
 import re
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS integration_offers(
+ run INTEGER PRIMARY KEY, expires INTEGER NOT NULL, targets TEXT NOT NULL, notified INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS paired_reviews(
+ run INTEGER PRIMARY KEY, owner INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS fix_evidence(
  run INTEGER PRIMARY KEY, ci TEXT, cleared INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS intake_signature(
@@ -93,6 +97,47 @@ def target(mirror, repo, number, now):
         return {}
     row = mirror.get("rows", {}).get(str(number), {})
     return row if row.get("number") == number else {}
+
+
+def offer_reviews(db, run, number, data, now):
+    """Retain the signed integration worker's bounded list for this run only."""
+    choices = data.get("review_choices")
+    expires = data.get("review_until")
+    if (not isinstance(choices, list) or not 1 <= len(choices) <= 32
+            or type(expires) is not int or not now < expires <= now + 7260):
+        return
+    seen = {number}
+    for pair in choices:
+        if (not isinstance(pair, list) or len(pair) != 2
+                or type(pair[0]) is not int or not 0 < pair[0] < 2**63 or pair[0] in seen
+                or not isinstance(pair[1], str) or not re.fullmatch("[0-9a-f]{40}", pair[1])):
+            return
+        seen.add(pair[0])
+    db.execute("INSERT INTO integration_offers(run,expires,targets) VALUES(?,?,?)",
+               (run, expires, json.dumps(choices)))
+
+
+def companion(db, repo, owner, mirror, now, stale, excluded):
+    """Narrow the owner's offer. A second, fresh checker election is still required."""
+    row = db.execute("""SELECT r.number,r.revision,o.targets FROM runs r
+        JOIN bound_integration b ON b.run=r.id JOIN integration_offers o ON o.run=r.id
+        WHERE r.repo=? AND r.id=? AND r.stage='review' AND r.phase='running'
+        AND r.exact AND r.finished IS NULL AND r.seen>=? AND o.expires>?""",
+        (repo, owner, now-stale, now)).fetchone()
+    if not row:
+        return None
+    number, head, choices = row
+    def current(n, sha):
+        item = target(mirror, repo, n, now)
+        return (item.get("pr") is True and item.get("head") == sha and item.get("draft") is False
+                and isinstance(item.get("labels"), list)
+                and not set(item["labels"]) & {"hold", "manual", "needs-decision", "changes-requested"})
+    if not current(number, head):
+        return None
+    candidates = [[n, sha] for n, sha in json.loads(choices)
+                  if n not in excluded and current(n, sha)]
+    if candidates:
+        return {"owner": [number, head], "targets": candidates}
 
 
 def changed_target(row, revision, finished, now, previous_ci):
