@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 REPO = 'ivanarama/onebase'
+STOP_GRACE = 180  # The remote transaction also enforces this minimum independently.
 
 
 def transact(db, repo, action, data):
@@ -217,7 +218,7 @@ def verify(row, p):
 
 
 def cancel_unpublished(call, row):
-    if (not row.get('legacy_stop') or not row.get('finished') or row['finished']>time.time()-180
+    if (not row.get('legacy_stop') or not row.get('finished') or row['finished']>time.time()-STOP_GRACE
             or row.get('pr') is not None or row.get('revision') is not None):
         return 'no_unique_draft'
     n,login=row['number'],row['login'].lower()
@@ -245,7 +246,7 @@ def cancel_unpublished(call, row):
 
 def released_stop(row, released_job, now):
     return bool(released_job and row.get('job')==released_job and row.get('job_state')=='cancelled'
-                and row.get('legacy_stop') and row.get('finished') and now-86400<=row['finished']<=now-180
+                and row.get('legacy_stop') and row.get('finished') and now-86400<=row['finished']<=now-STOP_GRACE
                 and row.get('pr') is None and row.get('revision') is None)
 
 
@@ -377,12 +378,19 @@ def main():
             late=released_stop(rows.get(n,{}),released,time.time())
             if n in rows and (rows[n].get('job_state')=='quarantine' or late) and rows[n]['phase']=='taken':
                 if last.get('job')!=rows[n]['job'] or time.time()>=last.get('next',0):
-                    delay=1800 if late and time.time()-rows[n]['finished']>1800 else 300
-                    entry=dict(job=rows[n]['job'],next=int(time.time())+delay,result='retry')
+                    checked=int(time.time())
+                    delay=1800 if late and checked-rows[n]['finished']>1800 else 300
+                    entry=dict(job=rows[n]['job'],next=checked+delay,result='retry')
                     if late:
                         entry['released_job']=released
                     recovery[key]=entry
                     entry['result']=recover(call,rows[n],released_job=released)
+                    # A Draft may appear shortly after an old client reports STOP.
+                    # Recheck once at the end of the grace period, then back off.
+                    finished=rows[n].get('finished')
+                    if (entry['result']=='no_unique_draft' and rows[n].get('legacy_stop')
+                            and finished and 0<=checked-finished<STOP_GRACE):
+                        entry['next']=finished+STOP_GRACE
                     if entry['result']=='cancelled_unpublished':
                         entry['released_job']=rows[n]['job']
             elif n in rows:

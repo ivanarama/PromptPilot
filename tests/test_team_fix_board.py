@@ -157,6 +157,28 @@ def test_late_draft_requires_exact_released_stop(stopped,case):
         assert (after['job_state'],after['pr'])==('cancelled',None)
 
 
+def test_scheduler_rechecks_legacy_stop_at_end_of_grace(stopped,tmp_path,monkeypatch):
+    import sys
+    team,call,row,replies=stopped
+    now=int(board.time.time())
+    with sqlite3.connect(team.path) as db:
+        db.execute("""UPDATE jobs SET started=?,finished=?,report='Execution stopped: fix:stop'
+                      WHERE id=?""",(now-46,now,row['job']))
+    monkeypatch.setattr(board,'__file__',str(tmp_path/'board.py'))
+    monkeypatch.setattr(sys,'argv',['board','--host','local','--issues','12'])
+    monkeypatch.setattr(board,'remote',lambda host,action,data:call(action,data))
+    pr=replies['pulls'].pop()
+    for tick in (74,179,180):
+        monkeypatch.setattr(board.time,'time',lambda:now+tick)
+        if tick==179:
+            replies['pulls'].append(pr)
+        assert not board.main()
+        after=call('read')[0]
+        assert after['job_state']==('submitted' if tick==180 else 'quarantine')
+        assert after['hold_event']==row['hold_event'] and after['job']==row['job']
+    assert after['pr']==90
+
+
 def test_scheduler_tracks_only_its_own_releases(stopped,tmp_path,monkeypatch):
     import json
     import sys
