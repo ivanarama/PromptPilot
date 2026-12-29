@@ -673,8 +673,11 @@ class Attempt:
                     return False
                 peers = [p for p in lease.get("parallel_content", []) if p[0] in self.excluded]
                 extra = {"parallel_content":peers} if peers and not recovery else {}
-                return self.client.call("bind", ticket=self.ticket, number=target["number"],
-                                        revision=target["head"], integration=True, **extra)["ok"]
+                confirmed = self.client.call("bind", ticket=self.ticket, number=target["number"],
+                                             revision=target["head"], integration=True, **extra)["ok"]
+                if confirmed and integration and not recovery:
+                    self.review_expires = lease["expires_at"]
+                return confirmed
             if preflight.get("action") != "audit":
                 # Escalation and integration skills may re-elect. Require sole ownership.
                 return self.client.call("bind", ticket=self.ticket, exclusive=True)["ok"]

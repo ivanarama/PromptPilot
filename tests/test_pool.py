@@ -1983,7 +1983,8 @@ def test_integration_handoff_waits_for_parallel_fix(hub, integration, auto, stat
     assert req(0, "hello", available=["merge"])["wake"] == []
 
 
-def test_bound_integration_only_allows_another_fix(hub, tmp_path, monkeypatch):
+@pytest.mark.parametrize("target_stage", ["integration-review", "legacy-integration-review"])
+def test_bound_integration_only_allows_another_fix(hub, tmp_path, monkeypatch, target_stage):
     from types import SimpleNamespace
     from promptpilot import fallback_handoff as fh
     _, clients, req = hub
@@ -1995,7 +1996,7 @@ def test_bound_integration_only_allows_another_fix(hub, tmp_path, monkeypatch):
     reply = req(1, "claim", **offer("review", False), signed_review=True)
     attempt = pool_worker.Attempt(client, reply, "review", None)
     try:
-        target = dict(stage="integration-review", number=42, head="a"*40)
+        target = dict(stage=target_stage, number=42, head="a"*40)
         issued = int(time.time())
         signed = dict(version=1, purpose=fh.PROTOCOL, stage="review", repository=REPO, target=target,
                       config_sha256="b"*64, issued_at=issued, expires_at=issued+3600)
@@ -2005,7 +2006,19 @@ def test_bound_integration_only_allows_another_fix(hub, tmp_path, monkeypatch):
         route = dict(queue_id="review", mode="skill", preflight=preflight, target=target,
                      next_already_run=True, integration_review_provider="local", gate_command=["gate"])
         assert not attempt.confirm(None, dict(route, target=dict(target, number=43)))
+        assert not getattr(attempt, "review_expires", None)
+        with monkeypatch.context() as m:
+            m.setattr(client, "call", lambda *args, **kwargs: {"ok": False})
+            assert not attempt.confirm(None, route)
+            assert not getattr(attempt, "review_expires", None)
         assert attempt.confirm(None, route)
+        assert attempt.review_expires == signed["expires_at"]
+        client.config["review_scratch_dir"] = str(tmp_path.resolve())
+        monkeypatch.setattr(pool_worker.shutil, "disk_usage", lambda _: SimpleNamespace(free=8*1024**3))
+        env = {}
+        pool_worker.review_scratch(attempt, env)
+        assert env["GOTMPDIR"] == env["TEMP"] == str(attempt.scratch[1])
+        pool_worker.cleanup_review_scratch(attempt)
         assert "wait" in req(2, "check", **offer("review", False), signed_review=True)
         assert "wait" in req(0, "check", **offer("merge", False))
         assert req(0, "claim", **offer())["excluded"] == [42]
