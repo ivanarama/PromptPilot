@@ -80,6 +80,48 @@ def test_coordinator_reviews_paginate_and_avoid_occupied_pr(tmp_path):
         assert db.execute("select number from jobs").fetchall()==[(2,)]
 
 
+def test_empty_integrating_catalog_only_offers_current_public_advisories(tmp_path):
+    import json
+    b=pool_team.Team(tmp_path/"db")
+    repo=mod.REPO
+    b.call("feed",dict(repo=repo,stage="review",enabled=True))
+    now=int(mod.time.time())
+    src=tmp_path/"catalog.db"
+    stages={k:dict(items=[[i,2,0,0] for i in ids]) for k,ids in
+            dict(review=range(1,12),human=[6],ship=[7],merge=[8]).items()}
+    mirror=dict(repo=repo,mode='app',captured=now,scanned=4,generation=4,rows={
+        str(i):dict(number=i,pr=True,head='a'*40,ci='SUCCESS',draft=False,labels=[],
+                    merge_state='CLEAN') for i in range(1,12)})
+    mirror['rows']['3']['merge_state']='DIRTY'
+    mirror['rows']['4']['ci']='PENDING'
+    mirror['rows']['5']['labels']=['hold']
+    with sqlite3.connect(src) as db:
+        db.execute("create table catalog(repo,captured,producer,entries)")
+        db.execute("create table intake(name,captured,report)")
+        db.execute("create table runs(repo,number,finished)")
+        db.execute("insert into catalog values(?,?,?,?)",(repo,now,'mac',json.dumps({"review":[]})))
+        db.execute("insert into intake values(?,?,?)",('mac',now-1,json.dumps(dict(stages=stages))))
+        db.execute("insert into runs values(?,9,null)",(repo,))
+    calls=[]
+    def github(path):
+        calls.append(path)
+        return [dict(number=i,state='open',draft=False,labels=[],user=dict(login="ivanarama"),
+                     locked=i==10,assignees=[],base=dict(ref='main',repo=dict(full_name=repo,private=False)),
+                     head=dict(repo=dict(full_name=repo),sha=('b' if i==2 else 'a')*40))
+                for i in range(1,12)]
+    with sqlite3.connect(b.path,uri=True) as db:
+        db.execute("insert into team_exclusions values(?,?,?,?)",(repo,'review',11,'hold'))
+        db.commit()
+        assert not mod.coordinator_reviews(db,github,src,mirror)
+        with sqlite3.connect(src) as p:
+            p.execute("update intake set captured=?",(now,))
+        for bad in (dict(generation=5),dict(captured=now-901),dict(failure='timeout')):
+            assert not mod.coordinator_reviews(db,github,src,dict(mirror,**bad))
+        assert not calls
+        assert mod.coordinator_reviews(db,github,src,mirror)==[1]
+        assert db.execute("select stage,number,state from jobs").fetchall()==[('review',1,'queued')]
+
+
 def test_managed_triage(tmp_path):
     b=pool_team.Team(tmp_path/"db")
     repo=mod.REPO

@@ -88,7 +88,7 @@ def has_source(item, comments):
     return any(re.search(r"\b(?:internal|cmd)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.(?:go|js):[1-9]\d{0,5}\b", t) for t in texts)
 
 
-def review_buffer(db, checked=None, *, coordinator=False):
+def review_buffer(db, checked=None, *, coordinator=False, advisory=None):
     """A catalog nominates PRs. Only a fresh public GitHub read renews an offer."""
     repo = 'ivanarama/onebase'
     now = int(time.time())
@@ -110,7 +110,21 @@ def review_buffer(db, checked=None, *, coordinator=False):
         row = db.execute("SELECT captured,entries FROM catalog WHERE repo=?", (repo,)).fetchone()
         if not row or not now-21600 < row[0] <= now:
             return []
-        candidates = json.loads(row[1]).get('review') or []
+        catalog = json.loads(row[1])
+        candidates = catalog.get('review') or []
+        if coordinator and advisory and catalog.get('review') == [] and now-row[0] < 900:
+            # The integration lane can have no executable work even though
+            # independent PRs are available for advisory, read-only reports.
+            # Never use a different node's diagnostics or an earlier scan.
+            intake = db.execute("""SELECT i.report FROM pool.catalog c JOIN pool.intake i
+                ON c.producer=i.name AND c.captured=i.captured
+                WHERE c.repo=? AND c.captured=?""", (repo, row[0])).fetchone()
+            if intake:
+                stages = json.loads(intake[0])['stages']
+                occupied.update(abs(item[0]) for stage in ('human','ship','merge')
+                                for item in stages.get(stage, {}).get('items', []))
+                candidates = [item[0] for item in stages.get('review', {}).get('items', [])
+                              if item[0] in advisory]
         result = []
         for n in candidates:
             if type(n) is not int or not 0 < n < 10**9 or n in occupied:
@@ -145,7 +159,7 @@ def renew_reviews(host, github):
     return offer_reviews(send,github)
 
 
-def offer_reviews(send, github):
+def offer_reviews(send, github, *, advisory=None):
     wanted = set(send())
     if not wanted:
         return []
@@ -162,16 +176,32 @@ def offer_reviews(send, github):
                 and p['draft'] is False and p['base']['ref']=='main'
                 and p['base']['repo']['full_name']==REPO and p['base']['repo']['private'] is False
                 and p['head']['repo'] and p['head']['repo']['full_name']==REPO
-                and p['user']['login']==REPO.split('/')[0] and p['labels']==[]]
+                and p['user']['login']==REPO.split('/')[0] and p['labels']==[]
+                and (not advisory or p['number'] not in advisory or
+                     (p['head'].get('sha')==advisory[p['number']] and p.get('assignees')==[]
+                      and p.get('locked') is False))]
     return send((stamp,verified)) if verified else []
 
 
-def coordinator_reviews(db, github, pool_path):
+def advisory_heads(mirror, now):
+    if (not mirror or mirror.get('repo') != REPO or mirror.get('mode') != 'app'
+            or mirror.get('failure') or not 0 <= now - mirror.get('captured', 0) < 900
+            or mirror.get('scanned') is None or mirror['scanned'] != mirror.get('generation')):
+        return {}
+    return {row['number']: row['head'] for row in mirror['rows'].values()
+            if row.get('pr') and row.get('draft') is False and row.get('labels') == []
+            and not row.get('review') and row.get('ci') == 'SUCCESS'
+            and row.get('merge_state') in ('CLEAN', 'BEHIND')
+            and re.fullmatch('[a-f0-9]{40}', row.get('head') or '')}
+
+
+def coordinator_reviews(db, github, pool_path, mirror=None):
     db.execute("ATTACH DATABASE ? AS pool", (pool_path.resolve().as_uri()+"?mode=ro",))
     try:
+        advisory=advisory_heads(mirror, int(time.time()))
         def send(checked=None):
-            return review_buffer(db,checked,coordinator=True)
-        result=offer_reviews(send,github)
+            return review_buffer(db,checked,coordinator=True,advisory=advisory)
+        result=offer_reviews(send,github,advisory=advisory)
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS team_review_service(repo TEXT PRIMARY KEY,seen INTEGER)")
             db.execute("INSERT OR REPLACE INTO team_review_service VALUES(?,?)",(REPO,int(time.time())))
