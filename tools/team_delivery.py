@@ -61,8 +61,7 @@ def check_draft(row,trusted,pr,sha):
     check(pr.get('maintainer_can_modify') is True and not pr.get('locked'),'author control')
 
 
-def returned_files(pr, files):
-    """Validate a documented correction for a receipt or read-only report, never CI or Ready."""
+def split_documents(pr,files):
     check(len(files)==pr['changed_files'] and len({f['filename'] for f in files})==len(files),'partial diff')
     code=[]
     for f in files:
@@ -76,11 +75,17 @@ def returned_files(pr, files):
               and sum(line.startswith('-') for line in patch.splitlines())==f['deletions'],
               'invalid documentation patch')
     check(code,'no code')
+    return code
+
+
+def returned_files(pr, files):
+    """Validate a documented correction for a receipt or read-only report, never CI or Ready."""
+    code=split_documents(pr,files)
     ci.check_files(dict(changed_files=len(code)),code)
     return code
 
 
-def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False):
+def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False,feedback_only=False):
     check_draft(row,trusted,pr,sha)
     issue=b.api(f"issues/{row['number']}")
     event=b.event(row['number'])
@@ -93,11 +98,16 @@ def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False):
     if receipt:
         check(not advisory and not tests,'receipt scope')
         returned_files(pr,files)
-    elif advisory:
-        # This input is only for a local report. Never feed it to operate() or CI.
+    elif advisory or feedback_only:
+        # This input can never authorize CI, branch writes or Ready.
         # Keep the full patch in the report. A documented correction must pass
         # the receipt policy and the existing completeness checks on the code.
-        code=returned_files(pr,files) if any(f['filename'].startswith('docs/') for f in files) else files
+        if feedback_only:
+            code=split_documents(pr,files)
+            check(all(re.fullmatch(r'internal/(?:ui(?:/static)?|widget|configfmt|configcheck|cli|query|dsl/interpreter)/[a-zA-Z0-9_-]+\.(?:go|js)',
+                                   f['filename']) for f in code),'manual feedback scope')
+        else:
+            code=returned_files(pr,files) if any(f['filename'].startswith('docs/') for f in files) else files
         check(len(files)==pr['changed_files'] and all(
             f['status'] in ('modified','added') and not f.get('previous_filename')
             and re.fullmatch(r'(?:internal|tools|e2e)/(?:[a-zA-Z0-9_-]+/)+[a-zA-Z0-9_.-]+\.(?:go|js|json)',f['filename'])
@@ -107,7 +117,7 @@ def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False):
     else:
         ci.check_files(pr,files)
     check(all('\x00' not in x['patch'] for x in files)
-          and any(x['filename'].endswith(('_test.go','_test.js','.spec.js') if advisory else '_test.go')
+          and any(x['filename'].endswith(('_test.go','_test.js','.spec.js') if advisory or feedback_only else '_test.go')
                   and x['additions']>0 for x in files),'tests required')
     if tests:
         check(green(b.api(f'commits/{sha}/check-runs?filter=latest&per_page=100'),sha),'ci pending or failed')
@@ -356,7 +366,32 @@ def resync_wait(row,entry,main,now,previous_at):
     return max(0,entry['quiet_since']+1800-now,previous_at+7200-now if previous_at else 0)
 
 
-def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0):
+def followup_kind(row,trusted,entry):
+    """An owner report may nominate a draft for a second, blind review only."""
+    a=entry.get('advice',{})
+    if (trusted.get('technical_followup') is not True or trusted.get('owner_report') is not True
+            or row.get('acceptance')!='owner' or entry.get('advice_state')!='reported'
+            or not row.get('job') or entry.get('advice_job')!=row['job']
+            or a.get('head')!=row['revision'] or not a.get('updated')
+            or entry.get('sync_requested') or entry.get('ready_requested')):
+        return None
+    if entry.get('state')=='independent review' and a.get('outcome')=='ready':
+        return 'ready'
+    if entry.get('state') in ('path or binary','independent review') and a.get('outcome')=='revise':
+        return 'revise'
+    return None
+
+
+def followup_due(row,trusted,stage,entry,saved,now):
+    if (stage!='owner' or not followup_kind(row,trusted,entry)
+            or entry.get('followup_next',0)>now or entry.get('followup_done')):
+        return False
+    if entry.get('confirmation',{}).get('audit_started'):
+        return bool(entry['confirmation'].get('audit'))
+    return report_slot(trusted,saved,now)
+
+
+def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,followup=False):
     n,sha=row['pr'],row['revision']
     path=f'pulls/{n}'
     pr=b.api(path)
@@ -364,6 +399,12 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0):
         return 'in_review' if pr['state']=='open' else 'closed'
     head=pr['head']['sha']
     check(re.fullmatch('[0-9a-f]{40}',head) and re.fullmatch('[0-9a-f]{40}',sha),'sha')
+    kind=None
+    if followup:
+        kind=followup_kind(row,trusted,entry)
+        check(kind and head==sha and entry['advice']['updated']==pr['updated_at'],'stale nomination')
+    elif row.get('acceptance')=='owner' and head==sha:
+        return 'owner'
     if head!=sha:
         reply=row.get('acceptance') in ('revision','ci_fix') and not entry.get('sync_requested')
         if reply:
@@ -372,11 +413,15 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0):
         else:
             check(entry.get('sync_requested') and entry.get('previous')==sha and entry.get('job')==row['job']
                   and verify_parents(b.api('commits/'+head),head,sha,entry['base']),'author updated')
-        _,files=inspect(row,trusted,pr,head,False,**({'receipt':True} if reply else {}))
+        confirmed_reply=(reply and row.get('acceptance')=='revision'
+                         and entry.get('followup_state')=='revision'
+                         and entry.get('advice_job')==row['job'] and trusted.get('technical_followup') is True)
+        receipt={'feedback_only':True} if confirmed_reply else {'receipt':True}
+        _,files=inspect(row,trusted,pr,head,False,**(receipt if reply else {}))
         fresh=b.api(path)
         check_draft(row,trusted,fresh,head)
         if reply:
-            check(inspect(row,trusted,fresh,head,False,receipt=True)[1]==files,'correction changed')
+            check(inspect(row,trusted,fresh,head,False,**receipt)[1]==files,'correction changed')
         check(fresh['base']['sha']==pr['base']['sha'] and fresh['head']['ref']==pr['head']['ref']
               and fresh['updated_at']==pr['updated_at'] and read()==row,'head changed')
         if not apply:
@@ -387,7 +432,11 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0):
     check(pr.get('mergeable') is True and pr['mergeable_state'] in ('behind','clean','blocked','unstable'),'conflict or unknown')
     if entry.get('sync_requested') or entry.get('ready_requested'):
         return 'verify_previous_request'
-    issue,files=inspect(row,trusted,pr,sha)
+    scope={'feedback_only':True} if kind=='revise' else {}
+    issue,files=inspect(row,trusted,pr,sha,**scope)
+    if followup:
+        check(supported(entry['advice'],files,kind) and
+              revision_note(dict(entry['advice'],outcome='revise'),files),'invalid nomination')
     main=b.api('commits/main')['sha']
     behind=sync_required(pr,main,sha)
     check(b.api('contents/'+ci.WORKFLOW+'?ref='+main)['sha']==ci.WORKFLOW_BLOB,'workflow changed')
@@ -398,41 +447,68 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0):
     reviews=b.api(path+'/reviews?per_page=100')
     check(len(reviews)<100 and not any(r['state']=='CHANGES_REQUESTED' for r in reviews),'review requested')
     if not apply:
+        if followup:
+            return 'eligible_confirmation'
         return 'eligible_sync' if behind else 'eligible_audit'
     check(b.gh('user')['login'].lower()=='ivanarama','identity')
     proof=hashlib.sha256(json.dumps([row['job'],sha,issue['updated_at'],pr['body'],files],
                                   sort_keys=True,ensure_ascii=False).encode()).hexdigest()
-    if not entry.get('audit'):
-        check(not entry.get('audit_started'),'audit interrupted')
-        host=audit_target(entry.get('state')=='memory_wait')
-        if not host:
+    # Keep previous reports and the original audit immutable. The second
+    # reviewer receives upstream excerpts and the patch, never the first vote.
+    review=entry.setdefault('confirmation',{}) if followup else entry
+    if (kind=='ready' and behind and row.get('sync_previous')
+            and entry.get('followup_state') in ('wait_stable_main','sync_capacity')
+            and review.get('audit',{}).get('outcome')=='ready' and review.get('base')!=main
+            and review.get('job')==row['job'] and review.get('audit_input')==proof
+            and review.get('description')==pr['updated_at'] and not entry.get('superseded_confirmation')):
+        # A new main invalidates the vote. Wait for it to settle before spending
+        # one more review, then let the normal interval guard admit that review.
+        if not resync_wait(row,entry,main,int(time.time()),previous_at):
+            entry['superseded_confirmation']=entry.pop('confirmation')
+        return 'wait_stable_main'
+    if not review.get('audit'):
+        check(not review.get('audit_started'),'audit interrupted')
+        host=audit_target(entry.get('followup_state' if followup else 'state')=='memory_wait')
+        if not host or (followup and trusted.get('remote_reports_only') is True and host=='local'):
             return 'memory_wait'
         payload=review_payload(issue,pr,files,main)
-        entry['audit_host']=host
-        entry['audit_started']=int(time.time())
+        if followup:
+            check(read()==row,'assignment changed')
+        review['audit_host']=host
+        review['audit_started']=int(time.time())
         save()
         answer=verdict(payload) if host=='local' else verdict(payload,host)
-        entry.update(audit=answer,base=main,job=row['job'],description=pr['updated_at'],audit_input=proof)
+        review.update(audit=answer,base=main,job=row['job'],description=pr['updated_at'],audit_input=proof)
         save()
-    answer=entry.get('audit',{})
-    check(entry.get('job')==row['job'] and entry.get('audit_input')==proof,'stale audit')
+    answer=review.get('audit',{})
+    check(review.get('job')==row['job'] and review.get('audit_input')==proof,'stale audit')
     note=revision_note(answer,files)
+    if followup:
+        check(review['base']==main and review['description']==pr['updated_at'],'stale confirmation')
+        check(supported(answer,files,kind) and revision_note(dict(answer,outcome='revise'),files),
+              'reviewers disagree')
+        if kind=='revise':
+            check(note and all(answer[k]==entry['advice'][k] for k in ('file','quote'))
+                  and answer['file']+' — '+' '.join(answer['reason'].split())==note,
+                  'finding mismatch')
     if not note:
         check(supported(answer,files),'independent review')
         if not behind:
-            check(entry['base']==main and entry['description']==pr['updated_at'],'stale audit')
+            check(review['base']==main and review['description']==pr['updated_at'],'stale audit')
         elif resync_wait(row,entry,main,int(time.time()),previous_at):
             return 'wait_stable_main'
     fresh=b.api(path)
-    issue2,files2=inspect(row,trusted,fresh,sha)
+    issue2,files2=inspect(row,trusted,fresh,sha,**scope)
     check(issue2['updated_at']==issue['updated_at'] and fresh['updated_at']==pr['updated_at']
           and fresh['mergeable'] is True and fresh['mergeable_state']==pr['mergeable_state']
           and fresh['base']['sha']==pr['base']['sha'] and files2==files,'target changed')
     check(read()==row,'assignment changed')
     check(b.api('commits/main')['sha']==main,'main changed')
     if note:
-        check(call('acceptance',dict(row,decision='revision',note=note)),'assignment changed')
+        check(call('confirmed_revision' if followup else 'acceptance',
+                   dict(row,decision='revision',note=note)),'assignment changed')
         return 'revision'
+    check(not scope,'feedback cannot authorize publication')
     if behind:
         if not capacity():
             return 'sync_capacity'
@@ -467,17 +543,21 @@ def sync_capacity(saved,jobs,phase,now):
     return len(waiting)<2
 
 
-def report_due(row,trusted,stage,entry,saved,now):
-    if (not trusted or trusted.get('owner_report') is not True or stage!='owner'
-            or row.get('acceptance')!='owner' or entry.get('advice_started')
-            or entry.get('advice_next',0)>now):
-        return False
+def report_slot(trusted,saved,now):
     # Only an opt-in remote lane may shorten the gap. Never catch up on restart.
     remote = trusted.get('remote_reports_only') is True
     gap = trusted.get('remote_interval',900) if remote else 900
     if type(gap) is not int or not 300 <= gap <= 900:
         gap = 900
-    if any(v.get('advice_started',0)>now-gap for v in saved.values()):
+    return not any(v.get('advice_started',0)>now-gap or v.get('confirmation',{}).get('audit_started',0)>now-gap
+                   for v in saved.values())
+
+
+def report_due(row,trusted,stage,entry,saved,now):
+    remote=trusted.get('remote_reports_only') is True if trusted else False
+    if (not trusted or trusted.get('owner_report') is not True or stage!='owner'
+            or row.get('acceptance')!='owner' or entry.get('advice_started')
+            or entry.get('advice_next',0)>now or not report_slot(trusted,saved,now)):
         return False
     if entry.get('advice_state')=='memory_wait':
         host=audit_target(True)
@@ -524,6 +604,14 @@ def report_text(jobs,phase,saved,now):
                 detail+=' · Проверить журнал запуска'
             elif row.get('acceptance')=='owner' and not entry.get('advice_started'):
                 detail+=' · Нет заключения'
+        state=entry.get('followup_state')
+        if state and entry.get('advice_job')==row['job']:
+            detail+=' · '+{'revision':'Замечание доставлено в кабинет','ready':'Передано в REVIEW',
+                            'sync_requested':'Запрошено обновление ветки','sync_capacity':'Ожидает CI',
+                            'memory_wait':'Ожидает свободного исполнителя',
+                            'wait_stable_main':'Ожидает стабильного main',
+                            'reviewers disagree':'Оценки не совпали','finding mismatch':'Замечания различаются'
+                            }.get(state,'Требуется разбор')
         lines.extend(('',line,detail))
     return '\n'.join(lines)+'\n'
 
@@ -565,6 +653,9 @@ def main():
         return phases.get((row['job'],row['revision']))
     def order(n):
         e=saved.get(str(n)+'-'+jobs[n]['revision'],{})
+        trusted=policy.get(str(jobs[n]['member']))
+        if trusted and followup_due(jobs[n],trusted,phase(n),e,saved,now):
+            return (1 if e['advice']['outcome']=='ready' else 3,e.get('followup_next',0),n)
         return (0 if phase(n)=='changed' else 4 if phase(n)=='owner' and e.get('state')=='independent review'
                 else 5 if phase(n)=='owner' else 1 if phase(n)=='audit' or e.get('audit') else
                 2 if phase(n)=='failure' else 3,
@@ -580,6 +671,19 @@ def main():
                 call('attention',dict(row,phase=phase(n)))
             continue
         entry=saved.setdefault(str(n)+'-'+row['revision'],{})
+        if followup_due(row,trusted,phase(n),entry,saved,now):
+            try:
+                state=operate(row,trusted,call,lambda:rows().get(n),save,entry,args.apply,
+                              capacity=lambda:sync_capacity(saved,jobs,phase,int(time.time())),
+                              previous_at=sync_time(saved,row),followup=True)
+            except Exception as exc:
+                state=str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
+            retry=state in ('memory_wait','wait_stable_main','sync_capacity',
+                            'CalledProcessError','TimeoutExpired','ci pending or failed','conflict or unknown')
+            entry.update(followup_state=state,followup_next=int(time.time())+600,followup_done=not retry)
+            save()
+            print(n,'confirmation',state,flush=True)
+            break
         if report_due(row,trusted,phase(n),entry,saved,now):
             try:
                 state=owner_report(row,trusted,lambda:rows().get(n),save,entry,args.apply)

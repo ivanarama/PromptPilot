@@ -142,6 +142,35 @@ def test_acceptance_cannot_replace_a_job_or_confer_owner_identity(stopped):
     assert fresh['acceptance'] is fresh['sync_previous'] is fresh['sync_base'] is None
 
 
+def test_only_current_technical_deferral_can_be_returned_once(stopped):
+    team,call,row,_=stopped
+    now=int(board.time.time())
+    sha='a'*40
+    with sqlite3.connect(team.path) as db:
+        db.execute("UPDATE jobs SET state='submitted',revision=?,pr=90 WHERE id=?",(sha,row['job']))
+        db.execute("""CREATE TABLE IF NOT EXISTS team_delivery(
+                    job INTEGER PRIMARY KEY,pr INTEGER,revision TEXT,phase TEXT,checked INTEGER)""")
+        db.execute("INSERT INTO team_delivery VALUES(?,90,?,'owner',?)",(row['job'],sha,now-1801))
+    assert call('acceptance',dict(call('read')[0],decision='owner',note='path or binary'))
+    data=dict(call('read')[0],decision='revision',note='internal/ui/x.go — Обработка неполна')
+    assert not call('confirmed_revision',data)
+    with sqlite3.connect(team.path) as db:
+        db.execute('UPDATE team_delivery SET checked=?',(now,))
+        db.execute("UPDATE team_acceptance SET note='manual inspection'")
+    assert not call('confirmed_revision',data)
+    with sqlite3.connect(team.path) as db:
+        db.execute("UPDATE team_acceptance SET note='path or binary'")
+    for k,v in [('decision','ready'),('acceptance',None),('job',999),('pr',91),('revision','b'*40),
+                ('hold_event',0),('held_stamp','changed'),('login','other'),('note','line\nbreak')]:
+        assert not call('confirmed_revision',dict(data,**{k:v}))
+    assert not call('acceptance',data)
+    assert call('confirmed_revision',data)
+    assert not call('confirmed_revision',data)
+    assert call('read')[0]['acceptance']=='revision'
+    assert call('reply_head',dict(data,updated_head='b'*40,base='c'*40))
+    assert call('read')[0]['acceptance'] is None
+
+
 def test_sync_only_rebinds_the_verified_submission_once(stopped):
     team,call,row,_=stopped
     with sqlite3.connect(team.path) as db:

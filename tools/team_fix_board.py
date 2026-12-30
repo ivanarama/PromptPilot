@@ -78,12 +78,30 @@ def transact(db, repo, action, data):
         if not row or (row['phase'],row['requested'],row['member']) != (
                 data['phase'],data['requested'],data['member']):
             return False
-        if action == 'acceptance' and row['phase']=='taken':
+        if action in ('acceptance','confirmed_revision') and row['phase']=='taken':
             decision,note=data['decision'],data['note']
             if (decision not in ('owner','revision','ci_fix') or not isinstance(note,str)
                     or not 0<len(note)<=320 or not note.isprintable()
                     or not row['hold_event'] or any(row[k]!=data[k] for k in ('job','hold_event','held_stamp'))):
                 return False
+            if action=='confirmed_revision':
+                # Only the trusted owner process may replace its own technical
+                # deferral. Never turn a dashboard report into approval.
+                if decision!='revision' or data.get('acceptance')!='owner':
+                    return False
+                return db.execute("""UPDATE team_acceptance SET decision='revision',note=?,checked=?
+                    WHERE job=? AND pr=? AND revision=? AND decision='owner'
+                    AND note IN ('path or binary','independent review')
+                    AND EXISTS(SELECT 1 FROM jobs j JOIN members m ON j.member=m.id AND m.repo=j.repo
+                        JOIN team_delivery d ON d.job=j.id AND d.pr=j.pr AND d.revision=j.revision
+                        WHERE j.repo=? AND j.number=? AND j.stage='fix' AND j.state='submitted'
+                        AND j.id=team_acceptance.job AND j.pr=team_acceptance.pr
+                        AND j.revision=team_acceptance.revision AND j.member=?
+                        AND m.login=? AND m.revoked=0 AND m.expires>? AND ','||m.stages||',' LIKE '%,fix,%'
+                        AND d.phase='owner' AND d.checked BETWEEN ? AND ?
+                        AND NOT EXISTS(SELECT 1 FROM team_exclusions WHERE repo=j.repo AND number=j.number))""",
+                    (note,now,row['job'],data['pr'],data['revision'],repo,n,row['member'],
+                     data['login'],now,now-1800,now)).rowcount==1
             return db.execute("""INSERT INTO team_acceptance
                 SELECT j.id,j.pr,j.revision,?,?,? FROM jobs j JOIN members m ON j.member=m.id
                 WHERE j.repo=? AND j.number=? AND j.stage='fix' AND j.state='submitted'

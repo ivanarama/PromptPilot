@@ -145,6 +145,176 @@ def test_read_only_report_limits_and_assignment_change(runner):
     assert len(calls)==1 and 'advice' not in entry and not writes
 
 
+@pytest.mark.parametrize('mode', ['revision','ready','sync','different_line','different_file','manual',
+                                  'disagree','stale','replacement','too_long','unsafe','no_opt_in',
+                                  'remote_only','manual_hold','missing_proof','capacity','dry'])
+def test_blind_followup_never_uses_advice_as_authority(runner,mode):
+    _,entry,writes,calls,answer,pr=runner
+    kind='ready' if mode in ('ready','sync','capacity') else 'revise'
+    if mode=='ready':
+        pr['mergeable_state']='clean'
+    row=dict(ROW,acceptance='owner')
+    trusted=dict(owner_report=True,technical_followup=mode!='no_opt_in',remote_reports_only=mode=='remote_only')
+    advice=dict(answer,outcome=kind,head=SHA,base=PREV,updated='date',reason='First reviewer only')
+    entry.update(advice=advice,advice_job=row['job'],advice_state='reported',state='independent review',
+                 audit=dict(outcome='manual'))
+    answer.update(outcome=kind)
+    if mode=='different_line':
+        advice['quote']='+another line of code'
+    if mode=='different_file':
+        advice['file']='other.go'
+    if mode=='manual':
+        answer['outcome']='manual'
+    if mode=='disagree':
+        answer['outcome']='ready'
+    if mode=='too_long':
+        answer['reason']='test '*100
+    if mode=='unsafe':
+        answer['reason']='https://invalid.example'
+    if mode=='stale':
+        advice['updated']='old'
+    if mode=='manual_hold':
+        entry['state']='manual inspection'
+    if mode=='missing_proof':
+        entry['advice_job']=123
+    versions=iter([row,dict(row,job=20) if mode=='replacement' else row])
+    def check():
+        return d.operate(row,trusted,lambda a,x:writes.append((a,x)) or True,lambda:next(versions),
+                         lambda:None,entry,mode!='dry',capacity=lambda:mode!='capacity',followup=True)
+    if mode in ('revision','ready','sync'):
+        assert check()==('sync_requested' if mode=='sync' else mode)
+        assert len(calls)==1 and 'First reviewer only' not in json.dumps(calls)
+        assert entry['audit']==dict(outcome='manual')
+        assert [w[0] for w in writes]==[{'revision':'confirmed_revision','ready':'graphql',
+                                          'sync':'pulls/41/update-branch'}[mode]]
+        if mode=='revision':
+            assert writes[0][1]['note']==FILE+' — Проверено'
+        return
+    if mode in ('dry','capacity','remote_only'):
+        assert check()=={'dry':'eligible_confirmation','capacity':'sync_capacity',
+                         'remote_only':'memory_wait'}[mode]
+        if mode!='capacity':
+            assert not calls
+    else:
+        with pytest.raises(ValueError):
+            check()
+    assert not writes
+
+
+def test_followup_budget_and_no_retries_after_partial_review():
+    t=dict(owner_report=True,technical_followup=True)
+    r=dict(ROW,acceptance='owner')
+    e=dict(advice=dict(head=SHA,updated='date',outcome='revise'),advice_job=r['job'],
+           advice_state='reported',state='path or binary')
+    def due(**kw):
+        return d.followup_due(r,t,'owner',e,kw,10000)
+    assert due()
+    assert not due(other=dict(advice_started=9900))
+    assert not due(other=dict(confirmation=dict(audit_started=9900)))
+    assert not due(other=dict(advice_started=9500))
+    t.update(remote_reports_only=True,remote_interval=300)
+    assert due(other=dict(advice_started=9500))
+    e['confirmation']=dict(audit_started=9600)
+    assert not due()
+    e['confirmation']['audit']=dict(outcome='revise')
+    assert due()
+    e['followup_done']=True
+    assert not due()
+
+
+def test_changed_main_cannot_reuse_a_confirmation_or_loop(runner,monkeypatch):
+    _,entry,writes,calls,answer,pr=runner
+    row=dict(ROW,acceptance='owner',sync_previous=PREV)
+    t=dict(owner_report=True,technical_followup=True)
+    entry.update(advice=dict(answer,head=SHA,base=MAIN,updated='date'),
+                 advice_job=ROW['job'],advice_state='reported',state='independent review')
+    clock=[10000]
+    monkeypatch.setattr(d.time,'time',lambda:clock[0])
+    def run(capacity=False):
+        state=d.operate(row,t,None,lambda:row,lambda:None,entry,True,
+                        capacity=lambda:capacity,followup=True)
+        entry['followup_state']=state
+        return state
+    assert run()=='wait_stable_main'
+    assert len(calls)==1
+    # The same patch now targets a different upstream revision.
+    read=d.b.api
+    main=['d'*40]
+    def upstream(path,*args):
+        if path=='commits/main':
+            return dict(sha=main[0])
+        if path==f'contents/{d.ci.WORKFLOW}?ref={main[0]}':
+            return dict(sha=d.ci.WORKFLOW_BLOB)
+        return read(path,*args)
+    monkeypatch.setattr(d.b,'api',upstream)
+    clock[0]+=1900
+    assert run()=='wait_stable_main'
+    assert entry['quiet_main']==main[0] and 'confirmation' in entry
+    clock[0]+=1900
+    assert run()=='wait_stable_main'
+    assert 'confirmation' not in entry and entry['superseded_confirmation']['base']==MAIN
+    assert len(calls)==1 and not writes
+    assert run()=='sync_capacity'
+    assert len(calls)==2 and not writes
+    main[0]='e'*40
+    with pytest.raises(ValueError,match='stale confirmation'):
+        run(True)
+    assert len(calls)==2 and not writes
+
+
+def test_feedback_only_changes_never_expand_ci_and_require_complete_files(monkeypatch):
+    files=[dict(FILES[0],filename='internal/configfmt/yaml_test.go')]
+    monkeypatch.setattr(d,'check_draft',lambda *a:None)
+    monkeypatch.setattr(d.b,'event',lambda _:{'id':23,'event':'labeled','actor':{'login':'ivanarama'}})
+    monkeypatch.setattr(d.b,'api',lambda path: ISSUE if path=='issues/7' else files)
+    assert d.inspect(ROW,{},PR,SHA,False,feedback_only=True)[1]==files
+    with pytest.raises(ValueError):
+        d.inspect(ROW,{},PR,SHA,False)
+    for override in [dict(filename='internal/auth/users_test.go'),dict(filename='tools/ci/main_test.go'),
+                     dict(additions=2),dict(previous_filename='rename.go'),dict(status='removed')]:
+        files[0]=dict(FILES[0],**override)
+        with pytest.raises(ValueError):
+            d.inspect(ROW,{},PR,SHA,False,feedback_only=True)
+
+
+@pytest.mark.parametrize('case',['ok','rewrite','switched','changed_patch','disabled'])
+def test_confirmed_revision_uses_receipt_only_on_same_linear_assignment(case,monkeypatch):
+    row=dict(ROW,acceptance='revision')
+    entry=dict(followup_state='revision',advice_job=ROW['job'])
+    pr=dict(PR,head=dict(sha=PREV,ref='fix/7'))
+    branch=dict(status='ahead',behind_by=0,ahead_by=1,total_commits=1,base_commit=dict(sha=SHA),
+                merge_base_commit=dict(sha=SHA),commits=[dict(sha=PREV,parents=[dict(sha=SHA)])])
+    if case=='rewrite':
+        branch['commits'][0]['parents']=[dict(sha=MAIN)]
+    files=[dict(FILES[0],filename='internal/ui/static/ref_picker_test.js')]
+    reads=iter([files,[dict(files[0],patch='+changed')] if case=='changed_patch' else files])
+    def api(path):
+        if path=='pulls/41':
+            return pr
+        if path==f'compare/{SHA}...{PREV}?per_page=21':
+            return branch
+        if path=='issues/7':
+            return ISSUE
+        assert path=='pulls/41/files?per_page=100'
+        return next(reads)
+    monkeypatch.setattr(d.b,'api',api)
+    monkeypatch.setattr(d.b,'event',lambda _:{'id':23,'event':'labeled','actor':{'login':'ivanarama'}})
+    monkeypatch.setattr(d,'check_draft',lambda *a:None)
+    writes=[]
+    def run():
+        return d.operate(row,dict(technical_followup=case!='disabled'),
+                         lambda a,x:writes.append((a,x)) or True,
+                         lambda:dict(row,job=90) if case=='switched' else row,
+                         lambda:None,entry,True,capacity=lambda:True)
+    if case=='ok':
+        assert run()=='rebound'
+        assert writes==[('reply_head',dict(row,updated_head=PREV,base=MAIN))]
+    else:
+        with pytest.raises(ValueError):
+            run()
+        assert not writes
+
+
 def test_advisory_file_policy_is_separate_from_ci(monkeypatch):
     file=dict(FILES[0],filename='internal/configfmt/yaml_test.go')
     monkeypatch.setattr(d,'check_draft',lambda *a:None)
