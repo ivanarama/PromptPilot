@@ -1,0 +1,174 @@
+"""Owner draft admission never infers delivery rights from local advice."""
+import base64
+import json
+
+import pytest
+
+from tools import team_delivery as d
+
+SHA='a'*40
+MAIN='b'*40
+PREV='c'*40
+FILE='internal/query/parse_test.go'
+ADD='+func TestParsePublicInput(t *testing.T) {'
+FILES=[dict(status='added',filename=FILE,patch=ADD,additions=1,deletions=0)]
+ROW=dict(pr=41,revision=SHA,job=10,number=7,member=6,hold_event=23,held_stamp='now')
+ISSUE=dict(body='test',updated_at='now',state='open',assignees=[],
+           labels=[dict(name=i) for i in ('hold','ready-fix','bug')])
+PR=dict(state='open',draft=True,head=dict(sha=SHA,ref='fix/7'),base=dict(sha=MAIN),body='Fixes #7',
+        updated_at='date',mergeable=True,mergeable_state='behind',changed_files=1,node_id='pr')
+
+
+@pytest.fixture
+def runner(monkeypatch):
+    entry={}
+    writes=[]
+    calls=[]
+    pr=dict(PR)
+    answer=dict(outcome='ready',quote=ADD,reason='Проверено',file=FILE)
+    def api(path,*args):
+        if args:
+            writes.append((path,args))
+            return {}
+        return {'pulls/41':pr,'commits/main':dict(sha=MAIN),'pulls/41/reviews?per_page=100':[],
+                'git/matching-refs/heads/fix/7':[],
+                f'contents/{d.ci.WORKFLOW}?ref={MAIN}':dict(sha=d.ci.WORKFLOW_BLOB)}[path]
+    def gh(path,*args):
+        if path.startswith('search/issues'):
+            return dict(incomplete_results=False,total_count=1,items=[dict(number=41)])
+        if path=='user':
+            return dict(login='ivanarama')
+        if path=='graphql':
+            writes.append((path,args))
+            return dict(data=dict(markPullRequestReadyForReview=dict(
+                pullRequest=dict(number=41,headRefOid=SHA,isDraft=False))))
+        pytest.fail(path)
+    monkeypatch.setattr(d.b,'api',api)
+    monkeypatch.setattr(d.b,'gh',gh)
+    monkeypatch.setattr(d,'inspect',lambda *a,**kw:(dict(ISSUE),FILES))
+    monkeypatch.setattr(d,'sync_required',lambda p,*a:p['mergeable_state']=='behind')
+    monkeypatch.setattr(d,'verdict',lambda payload:calls.append(payload) or dict(answer))
+    monkeypatch.setattr(d,'audit_memory',lambda _:True)
+    def run(row=ROW,apply=True,capacity=True):
+        return d.operate(row,{},lambda a,x:writes.append((a,x)) or True,lambda:row,
+                         lambda:None,entry,apply,capacity=lambda:capacity)
+    return run,entry,writes,calls,answer,pr
+
+
+def test_reject_before_updating_branch(runner):
+    run,entry,writes,calls,answer,_=runner
+    answer['outcome']='revise'
+    assert run()=='revision'
+    assert len(calls)==1 and [w[0] for w in writes]==['acceptance']
+    assert writes[0][1]['decision']=='revision' and 'sync_requested' not in entry
+
+
+def test_behind_never_updates_on_uncertain_verdict(runner):
+    run,_,writes,_,answer,_=runner
+    answer['outcome']='manual'
+    with pytest.raises(ValueError,match='independent review'):
+        run()
+    assert not writes
+
+
+def test_first_update_checks_live_capacity_even_for_stale_phase(runner):
+    run,entry,writes,calls,_,_=runner
+    assert run(apply=False)=='eligible_sync' and not calls
+    assert run(capacity=False)=='sync_capacity'
+    assert not writes and 'sync_requested' not in entry
+    assert run()=='sync_requested'
+    assert len(calls)==1 and writes==[('pulls/41/update-branch',('-X','PUT','-f','expected_head_sha='+SHA))]
+    assert run()=='verify_previous_request' and len(writes)==1
+
+
+def test_invalidated_review_cannot_trigger_a_write(runner):
+    run,_,writes,_,_,pr=runner
+    assert run(capacity=False)=='sync_capacity'
+    pr['body']='different instructions'
+    with pytest.raises(ValueError,match='stale audit'):
+        run()
+    assert not writes
+
+
+def test_ready_only_when_current_and_independently_verified(runner):
+    run,_,writes,calls,_,pr=runner
+    pr['mergeable_state']='clean'
+    assert run()=='ready'
+    assert len(calls)==1 and [w[0] for w in writes]==['graphql']
+
+
+def test_repeated_sync_waits_and_uses_only_a_same_job_receipt(runner):
+    run,e,writes,_,_,_=runner
+    row=dict(ROW,sync_previous=PREV)
+    assert run(row)=='wait_stable_main'
+    assert e['quiet_main']==MAIN and not writes
+    old={f'41-{PREV}':dict(job=row['job'],sync_requested=3000)}
+    assert d.sync_time(old,row)==3000 and d.sync_time(old,dict(row,job=12))==0
+    assert d.resync_wait(row,e,MAIN,5000,3000)==5200
+    assert d.resync_wait(row,e,MAIN,10200,3000)==0
+    assert d.resync_wait(row,e,'d'*40,10201,3000)==1800
+    assert d.resync_wait(row,e,'d'*40,12000,3000)==1
+    assert d.resync_wait(row,e,'d'*40,12001,3000)==0
+    assert d.resync_wait(ROW,{},MAIN,100,99)==0
+
+
+def test_local_report_never_becomes_an_audit_or_a_github_action(runner):
+    _,entry,writes,calls,_,_=runner
+    row=dict(ROW,acceptance='owner')
+    trusted=dict(owner_report=True)
+    assert d.owner_report(row,trusted,None,None,entry,False)=='eligible_report'
+    assert not calls and not writes
+    assert d.owner_report(row,trusted,lambda:row,lambda:None,entry,True)=='reported'
+    assert len(calls)==1 and not writes and 'audit' not in entry
+    assert entry['advice']['head']==SHA
+    for changed in [dict(row,job=9),dict(row,revision=PREV)]:
+        text=d.report_text({41:changed},lambda _:'owner',{f'41-{SHA}':entry},10000)
+        assert 'Проверено' not in text
+    text=d.report_text({41:row},lambda _:'owner',{f'41-{SHA}':entry},10000)
+    assert 'Проверено' in text and ADD not in text
+    with pytest.raises(ValueError,match='already attempted'):
+        d.owner_report(row,trusted,lambda:row,lambda:None,entry,True)
+
+
+def test_read_only_report_limits_and_assignment_change(runner):
+    _,entry,writes,calls,_,_=runner
+    row=dict(ROW,acceptance='owner')
+    t=dict(owner_report=True)
+    assert not d.report_due(row,{},'owner',entry,{},10000)
+    assert not d.report_due(ROW,t,'owner',entry,{},10000)
+    assert not d.report_due(row,t,'ci',entry,{},10000)
+    assert not d.report_due(row,t,'owner',entry,{'a':dict(advice_started=9900)},10000)
+    assert d.report_due(row,t,'owner',entry,{'a':dict(advice_started=9100)},10000)
+    versions=iter([row,dict(row,job=999)])
+    with pytest.raises(ValueError,match='report target changed'):
+        d.owner_report(row,t,lambda:next(versions),lambda:None,entry,True)
+    assert len(calls)==1 and 'advice' not in entry and not writes
+
+
+def test_advisory_file_policy_is_separate_from_ci(monkeypatch):
+    file=dict(FILES[0],filename='internal/configfmt/yaml_test.go')
+    monkeypatch.setattr(d,'check_draft',lambda *a:None)
+    monkeypatch.setattr(d.b,'event',lambda _:{'id':23,'event':'labeled','actor':{'login':'ivanarama'}})
+    monkeypatch.setattr(d.b,'api',lambda path: ISSUE if path=='issues/7' else [file])
+    assert d.inspect(ROW,{},PR,SHA,False,advisory=True)[1]==[file]
+    with pytest.raises(ValueError,match='path or binary'):
+        d.inspect(ROW,{},PR,SHA,False)
+    for path in ['../x_test.go','internal/../../foo_test.go','.github/workflows/x.yml']:
+        file['filename']=path
+        with pytest.raises(ValueError,match='unsupported advisory'):
+            d.inspect(ROW,{},PR,SHA,False,advisory=True)
+
+
+def test_metadata_excerpt_is_from_pinned_main(monkeypatch):
+    raw=b'const DefaultMessageSeconds = 5\n'+b'ignored\n'*400+b'if hp.MessageSeconds > 300 {\n'
+    path='internal/metadata/homepage.go'
+    def read(url):
+        assert url==f'contents/{path}?ref={MAIN}'
+        return dict(path=path,type='file',encoding='base64',size=len(raw),
+                    content=base64.b64encode(raw).decode())
+    monkeypatch.setattr(d.b,'api',read)
+    f=dict(FILES[0],filename='internal/cli/schema_navigation.go')
+    data=d.review_payload(ISSUE,PR,[f],MAIN)
+    assert '> 300' in data['upstream'][path] and ' = 5' in data['upstream'][path]
+    assert 'upstream' not in d.review_payload(dict(ISSUE,body='x'*38000),PR,[f],MAIN)
+    assert len(json.dumps(data))<42000
