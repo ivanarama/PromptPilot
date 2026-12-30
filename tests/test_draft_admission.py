@@ -159,6 +159,40 @@ def test_advisory_file_policy_is_separate_from_ci(monkeypatch):
             d.inspect(ROW,{},PR,SHA,False,advisory=True)
 
 
+@pytest.mark.parametrize('doc',['docs/features.md','docs/forms.md'])
+def test_documented_correction_is_read_only_and_still_requires_green_ci(monkeypatch,doc):
+    notes=dict(status='modified',filename=doc,patch='@@ -1 +1 @@\n-old\n+new',additions=1,deletions=1)
+    files=[notes,dict(FILES[0])]
+    pr=dict(PR,changed_files=2)
+    checks=[dict(name=name,head_sha=SHA,app=dict(id=15368,slug='github-actions'),
+                 status='completed',conclusion='success') for name in d.REQUIRED]
+    responses={'issues/7':ISSUE,'pulls/41/files?per_page=100':files,
+               f'commits/{SHA}/check-runs?filter=latest&per_page=100':dict(total_count=len(checks),check_runs=checks)}
+    monkeypatch.setattr(d,'check_draft',lambda *a:None)
+    monkeypatch.setattr(d.b,'event',lambda _:{'id':23,'event':'labeled','actor':{'login':'ivanarama'}})
+    monkeypatch.setattr(d.b,'api',responses.__getitem__)
+    issue,reviewed=d.inspect(ROW,{},pr,SHA,advisory=True)
+    payload=d.review_payload(issue,pr,reviewed,MAIN)
+    assert payload['files'][0]==dict(filename=doc,patch=notes['patch'])
+    with pytest.raises(ValueError,match='path or binary'):
+        d.inspect(ROW,{},pr,SHA)
+    checks[0]['conclusion']='failure'
+    with pytest.raises(ValueError,match='ci pending or failed'):
+        d.inspect(ROW,{},pr,SHA,advisory=True)
+    checks[0]['conclusion']='success'
+    for delta in [dict(filename='docs/other.md'),dict(additions=2),dict(status='added')]:
+        files[0]=dict(notes,**delta)
+        with pytest.raises(ValueError):
+            d.inspect(ROW,{},pr,SHA,advisory=True)
+    files[0]=notes
+    files[1]['deletions']=1
+    with pytest.raises(ValueError,match='unsupported advisory'):
+        d.inspect(ROW,{},pr,SHA,advisory=True)
+    files[1]=dict(FILES[0],filename='internal/query/parse.go')
+    with pytest.raises(ValueError,match='tests required'):
+        d.inspect(ROW,{},pr,SHA,advisory=True)
+
+
 def test_metadata_excerpt_is_from_pinned_main(monkeypatch):
     raw=b'const DefaultMessageSeconds = 5\n'+b'ignored\n'*400+b'if hp.MessageSeconds > 300 {\n'
     path='internal/metadata/homepage.go'

@@ -62,7 +62,7 @@ def check_draft(row,trusted,pr,sha):
 
 
 def returned_files(pr, files):
-    """Accept a receipt for a correction with accompanying documentation, never CI or Ready."""
+    """Validate a documented correction for a receipt or read-only report, never CI or Ready."""
     check(len(files)==pr['changed_files'] and len({f['filename'] for f in files})==len(files),'partial diff')
     code=[]
     for f in files:
@@ -77,6 +77,7 @@ def returned_files(pr, files):
               'invalid documentation patch')
     check(code,'no code')
     ci.check_files(dict(changed_files=len(code)),code)
+    return code
 
 
 def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False):
@@ -94,12 +95,15 @@ def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False):
         returned_files(pr,files)
     elif advisory:
         # This input is only for a local report. Never feed it to operate() or CI.
+        # Keep the full patch in the report. A documented correction must pass
+        # the receipt policy and the existing completeness checks on the code.
+        code=returned_files(pr,files) if any(f['filename'].startswith('docs/') for f in files) else files
         check(len(files)==pr['changed_files'] and all(
             f['status'] in ('modified','added') and not f.get('previous_filename')
             and re.fullmatch(r'(?:internal|tools|e2e)/(?:[a-zA-Z0-9_-]+/)+[a-zA-Z0-9_.-]+\.(?:go|js|json)',f['filename'])
             and f.get('patch') and sum(line.startswith('+') for line in f['patch'].splitlines())==f['additions']
             and sum(line.startswith('-') for line in f['patch'].splitlines())==f['deletions']
-            for f in files),'unsupported advisory diff')
+            for f in code),'unsupported advisory diff')
     else:
         ci.check_files(pr,files)
     check(all('\x00' not in x['patch'] for x in files)
