@@ -163,6 +163,31 @@ def reserved_elsewhere(db,repo,who,now):
         AND m.revoked=0 AND m.expires>? AND m.credential IS NOT NULL""",(repo,who,now))}
 
 
+def leaderboard(db):
+    """One entry per GitHub identity and project. Never rank cancelled attempts."""
+    result = {}
+    rows = db.execute("""SELECT j.repo, lower(m.login) AS login,
+        sum(j.state='accepted') AS accepted, sum(j.state='rejected') AS rejected,
+        sum(j.stage!='fix') AS reports,
+        sum(j.stage='fix' AND j.pr>0) AS drafts,
+        sum(j.state='submitted' AND j.stage!='fix' AND a.reason='stale') AS stale,
+        sum(j.state='submitted') AS pending
+        FROM jobs j JOIN members m ON j.member=m.id AND j.repo=m.repo
+        LEFT JOIN assessments a ON a.job=j.id
+        WHERE j.state IN ('accepted','submitted','rejected')
+          AND j.repo NOT LIKE 'example/%' AND m.login!=''
+          AND (j.stage!='fix' OR j.pr>0)
+        GROUP BY j.repo,lower(m.login) ORDER BY j.repo,accepted DESC,min(j.id)""")
+    for row in rows:
+        if re.fullmatch(r"(?:historyprobe|probe)[0-9]+", row["login"]):
+            continue
+        table = result.setdefault(row["repo"], [])
+        rank = (table[-1]["rank"] if table and table[-1]["accepted"] == row["accepted"]
+                else len(table) + 1)
+        table.append(dict(row, rank=rank if row["accepted"] else None))
+    return result
+
+
 def supply(db, now):
     """Owner-only counts. Poll gaps are not evidence that a person was waiting."""
     rows = {}
@@ -466,7 +491,7 @@ class Team:
                 (SELECT count(*) FROM jobs WHERE member=m.id AND state='rejected') AS rejected,
                 (SELECT coalesce(sum(finished-started),0) FROM jobs WHERE member=m.id
                     AND state='accepted') AS seconds FROM members m ORDER BY id DESC""")],
-                supply=supply(db,now),
+                supply=supply(db,now),leaderboard=leaderboard(db),
                 feeds=[dict(r) for r in db.execute("SELECT * FROM feeds")],
                 jobs=[dict(r) for r in db.execute("""SELECT id,repo,stage,number,state,member,started,finished,
                     (SELECT reason FROM assessments WHERE job=jobs.id) AS assessment,

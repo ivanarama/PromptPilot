@@ -148,6 +148,10 @@ body.sharing #workFeed{display:block!important}
 #focusError{color:#a32c22}
 .remote #team #tmembers button.focusEdit,.remote #team #focusDialog button:not([hidden]){display:inline-flex}
 .focusEdit{margin:5px 5px 0 0}
+.scoreTable{overflow-x:auto}.scoreTable table{width:100%;min-width:445px}
+.scoreTable td,.scoreTable th{text-align:right;padding:10px 8px}
+.scoreTable tr>:nth-child(2){text-align:left}.scoreTable b{color:#087261}
+#shareBoard:empty,#rankBox:empty{display:none}#shareBoard:not(:empty){padding:8px 18px;background:white;border-radius:14px;margin:16px 0}
 </style>
 <header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><div class="line"><span id="stamp"></span><button id="privacy" class="subtle" hidden aria-pressed="false">Скрыть имена</button></div></header>
 
@@ -160,6 +164,7 @@ body.sharing #workFeed{display:block!important}
 <nav id="nav"></nav><div id="workFeed">
 <div class="line shareLine"><h1>Работа команды</h1><small id="sharePeriod"></small></div>
 <div id="workSummary" class="summary"></div>
+<div id="shareBoard"></div>
 <div class="feedBox">
 <div class="line toolbar">
 <div id="workSource" class="switch" role="group" aria-label="Источник заданий">
@@ -229,6 +234,7 @@ body.sharing #workFeed{display:block!important}
 <input id="tcode" type="text" style="width:65%" readonly autocomplete="off" aria-label="Ссылка приглашения">
 <button id="tcopy">Копировать</button> <button class="subtle" id="tclear">Скрыть</button></p></details>
 <p id="tsupply" hidden></p>
+<div id="rankBox"></div>
 <div id="tmembers"></div>
 <dialog id="focusDialog" aria-labelledby="focusTitle"><form id="focusForm">
 <h3 id="focusTitle">Направление</h3>
@@ -530,9 +536,20 @@ function workItems(s,t){
  }
  return items.sort((a,b)=>Number(b.status==='activeJob')-Number(a.status==='activeJob')||b.order-a.order||b.id-a.id)
 }
+function renderLeaderboard(rows,anonymous){
+ if(!rows?.length)return ''
+ const sum=k=>rows.reduce((n,r)=>n+r[k],0)
+ const total=sum('reports')+sum('drafts')
+ return '<h3>Вклад участников · за всё время</h3><p>'+rows.length+' участн. · '+total+' результатов · '+sum('accepted')+' принято · '+sum('pending')+' без решения</p>'+
+ '<div class="scoreTable"><table><thead><tr><th>Место</th><th>Участник</th><th>Принято</th><th>Отчёты</th><th>PR</th><th>Без решения</th></tr></thead><tbody>'+
+ rows.map((r,i)=>'<tr><td>'+(r.rank||'—')+'</td><td>'+(anonymous?'Участник '+(i+1):'@'+esc(r.login))+'</td><td><b>'+r.accepted+'</b></td><td>'+r.reports+'</td><td>'+r.drafts+'</td><td>'+r.pending+'</td></tr>').join('')+
+ '</tbody></table></div><p><small>Место определяется числом принятых результатов. Учитываются все устройства одного аккаунта. PR считаются при привязке. Устаревших отчётов без решения · '+sum('stale')+'.</small></p>'
+}
 function renderWork(){
  if(!workData)return
  const {s,t}=workData
+ const groups=Object.entries(t.leaderboard||{}).filter(([repo])=>!testProject(repo))
+ $('shareBoard').innerHTML=sharing&&groups.length===1?renderLeaderboard(groups[0][1],true):''
  const items=workItems(s,t),own=items.filter(x=>x.kind==='own'),ext=items.filter(x=>x.kind==='external')
  const count=(a,k)=>a.filter(x=>x.status===k).length
  const span=$('period').selectedOptions[0].textContent
@@ -624,6 +641,7 @@ async function teamView(s,time){
  if(repos.includes(prev))$('trepo').value=prev
  else $('trepo').value=repos.find(r=>!r.startsWith('example/'))||repos[0]||''
  const repo=$('trepo').value
+ $('rankBox').innerHTML=renderLeaderboard(t.leaderboard?.[repo],false)
  const supply=t.supply?.[repo], summary=$('tsupply')
  summary.hidden=!supply
  summary.textContent=supply?'Свободно · '+['review','plan','triage','fix'].map(k=>k.toUpperCase()+' '+(supply.ready[k]||0)).join(' · ')+

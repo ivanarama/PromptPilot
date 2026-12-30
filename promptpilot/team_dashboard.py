@@ -311,6 +311,9 @@ th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#
 <button class="primary" id="start" disabled>Запустить</button>
 <button id="stop" disabled>Остановить после текущего</button></div>
 <p>Без автозапуска. Пустая очередь завершает запуск. Закрытие вкладки не останавливает уже запрошенную серию.</p></section>
+<section id="follow" hidden><h2>Доработать свои PR</h2>
+<p>Проверьте замечания и обновите ту же ветку. Новое задание брать не нужно. Ничего не запускается автоматически.</p>
+<div id="followItems"></div></section>
 <div class="grid"><section><h2>Мои ограничения</h2><div id="limits"></div><p id="reserve"></p>
 <button id="check">Проверить остаток</button><p id="quota"></p>
 <div id="weeklyHint" hidden>
@@ -411,6 +414,18 @@ let loading=false,refreshPending=false;
 async function refresh(){
  if(loading){refreshPending=true;return}loading=true;
  try{const d=await api('history');
+ const list=el('followItems')
+ list.replaceChildren()
+ const corrections=d.jobs.filter(j=>j.stage==='fix'&&j.delivery==='revision'&&Number.isSafeInteger(j.pr)&&j.pr>0)
+ el('follow').hidden=!corrections.length
+ for(const j of corrections){
+  const item=document.createElement('p'),link=document.createElement('a')
+  link.href='https://github.com/'+d.repo+'/pull/'+j.pr
+  link.target='_blank';link.rel='noopener noreferrer'
+  link.textContent='PR #'+j.pr+' · задача #'+j.number
+  item.append(link,document.createElement('br'),document.createTextNode(j.reason||'Проверьте замечания'))
+  list.append(item)
+ }
  const focus=d.direction, box=el('direction')
  box.hidden=!focus
  if(focus){
@@ -443,7 +458,7 @@ async function refresh(){
  a.href='https://github.com/'+d.repo+'/pull/'+j.pr+(j.delivery==='failure'?'/checks':'');
  a.textContent=j.delivery==='failure'?'Проверить CI':j.delivery==='revision'?'Посмотреть замечания':'Открыть PR';
  row.cells[3].append(' · ',a)}}
- }catch{put('budget','Не удалось обновить историю. Проверьте соединение и доступ.')}finally{loading=false;if(refreshPending){refreshPending=false;refresh()}}
+ }catch{el('follow').hidden=true;put('budget','Не удалось обновить историю. Проверьте соединение и доступ.')}finally{loading=false;if(refreshPending){refreshPending=false;refresh()}}
 }
 async function action(name,data={}){
  put('error','');try{await api(name,data)}catch{put('error','Проверьте наличие выбранного CLI, имя модели, настройки и соединение.')}await status()

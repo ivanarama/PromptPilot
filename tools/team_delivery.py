@@ -302,7 +302,7 @@ def owner_report(row,trusted,read,save,entry,apply):
     if not apply:
         return 'eligible_report'
     host=audit_target(entry.get('advice_state')=='memory_wait')
-    if not host:
+    if not host or (trusted.get('remote_reports_only') is True and host=='local'):
         return 'memory_wait'
     payload=review_payload(issue,pr,files,main)
     check(read()==row,'assignment changed')
@@ -445,10 +445,19 @@ def sync_capacity(saved,jobs,phase,now):
 def report_due(row,trusted,stage,entry,saved,now):
     if (not trusted or trusted.get('owner_report') is not True or stage!='owner'
             or row.get('acceptance')!='owner' or entry.get('advice_started')
-            or entry.get('advice_next',0)>now or entry.get('advice_state')=='memory_wait' and not audit_target(True)):
+            or entry.get('advice_next',0)>now):
         return False
-    # No catch-up batch on restart, and no retry loop for interrupted model calls.
-    return not any(v.get('advice_started',0)>now-900 for v in saved.values())
+    # Only an opt-in remote lane may shorten the gap. Never catch up on restart.
+    remote = trusted.get('remote_reports_only') is True
+    gap = trusted.get('remote_interval',900) if remote else 900
+    if type(gap) is not int or not 300 <= gap <= 900:
+        gap = 900
+    if any(v.get('advice_started',0)>now-gap for v in saved.values()):
+        return False
+    if entry.get('advice_state')=='memory_wait':
+        host=audit_target(True)
+        return bool(host and (not remote or host!='local'))
+    return True
 
 
 def sync_time(saved,row):

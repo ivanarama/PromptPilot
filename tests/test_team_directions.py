@@ -93,3 +93,33 @@ def test_no_stealing_live_or_concurrent_reservations(fleet):
     old=team.call('history',{},bearer=one)['direction']
     with pytest.raises(ValueError):
         team.call('direction',focus(a,numbers=[15],version=old and old['version']))
+
+
+def test_rank_counts_the_whole_project_without_devices_or_retries(tmp_path):
+    team = Team(tmp_path/"ranks.db")
+    repo = board.REPO
+    team.call("status", {})
+    with sqlite3.connect(team.path) as db:
+        for login,project in [("X",repo),("x",repo),("y",repo),("x","other/project"),("z","example/demo")]:
+            db.execute("INSERT INTO members(login,repo,stages,capacity) VALUES(?,?,'review',1)",(login,project))
+        def add(member, number, state, stage="review", pr=None):
+            return db.execute("""INSERT INTO jobs(repo,member,number,state,stage,pr)
+             SELECT repo,id,?,?,?,? FROM members WHERE id=?""",(number,state,stage,pr,member)).lastrowid
+        for n in range(1,122):
+            add(1,n,"accepted")
+        add(2,130,"accepted")
+        add(2,131,"cancelled")
+        add(2,132,"quarantine")
+        add(3,133,"submitted","fix",137)
+        stale=add(3,134,"submitted")
+        db.execute("INSERT INTO assessments VALUES(?,'stale',1)",(stale,))
+        add(4,140,"accepted")
+        add(5,141,"accepted")
+    data=team.call("status",{})
+    assert len(data["jobs"]) == 100
+    scores=data["leaderboard"]
+    assert set(scores)=={repo,"other/project"}
+    first,second=scores[repo]
+    assert (first["accepted"],first["reports"],first["rank"])==(122,122,1)
+    assert second["rank"] is None and second["pending"]==2
+    assert second["stale"]==1 and second["drafts"]==1

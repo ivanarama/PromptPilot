@@ -172,3 +172,24 @@ def test_metadata_excerpt_is_from_pinned_main(monkeypatch):
     assert '> 300' in data['upstream'][path] and ' = 5' in data['upstream'][path]
     assert 'upstream' not in d.review_payload(dict(ISSUE,body='x'*38000),PR,[f],MAIN)
     assert len(json.dumps(data))<42000
+
+
+def test_faster_reports_only_on_an_opted_in_remote(monkeypatch):
+    row = dict(acceptance="owner")
+    cfg = dict(owner_report=True, remote_interval=300)
+    saved = {"last": dict(advice_started=9700)}
+    def due(entry):
+        return d.report_due(row,cfg,"owner",entry,saved,10000)
+    assert not due({})
+    cfg["remote_reports_only"] = True
+    assert due({})
+    assert not due(dict(advice_started=1))
+    for bad in (True, 1, 299, "300", 1200):
+        assert not d.report_due(row,dict(cfg,remote_interval=bad),"owner",{},saved,10000)
+    waiting = dict(advice_state="memory_wait")
+    monkeypatch.setattr(d,"audit_target",lambda held: "local")
+    assert not due(waiting)
+    monkeypatch.setattr(d,"audit_target",lambda held: "test-mac")
+    assert due(waiting)
+    saved["last"]["advice_started"] += 1
+    assert not due(waiting)
