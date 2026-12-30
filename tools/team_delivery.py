@@ -197,7 +197,7 @@ def review_payload(issue,pr,files,main):
 
 
 def remote_audit(host, mode, raw=b''):
-    check(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}',host) and mode in ('probe','run'),'audit host')
+    check(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}',host) and mode in ('probe','run','ship'),'audit host')
     command=['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=5','-o','ForwardAgent=no',
              '-o','StrictHostKeyChecking=yes','-o','ClearAllForwardings=yes',host,
              'python3 -I -B ~/.promptpilot-pool/team_audit.py '+team_audit.fingerprint()+' '+mode]
