@@ -85,7 +85,30 @@ def returned_files(pr, files):
     return code
 
 
-def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False,feedback_only=False):
+DOC_PATH=re.compile(r'(?:README|QUICKSTART|docs/(?!(?i:agents|claude)\.)[a-zA-Z0-9_-]+)\.md')
+
+
+def documentation_delta(relation):
+    """Recognize one documentation commit following a verified linear comparison."""
+    changes=relation.get('files') or []
+    if relation.get('total_commits')!=1 or not 0<len(changes)<=8:
+        return None
+    delta={}
+    for f in changes:
+        name=f['filename']
+        patch=f.get('patch')
+        if (not DOC_PATH.fullmatch(name)
+                or name in delta or f.get('status')!='modified' or f.get('previous_filename')
+                or not re.fullmatch('[0-9a-f]{40}',f.get('sha') or '')
+                or not patch or not patch.startswith('@@ ') or '\x00' in patch
+                or sum(line.startswith('+') for line in patch.splitlines())!=f.get('additions')
+                or sum(line.startswith('-') for line in patch.splitlines())!=f.get('deletions')):
+            return None
+        delta[name]=f['sha']
+    return delta
+
+
+def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False,feedback_only=False,docs=None):
     check_draft(row,trusted,pr,sha)
     issue=b.api(f"issues/{row['number']}")
     event=b.event(row['number'])
@@ -95,7 +118,20 @@ def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False,feedbac
           and event['actor']['login'].lower()=='ivanarama','issue changed')
     path=f"pulls/{row['pr']}"
     files=b.api(path+'/files?per_page=100')
-    if receipt:
+    if docs is not None:
+        # This is a receipt, never an audit, CI approval or Ready decision.
+        check(not (tests or advisory or receipt or feedback_only) and docs
+              and trusted.get('technical_followup') is True and row.get('acceptance') in ('ci_fix','revision')
+              and sha!=row['revision'] and len(files)==pr['changed_files']==len({f['filename'] for f in files})
+              and docs.items()<={f['filename']:f.get('sha') for f in files}.items(),'documentation receipt')
+        check(all(f['status'] in ('modified','added') and not f.get('previous_filename')
+                  and (DOC_PATH.fullmatch(f['filename']) or ci.PATH.fullmatch(f['filename'])
+                       or re.fullmatch(r'internal/(?:[a-zA-Z0-9_-]+/)+[a-zA-Z0-9_-]+\.go',f['filename']))
+                  and f.get('patch') and f['patch'].startswith('@@ ')
+                  and sum(line.startswith('+') for line in f['patch'].splitlines())==f['additions']
+                  and sum(line.startswith('-') for line in f['patch'].splitlines())==f['deletions']
+                  for f in files),'unsupported documentation correction')
+    elif receipt:
         check(not advisory and not tests,'receipt scope')
         returned_files(pr,files)
     elif advisory or feedback_only:
@@ -407,9 +443,13 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
         return 'owner'
     if head!=sha:
         reply=row.get('acceptance') in ('revision','ci_fix') and not entry.get('sync_requested')
+        docs=None
         if reply:
-            check(not entry.get('ready_requested') and
-                  correction(sha,head,b.api(f'compare/{sha}...{head}?per_page=21')),'nonlinear correction')
+            check(not entry.get('ready_requested'),'nonlinear correction')
+            relation=b.api(f'compare/{sha}...{head}?per_page=21')
+            check(correction(sha,head,relation),'nonlinear correction')
+            if trusted.get('technical_followup') is True:
+                docs=documentation_delta(relation)
         else:
             check(entry.get('sync_requested') and entry.get('previous')==sha and entry.get('job')==row['job']
                   and verify_parents(b.api('commits/'+head),head,sha,entry['base']),'author updated')
@@ -417,6 +457,8 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
                          and entry.get('followup_state')=='revision'
                          and entry.get('advice_job')==row['job'] and trusted.get('technical_followup') is True)
         receipt={'feedback_only':True} if confirmed_reply else {'receipt':True}
+        if docs and not confirmed_reply:
+            receipt={'docs':docs}
         _,files=inspect(row,trusted,pr,head,False,**(receipt if reply else {}))
         fresh=b.api(path)
         check_draft(row,trusted,fresh,head)

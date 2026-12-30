@@ -315,6 +315,72 @@ def test_confirmed_revision_uses_receipt_only_on_same_linear_assignment(case,mon
         assert not writes
 
 
+@pytest.mark.parametrize('case',['ok','cli','disabled','more_commits','mixed','truncated','renamed',
+                                 'wrong_blob','tool','no_tests','unauthorized','binary','changed','instructions'])
+def test_docs_only_reply_rebinds_but_cannot_approve_or_publish(case,monkeypatch):
+    row=dict(ROW,acceptance='ci_fix')
+    text=dict(status='modified',patch='@@ -1 +1 @@\n-old\n+updated',additions=1,deletions=1,sha='d'*40)
+    doc=dict(text,filename='docs/dsl-reference.md')
+    if case=='cli':
+        row['acceptance']='revision'
+        doc['filename']='docs/CLI.md'
+    if case=='instructions':
+        doc['filename']='docs/AGENTS.md'
+    files=[dict(text,filename=f) for f in ('README.md','QUICKSTART.md','internal/dsl/langref/methods.go',
+                                            'internal/ui/testrun_test.go')]+[doc]
+    pr=dict(PR,changed_files=len(files),head=dict(sha=PREV,ref='fix/7'))
+    change=dict(doc)
+    branch=dict(status='ahead',behind_by=0,ahead_by=1,total_commits=1,base_commit=dict(sha=SHA),
+                merge_base_commit=dict(sha=SHA),commits=[dict(sha=PREV,parents=[dict(sha=SHA)])],
+                files=[change])
+    if case=='more_commits':
+        branch.update(ahead_by=2,total_commits=2,commits=[
+            dict(sha=MAIN,parents=[dict(sha=SHA)]),dict(sha=PREV,parents=[dict(sha=MAIN)])])
+    if case=='mixed':
+        branch['files'].append(files[2])
+    if case=='truncated':
+        change['additions']=2
+    if case=='renamed':
+        change['previous_filename']='other.md'
+    if case=='wrong_blob':
+        change['sha']='e'*40
+    if case=='tool':
+        files[0]['filename']='.github/workflows/ci.yml'
+    if case=='no_tests':
+        files[3]['filename']='internal/ui/testrun.go'
+    if case=='unauthorized':
+        row['acceptance']=None
+    if case=='binary':
+        files[2]['patch']=None
+    reads=iter([files,[*files[:-1],dict(doc,sha='e'*40)] if case=='changed' else files])
+    def api(path):
+        if path=='pulls/41':
+            return pr
+        if path==f'compare/{SHA}...{PREV}?per_page=21':
+            return branch
+        if path=='issues/7':
+            return ISSUE
+        assert path=='pulls/41/files?per_page=100'
+        return next(reads)
+    monkeypatch.setattr(d.b,'api',api)
+    monkeypatch.setattr(d.b,'event',lambda _:{'id':23,'event':'labeled','actor':{'login':'ivanarama'}})
+    monkeypatch.setattr(d,'check_draft',lambda *a:None)
+    writes=[]
+    def run():
+        return d.operate(row,dict(technical_followup=case!='disabled'),
+                         lambda a,x:writes.append((a,x)) or True,lambda:row,
+                         lambda:None,{},True,capacity=lambda:True)
+    if case in ('ok','cli'):
+        assert run()=='rebound'
+        assert writes==[('reply_head',dict(row,updated_head=PREV,base=MAIN))]
+        with pytest.raises(ValueError,match='path or binary'):
+            d.ci.check_files(pr,files)
+    else:
+        with pytest.raises(ValueError):
+            run()
+        assert not writes
+
+
 def test_advisory_file_policy_is_separate_from_ci(monkeypatch):
     file=dict(FILES[0],filename='internal/configfmt/yaml_test.go')
     monkeypatch.setattr(d,'check_draft',lambda *a:None)
