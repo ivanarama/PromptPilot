@@ -61,7 +61,25 @@ def check_draft(row,trusted,pr,sha):
     check(pr.get('maintainer_can_modify') is True and not pr.get('locked'),'author control')
 
 
-def inspect(row,trusted,pr,sha,tests=True,*,advisory=False):
+def returned_files(pr, files):
+    """Accept a receipt for a correction with accompanying documentation, never CI or Ready."""
+    check(len(files)==pr['changed_files'] and len({f['filename'] for f in files})==len(files),'partial diff')
+    code=[]
+    for f in files:
+        if f['filename'] not in ('docs/features.md','docs/forms.md'):
+            code.append(f)
+            continue
+        patch=f.get('patch')
+        check(f.get('status')=='modified' and not f.get('previous_filename')
+              and patch and patch.startswith('@@ ') and '\x00' not in patch
+              and sum(line.startswith('+') for line in patch.splitlines())==f['additions']
+              and sum(line.startswith('-') for line in patch.splitlines())==f['deletions'],
+              'invalid documentation patch')
+    check(code,'no code')
+    ci.check_files(dict(changed_files=len(code)),code)
+
+
+def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False):
     check_draft(row,trusted,pr,sha)
     issue=b.api(f"issues/{row['number']}")
     event=b.event(row['number'])
@@ -71,7 +89,10 @@ def inspect(row,trusted,pr,sha,tests=True,*,advisory=False):
           and event['actor']['login'].lower()=='ivanarama','issue changed')
     path=f"pulls/{row['pr']}"
     files=b.api(path+'/files?per_page=100')
-    if advisory:
+    if receipt:
+        check(not advisory and not tests,'receipt scope')
+        returned_files(pr,files)
+    elif advisory:
         # This input is only for a local report. Never feed it to operate() or CI.
         check(len(files)==pr['changed_files'] and all(
             f['status'] in ('modified','added') and not f.get('previous_filename')
@@ -347,11 +368,11 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0):
         else:
             check(entry.get('sync_requested') and entry.get('previous')==sha and entry.get('job')==row['job']
                   and verify_parents(b.api('commits/'+head),head,sha,entry['base']),'author updated')
-        _,files=inspect(row,trusted,pr,head,False)
+        _,files=inspect(row,trusted,pr,head,False,**({'receipt':True} if reply else {}))
         fresh=b.api(path)
         check_draft(row,trusted,fresh,head)
         if reply:
-            check(inspect(row,trusted,fresh,head,False)[1]==files,'correction changed')
+            check(inspect(row,trusted,fresh,head,False,receipt=True)[1]==files,'correction changed')
         check(fresh['base']['sha']==pr['base']['sha'] and fresh['head']['ref']==pr['head']['ref']
               and fresh['updated_at']==pr['updated_at'] and read()==row,'head changed')
         if not apply:
@@ -544,6 +565,7 @@ def main():
                 else 5 if phase(n)=='owner' else 1 if phase(n)=='audit' or e.get('audit') else
                 2 if phase(n)=='failure' else 3,
                 e.get('at',0),n)
+    receipts=0
     for n in sorted(jobs,key=order):
         row=jobs[n]
         trusted=policy.get(str(row['member']))
@@ -575,9 +597,14 @@ def main():
             continue
         retry_diagnosis=(phase(n)=='failure' and entry.get('state')=='run changed'
                          and not entry.get('checked_approval'))
-        if not args.pr and entry.get('phase')==phase(n) and entry.get('next',0)>now and not retry_diagnosis:
+        retry_docs=(phase(n)=='changed' and row.get('acceptance') in ('revision','ci_fix')
+                    and entry.get('state')=='path or binary' and not entry.get('receipt_checked'))
+        if (not args.pr and entry.get('phase')==phase(n) and entry.get('next',0)>now
+                and not retry_diagnosis and not retry_docs):
             continue
         try:
+            if retry_docs:
+                entry['receipt_checked']=True
             if phase(n)=='failure':
                 entry['checked_approval']=True
                 state=diagnose(row,trusted,call,lambda:rows().get(n),args.apply)
@@ -602,6 +629,12 @@ def main():
                 'review requested','competing PR','competing branch','workflow changed'}:
             call('attention',dict(row,phase=phase(n)))
         print(n,state,flush=True)
+        # Batch only completed assignments to new revisions. Never batch GitHub mutations.
+        if (not args.pr and phase(n)=='changed' and state=='rebound'
+                and row.get('acceptance') in ('revision','ci_fix') and not entry.get('sync_requested')):
+            receipts+=1
+            if receipts<3 and int(time.time())-now<180:
+                continue
         break
     if args.apply and any(t.get('owner_report') is True for t in policy.values()):
         report=ROOT/'team_owner_report.txt'

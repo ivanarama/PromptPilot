@@ -193,3 +193,22 @@ def test_faster_reports_only_on_an_opted_in_remote(monkeypatch):
     assert due(waiting)
     saved["last"]["advice_started"] += 1
     assert not due(waiting)
+
+
+@pytest.mark.parametrize("doc",["docs/features.md","docs/forms.md"])
+def test_returned_documentation_receipt_does_not_allow_ci(doc):
+    txt=dict(status="modified",patch="@@ -1 +1 @@\n-old\n+new",additions=1,deletions=1)
+    source=dict(txt,filename="internal/cli/main_test.go")
+    notes=dict(txt,filename=doc)
+    pr=dict(changed_files=2)
+    d.returned_files(pr,[notes,source])
+    with pytest.raises(ValueError):
+        d.ci.check_files(pr,[notes,source])
+    for change in (dict(previous_filename="docs/foo.md"),dict(filename="docs/a.md"),
+                   dict(filename=".github/workflows/ci.yml"),dict(patch=""),dict(status="added"),
+                   dict(patch="@@ -1 +1 @@\n-old\n+\\x00".replace("\\x00","\x00")),
+                   dict(deletions=2),dict(additions=2)):
+        with pytest.raises(ValueError):
+            d.returned_files(pr,[dict(notes,**change),source])
+    with pytest.raises(ValueError):
+        d.returned_files(pr,[notes,dict(source,patch="@@ -1 +1 @@\n-old\n+import os/exec")])
