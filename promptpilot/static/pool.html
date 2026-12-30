@@ -139,6 +139,15 @@ body.sharing #workFeed{display:block!important}
  #workFeed .avatar{display:none}
  header{gap:12px}
 }
+#focusDialog{width:min(460px,92vw);box-sizing:border-box;border:1px solid #cbd5e1;border-radius:16px;padding:22px;color:inherit}
+#focusDialog::backdrop{background:#0f172a60}
+#focusForm{display:grid;gap:15px}
+#focusForm label{display:grid;gap:6px}
+#focusForm input{width:100%;box-sizing:border-box}
+#focusForm p,#focusForm h3{margin:0}
+#focusError{color:#a32c22}
+.remote #team #tmembers button.focusEdit,.remote #team #focusDialog button:not([hidden]){display:inline-flex}
+.focusEdit{margin:5px 5px 0 0}
 </style>
 <header><span><b>PP</b> PromptPilot &nbsp; / &nbsp; Control Center</span><div class="line"><span id="stamp"></span><button id="privacy" class="subtle" hidden aria-pressed="false">Скрыть имена</button></div></header>
 
@@ -221,6 +230,15 @@ body.sharing #workFeed{display:block!important}
 <button id="tcopy">Копировать</button> <button class="subtle" id="tclear">Скрыть</button></p></details>
 <p id="tsupply" hidden></p>
 <div id="tmembers"></div>
+<dialog id="focusDialog" aria-labelledby="focusTitle"><form id="focusForm">
+<h3 id="focusTitle">Направление</h3>
+<label>Название<input id="focusName" maxlength="90" placeholder="Например, система типов" required></label>
+<label>Закрепить FIX по номерам заявок<input id="focusNumbers" maxlength="240" placeholder="3015, 3019"></label>
+<small>До 20 номеров. Внешние FIX из списка сможет выбрать только этот участник, когда они появятся на доске. Без номеров сохраняется только название. GitHub, права, лимиты и автозапуск не меняются.</small>
+<p id="focusError" role="alert"></p>
+<div class="line"><button type="submit" id="focusSave">Сохранить</button><button type="button" class="subtle" id="focusCancel">Отмена</button>
+<button type="button" class="subtle" id="focusClear">Снять</button></div>
+</form></dialog>
 <details><summary>Выдача заданий</summary><p>Автоматически отправлять номера из свежей общей очереди для независимого анализа. Управляется отдельно от внутренних очередей.</p><div id="tfeeds"></div>
 <select id="tstage" aria-label="Тип задания"></select> <input id="tnum" type="number" min="1" placeholder="Номер" aria-label="Номер PR или issue">
 <button id="toffer">Добавить задание</button>
@@ -568,6 +586,33 @@ function initWork(){
  }
 }
 initWork()
+function editDirection(repo,m){
+ const dlg=$('focusDialog'), initial=m.direction
+ $('focusTitle').textContent='Направление · @'+m.login+' · устройство '+m.id
+ $('focusName').value=initial?.title||''
+ $('focusNumbers').value=initial?.numbers.join(', ')||''
+ $('focusNumbers').disabled=!m.stages.split(',').includes('fix')
+ $('focusClear').hidden=!initial
+ $('focusError').textContent=''
+ const save=async clear=>{
+  const title=clear?'':$('focusName').value.trim()
+  const tokens=clear?[]:$('focusNumbers').value.trim().split(/[,\s]+/).filter(Boolean)
+  const numbers=[...new Set(tokens.map(Number))]
+  if(!clear&&(!title||numbers.length>20||tokens.some(n=>!(/^[1-9][0-9]{0,8}$/).test(n)))){
+   $('focusError').textContent='Укажите название и до 20 номеров через запятую.';return
+  }
+  $('focusSave').disabled=$('focusClear').disabled=true
+  try{
+   await ask('team-direction',{repo,id:m.id,title,numbers,version:initial?.version||null})
+   dlg.close();await update()
+  }catch{ $('focusError').textContent='Не удалось сохранить. Обновите данные и проверьте, свободны ли номера.' }
+  finally{ $('focusSave').disabled=$('focusClear').disabled=false }
+ }
+ $('focusForm').onsubmit=e=>{e.preventDefault();save(false)}
+ $('focusClear').onclick=()=>{if(confirm('Снять направление и открыть его свободные FIX остальным участникам?'))save(true)}
+ $('focusCancel').onclick=()=>dlg.close()
+ dlg.showModal()
+}
 async function teamView(s,time){
  const t=s.team_enabled?teamRows(await ask('team-status')):{members:[],jobs:[]}
  workData={s,t};renderWork()
@@ -595,8 +640,10 @@ async function teamView(s,time){
  $('tcode').value=r.url;$('tsecret').hidden=false;await update()}
  catch(e){$('error').textContent=e.message}}
  const members=t.members.filter(m=>m.repo===repo&&(!remote||m.joined||m.used)&&(!m.revoked||m.used)&&!(m.login==='unpaired'&&m.until<=s.now)), jobs=t.jobs.filter(j=>j.repo===repo)
- $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · выдано '+m.used+(m.unlimited?' · без общего лимита':' из '+m.capacity)+' · принято '+m.accepted+' · отклонено '+(m.rejected||0)+' · '+Math.round(m.seconds/60)+' мин работы '+(m.joined?reputation(m):'')+(!m.joined&&m.fingerprint&&!m.revoked&&m.until>s.now?'<button id="approve'+m.id+'">Подключить · '+esc(m.fingerprint)+'</button> ':'')+(m.joined&&!m.revoked&&m.expires>s.now&&(!remote||m.trusted_capacity)?'<br><label class="unlimited"><input type="checkbox" id="unlimited'+m.id+'" '+(m.unlimited?'checked':'')+'> Без ограничения количества заданий</label><small> · локальные ограничения действуют</small> ':'')+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
+ $('tmembers').innerHTML=members.map(m=>'<p><b>@'+esc(m.login)+'</b> · '+esc(m.stages)+' · '+(m.revoked?'Отозван':m.expires<s.now||(!m.joined&&m.until<s.now)?'Истёк':!m.joined?'Приглашён':s.now-m.seen<180?'На связи':'Нет связи')+' · выдано '+m.used+(m.unlimited?' · без общего лимита':' из '+m.capacity)+' · принято '+m.accepted+' · отклонено '+(m.rejected||0)+' · '+Math.round(m.seconds/60)+' мин работы '+(m.joined?reputation(m):'')+(!m.joined&&m.fingerprint&&!m.revoked&&m.until>s.now?'<button id="approve'+m.id+'">Подключить · '+esc(m.fingerprint)+'</button> ':'')+(m.joined&&!m.revoked&&m.expires>s.now&&(!remote||m.trusted_capacity)?'<br><label class="unlimited"><input type="checkbox" id="unlimited'+m.id+'" '+(m.unlimited?'checked':'')+'> Без ограничения количества заданий</label><small> · локальные ограничения действуют</small> ':'')+(m.joined&&!m.revoked&&m.expires>s.now?'<br><button class="subtle focusEdit" id="focus'+m.id+'">'+(m.direction?'Изменить направление':'+ Направление')+'</button>'+esc(m.direction?.title||'')+' '+(m.direction?.numbers||[]).map(n=>'#'+n).join(' '):'')+(m.revoked?'':'<button class="subtle" id="rev'+m.id+'">Отозвать</button>')+'</p>').join('')||'<p>Нет приглашённых исполнителей</p>'
  for(const m of members){
+  const edit=$('focus'+m.id)
+  if(edit)edit.onclick=()=>editDirection(repo,m)
   const box=$('unlimited'+m.id)
   if(!box)continue
   box.oninput=e=>e.stopPropagation()

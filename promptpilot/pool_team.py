@@ -47,6 +47,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS fix_pending_device ON fix_board(member)
 CREATE TABLE IF NOT EXISTS team_demand(
  member INTEGER PRIMARY KEY, requested TEXT NOT NULL, checked INTEGER NOT NULL,
  result TEXT NOT NULL, waiting_since INTEGER, attempts INTEGER NOT NULL, issued INTEGER);
+CREATE TABLE IF NOT EXISTS team_directions(
+ member INTEGER PRIMARY KEY REFERENCES members(id), repo TEXT NOT NULL,
+ title TEXT NOT NULL, version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS direction_issues(
+ repo TEXT NOT NULL, number INTEGER NOT NULL, member INTEGER NOT NULL,
+ PRIMARY KEY(repo,number));
 CREATE TABLE IF NOT EXISTS feeds(repo TEXT,stage TEXT,PRIMARY KEY(repo,stage));
 """
 
@@ -108,6 +114,53 @@ def fix_details(report):
 def command_failure(report):
     match = re.fullmatch(r"Execution stopped: (command:(?:git clone|git fetch|gh api|codex exec|local command):-?[0-9]{1,10}:(?:rate|auth|network|disk|version|exit))", report or "")
     return match[1] if match else ""
+
+
+def direction(db, member):
+    row=db.execute("SELECT title,version FROM team_directions WHERE member=?", (member,)).fetchone()
+    if row:
+        return dict(title=row[0],version=row[1],numbers=[r[0] for r in db.execute(
+            "SELECT number FROM direction_issues WHERE member=? ORDER BY number", (member,))])
+
+
+def assign_direction(db, data, now):
+    """A control-plane assignment is not permission to acquire an issue on GitHub."""
+    repo,member,title,numbers=data["repo"],data["id"],data["title"],data["numbers"]
+    require(type(member) is int and isinstance(repo,str) and isinstance(title,str)
+            and isinstance(numbers,list) and len(numbers)<=20
+            and all(type(n) is int and 0<n<10**9 for n in numbers)
+            and len(set(numbers))==len(numbers))
+    title=title.strip()
+    require((not title and not numbers) or (1<=len(title)<=90 and title.isprintable()
+            and not any(c in title for c in '<>')))
+    m=db.execute("""SELECT stages FROM members WHERE id=? AND repo=? AND expires>?
+        AND revoked=0 AND credential IS NOT NULL""", (member,repo,now)).fetchone()
+    require(m and (not numbers or 'fix' in m[0].split(',')))
+    old=direction(db,member)
+    require(data["version"]==(old["version"] if old else None))
+    # Reclaim stale reservations on an edit. Reads also check expiry on every poll.
+    db.execute("""DELETE FROM direction_issues WHERE repo=? AND (member=? OR NOT EXISTS
+        (SELECT 1 FROM members WHERE id=direction_issues.member AND repo=direction_issues.repo
+        AND expires>? AND revoked=0 AND credential IS NOT NULL))""", (repo,member,now))
+    db.execute("DELETE FROM team_directions WHERE member=?", (member,))
+    if title:
+        for n in numbers:
+            require(not db.execute("SELECT 1 FROM direction_issues WHERE repo=? AND number=?",
+                                   (repo,n)).fetchone())
+            require(not db.execute("""SELECT 1 FROM fix_board WHERE repo=? AND number=?
+                AND phase!='open' AND (member IS NULL OR member!=?)""", (repo,n,member)).fetchone())
+            require(not db.execute("""SELECT 1 FROM jobs WHERE repo=? AND number=? AND stage='fix'
+                AND state!='cancelled' AND (member IS NULL OR member!=?)""", (repo,n,member)).fetchone())
+            db.execute("INSERT INTO direction_issues VALUES (?,?,?)",(repo,n,member))
+        db.execute("INSERT INTO team_directions VALUES (?,?,?,?)",
+                   (member,repo,title,secrets.token_hex(12)))
+    return {"ok":True}
+
+
+def reserved_elsewhere(db,repo,who,now):
+    return {r[0] for r in db.execute("""SELECT i.number FROM direction_issues i
+        JOIN members m ON m.id=i.member AND m.repo=i.repo WHERE i.repo=? AND i.member!=?
+        AND m.revoked=0 AND m.expires>? AND m.credential IS NOT NULL""",(repo,who,now))}
 
 
 def supply(db, now):
@@ -252,15 +305,19 @@ class Team:
                                     if finding:
                                         item["acceptance"]=finding[0]
                     items.append(item)
-                return dict(repo=m["repo"], reputation=reputation(db, who), stages=m["stages"], capacity=None if unlimited else m["capacity"],
+                owned=direction(db,who)
+                reserved=reserved_elsewhere(db,m["repo"],who,now)
+                return dict(direction=owned,repo=m["repo"], reputation=reputation(db, who), stages=m["stages"], capacity=None if unlimited else m["capacity"],
                             used=total, jobs=items, fixes=[
                                 dict(x) for x in db.execute("""SELECT number,title FROM fix_board b
                                 WHERE repo=? AND phase='open' AND valid>? AND NOT EXISTS
                                 (SELECT 1 FROM team_exclusions WHERE repo=b.repo AND number=b.number)
                                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE repo=b.repo AND number=b.number
                                     AND (state IN ('running','quarantine','queued') OR (stage='fix' AND state!='cancelled')))
-                                ORDER BY number DESC LIMIT 20""", (m["repo"], now))
-                            ] if "fix" in m["stages"].split(",") else [])
+                                ORDER BY EXISTS(SELECT 1 FROM direction_issues i WHERE i.repo=b.repo
+                                    AND i.number=b.number AND i.member=?) DESC, number DESC""", (m["repo"], now,who))
+                                if x["number"] not in reserved
+                            ][:20] if "fix" in m["stages"].split(",") else [])
             if action == "claim":
                 allowed = m["stages"].split(",")
                 requested = data.get("stages")
@@ -291,6 +348,9 @@ class Team:
                 if number is not None:
                     require(requested == ["fix"] and type(number) is int and 0 < number < 10**9)
                     repo = m["repo"]
+                    if number in reserved_elsewhere(db,repo,who,now):
+                        demand("unavailable")
+                        return {"wait":"unavailable"}
                     slot = db.execute("""SELECT * FROM fix_board b WHERE repo=? AND number=?
                         AND NOT EXISTS (SELECT 1 FROM team_exclusions WHERE repo=b.repo AND number=b.number)
                         AND NOT EXISTS (SELECT 1 FROM jobs WHERE repo=b.repo AND number=b.number
@@ -393,8 +453,10 @@ class Team:
         return dict(approved=False, stages=self.public_stages)
 
     def control(self, db, action, data, now):
+        if action == "direction":
+            return assign_direction(db,data,now)
         if action == "status":
-            return dict(members=[dict(r, reputation=reputation(db,r["id"])) for r in db.execute("""SELECT m.id,repo,login,stages,expires,seen,
+            return dict(members=[dict(r,direction=direction(db,r["id"]),reputation=reputation(db,r["id"])) for r in db.execute("""SELECT m.id,repo,login,stages,expires,seen,
                 revoked,capacity,credential IS NOT NULL AS joined,until,
                 EXISTS(SELECT 1 FROM trusted_capacity WHERE member=m.id) AS trusted_capacity,
                 EXISTS(SELECT 1 FROM trusted_capacity WHERE member=m.id AND enabled=1) AS unlimited,

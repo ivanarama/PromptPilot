@@ -150,7 +150,7 @@ class Panel:
             result = worker.call(self.cfg, "history", details=True)
             if result["repo"] != self.cfg["repo"]:
                 raise ValueError
-            return dict(repo=self.cfg["repo"],fixes=result.get("fixes",[]) if self.can_fix else [],used=result["used"], capacity=result["capacity"], reputation=result.get("reputation", []),
+            return dict(direction=result.get("direction"),repo=self.cfg["repo"],fixes=result.get("fixes",[]) if self.can_fix else [],used=result["used"], capacity=result["capacity"], reputation=result.get("reputation", []),
                         jobs=[dict(number=j["number"], stage=j["stage"], started=j["started"],
                                    finished=j["finished"], duration=worker.execution_time(j), revision=(j["revision"] or "")[:8],
                                    state=worker.STATES.get(j["state"], "неизвестно"), reason=worker.feedback(j),
@@ -336,7 +336,7 @@ th,td{padding:10px;border-bottom:1px solid #e5edf3;white-space:nowrap}th{color:#
 <button id="test">Проверить и подключить</button></div></details>
 <button id="off" hidden>Отключить</button></section></div>
 <section><header><h2>Мои задания</h2><button id="reload">Обновить</button></header>
-<p id="budget"></p><h2>Репутация этого устройства</h2><div id="rep"></div>
+<div id="direction" hidden></div><p id="budget"></p><h2>Репутация этого устройства</h2><div id="rep"></div>
 <small>Доля принятых отчётов появляется после 10 решений по этапу. Отмены и технические сбои не учитываются.</small><hr><table><thead><tr><th>Начало</th><th>Задание</th><th>Состояние</th><th>Результат / причина</th>
 <th>Время</th><th>Коммит</th></tr></thead><tbody id="jobs"></tbody></table></section>
 <script>
@@ -411,6 +411,19 @@ let loading=false,refreshPending=false;
 async function refresh(){
  if(loading){refreshPending=true;return}loading=true;
  try{const d=await api('history');
+ const focus=d.direction, box=el('direction')
+ box.hidden=!focus
+ if(focus){
+  box.replaceChildren(document.createTextNode('Моё направление · '+focus.title+' '))
+  for(const n of focus.numbers){
+   const link=document.createElement('a')
+   link.href='https://github.com/'+d.repo+'/issues/'+n
+   link.textContent='#'+n+' '
+   link.target='_blank';link.rel='noopener noreferrer'
+   box.append(link)
+  }
+  box.append(document.createElement('br'),document.createTextNode('FIX выбирается вручную из доступных заданий. Автозапуска нет.'))
+ }
  put('boardCount',d.fixes?.length?'Доступно исправлений: '+d.fixes.length+'. Выберите этап «FIX → Draft PR» для разового запуска.':'');
  const prior=el('issue').value;
  el('issue').replaceChildren(new Option(d.fixes?.length?'Выберите задачу':'Свободных FIX пока нет',''));
