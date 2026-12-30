@@ -64,6 +64,12 @@ def transact(db, request):
         if not current or dict(current)!=job:
             return False
         token=request['token']
+        if request['action']=='skip':
+            if request['result'] not in ('changed','insufficient') or busy():
+                return False
+            return db.execute('''INSERT OR IGNORE INTO team_evidence
+                    (job,original,base,token,started,finished,result,proof) VALUES(?,?,?,?,?,?,?,?)''',
+                    (job['id'],job['revision'],request['base'],token,now,now,request['result'],'{}')).rowcount==1
         if request['action']=='claim':
             if busy():
                 return False
@@ -256,6 +262,10 @@ def run(host):
     if result=='ok' and not issue:
         result='insufficient'
     req=dict(action='claim',job=job,base=base,token=os.urandom(16).hex())
+    if result!='ok':
+        # An SSH failure must not leave a job running if no worker was needed.
+        relay(host,dict(req,action='skip',result=result))
+        return
     if not relay(host,req):
         return
     proof={}
@@ -281,7 +291,12 @@ def run(host):
     except Exception as exc:
         result='error'
         proof={"error":type(exc).__name__,"step":step,"code":getattr(exc,"returncode",None)}
-    ok=relay(host,dict(req,action='finish',result=result,proof=proof))
+    decision=dict(req,action='finish',result=result,proof=proof)
+    try:
+        ok=relay(host,decision)
+    except (OSError,subprocess.SubprocessError):
+        # Same job, token and proof. Never repeat model execution after a lost reply.
+        ok=relay(host,decision)
     with (ROOT/'team_recheck.log').open('a',encoding='utf8') as out:
         print(int(time.time()),job["id"],job["number"],result if ok else 'assignment changed',file=out)
     print(job["id"],job["number"],result,ok,flush=True)

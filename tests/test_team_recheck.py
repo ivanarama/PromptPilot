@@ -143,3 +143,14 @@ def test_no_model_when_code_changed_and_do_not_stall_next_job():
     assert r.transact(db,dict(req,action="finish",result="changed",proof={}))
     assert r.transact(db,None)['id']==3
     assert db.execute('SELECT state FROM jobs WHERE id=2').fetchone()[0]=='submitted'
+
+
+def test_no_model_needed_saves_atomic_skip_without_lease_or_credit():
+    db=sqlite3.connect(':memory:')
+    job=sample(db)
+    req=dict(job=job,token="lease",action="skip",base="base")
+    assert not r.transact(db,dict(req,result="double"))
+    assert r.transact(db,dict(req,result="changed"))
+    assert not r.transact(db,dict(req,result="changed"))
+    assert db.execute("SELECT finished FROM team_evidence").fetchone()[0] is not None
+    assert db.execute('SELECT state FROM jobs WHERE id=2').fetchone()[0]=='submitted'
