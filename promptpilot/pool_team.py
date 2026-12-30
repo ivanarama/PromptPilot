@@ -163,6 +163,23 @@ def reserved_elsewhere(db,repo,who,now):
         AND m.revoked=0 AND m.expires>? AND m.credential IS NOT NULL""",(repo,who,now))}
 
 
+def evidence_progress(db, now):
+    """Aggregate only. The worker's report and source evidence stay private."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_evidence'").fetchone():
+        return {}
+    data = {}
+    for repo, result, count in db.execute("""SELECT j.repo,
+            CASE WHEN e.finished IS NULL AND e.started>=? THEN 'running'
+            WHEN e.finished IS NULL OR e.result='error' THEN 'error'
+            WHEN e.result='double' AND j.state='accepted' THEN 'verified'
+            WHEN e.result='changed' THEN 'changed' ELSE 'manual' END AS outcome,count(*)
+            FROM team_evidence e JOIN jobs j ON j.id=e.job AND j.revision=e.original
+            WHERE j.stage='triage' AND j.repo NOT LIKE 'example/%' GROUP BY j.repo,outcome""",
+            (now-1200,)):
+        data.setdefault(repo, {})[result]=count
+    return data
+
+
 def leaderboard(db):
     """One entry per GitHub identity and project. Never rank cancelled attempts."""
     result = {}
@@ -491,7 +508,7 @@ class Team:
                 (SELECT count(*) FROM jobs WHERE member=m.id AND state='rejected') AS rejected,
                 (SELECT coalesce(sum(finished-started),0) FROM jobs WHERE member=m.id
                     AND state='accepted') AS seconds FROM members m ORDER BY id DESC""")],
-                supply=supply(db,now),leaderboard=leaderboard(db),
+                supply=supply(db,now),leaderboard=leaderboard(db),evidence=evidence_progress(db,now),
                 feeds=[dict(r) for r in db.execute("SELECT * FROM feeds")],
                 jobs=[dict(r) for r in db.execute("""SELECT id,repo,stage,number,state,member,started,finished,
                     (SELECT reason FROM assessments WHERE job=jobs.id) AS assessment,

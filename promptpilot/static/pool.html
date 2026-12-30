@@ -543,7 +543,7 @@ function renderLeaderboard(rows,anonymous){
  return '<h3>Вклад участников · за всё время</h3><p>'+rows.length+' участн. · '+total+' результатов · '+sum('accepted')+' принято · '+sum('pending')+' без решения</p>'+
  '<div class="scoreTable"><table><thead><tr><th>Место</th><th>Участник</th><th>Принято</th><th>Отчёты</th><th>PR</th><th>Без решения</th></tr></thead><tbody>'+
  rows.map((r,i)=>'<tr><td>'+(r.rank||'—')+'</td><td>'+(anonymous?'Участник '+(i+1):'@'+esc(r.login))+'</td><td><b>'+r.accepted+'</b></td><td>'+r.reports+'</td><td>'+r.drafts+'</td><td>'+r.pending+'</td></tr>').join('')+
- '</tbody></table></div><p><small>Место определяется числом принятых результатов. Учитываются все устройства одного аккаунта. PR считаются при привязке. Устаревших отчётов без решения · '+sum('stale')+'.</small></p>'
+ '</tbody></table></div><p><small>Место определяется числом принятых результатов. Учитываются все устройства одного аккаунта. PR считаются при привязке. Версия или состояние изменились до приёмки · '+sum('stale')+'. Это не отказ.</small></p>'
 }
 function renderWork(){
  if(!workData)return
@@ -642,6 +642,13 @@ async function teamView(s,time){
  else $('trepo').value=repos.find(r=>!r.startsWith('example/'))||repos[0]||''
  const repo=$('trepo').value
  $('rankBox').innerHTML=renderLeaderboard(t.leaderboard?.[repo],false)
+ const verified=t.evidence?.[repo]
+ if(verified){
+  const info=document.createElement('p')
+  info.textContent='Перепроверка TRIAGE · в работе '+(verified.running||0)+' · принято после двух проверок '+(verified.verified||0)+
+    ' · изменился код или версия '+(verified.changed||0)+' · нужен разбор '+(verified.manual||0)+' · ошибки '+(verified.error||0)
+  $('rankBox').append(info)
+ }
  const supply=t.supply?.[repo], summary=$('tsupply')
  summary.hidden=!supply
  summary.textContent=supply?'Свободно · '+['review','plan','triage','fix'].map(k=>k.toUpperCase()+' '+(supply.ready[k]||0)).join(' · ')+
