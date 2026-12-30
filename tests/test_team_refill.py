@@ -101,9 +101,9 @@ def test_conflict_withdraws_only_unclaimed_automatic_reviews(tmp_path):
         db.commit()
         def github(path):
             raise AssertionError("no eligible candidates")
-        assert not mod.coordinator_reviews(db,github,src,dict(mirror,generation=5))
+        assert not mod.coordinator_reviews(db,github,src,dict(mirror,captured=now-901))
         assert db.execute("select state from jobs where number=1").fetchone()[0]=='queued'
-        assert not mod.coordinator_reviews(db,github,src,mirror)
+        assert not mod.coordinator_reviews(db,github,src,dict(mirror,generation=5))
         assert db.execute("select number,state from jobs order by number").fetchall()==[
             (1,'cancelled'),(2,'queued'),(3,'running')]
 

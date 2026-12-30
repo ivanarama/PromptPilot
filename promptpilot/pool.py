@@ -736,7 +736,7 @@ class Coordinator:
                             if stage in entries:
                                 items = [abs(i) for i in entries[stage] if (i>0) == (stage=="review")]
                                 if stage == "review" and items:
-                                    blocked = pool_routing.conflicts(pool_meter.cache(now, repo), now)
+                                    blocked = pool_routing.external_review_conflicts(pool_meter.cache(now, repo), repo, now)
                                     if blocked:
                                         items = [n for n in items if n not in blocked]
                                 self.team.call("sync", dict(repo=repo, stage=stage, captured=captured,

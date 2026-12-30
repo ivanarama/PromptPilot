@@ -215,9 +215,7 @@ def coordinator_reviews(db, github, pool_path, mirror=None):
     try:
         now=int(time.time())
         advisory=advisory_heads(mirror, now)
-        conflicts = ()
-        if mirror and mirror.get("repo")==REPO and mirror.get("scanned") is not None:
-            conflicts = pool_routing.conflicts(mirror,now) or ()
+        conflicts = pool_routing.external_review_conflicts(mirror,REPO,now)
         def send(checked=None):
             return review_buffer(db,checked,coordinator=True,advisory=advisory,conflicts=conflicts)
         result=offer_reviews(send,github,advisory=advisory)

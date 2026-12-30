@@ -101,7 +101,7 @@ def test_external_catalog_omits_conflicts_without_changing_internal_queue(tmp_pa
     admin = p.key.read_text()
     p.call("team-feed", admin, dict(repo=REPO,stage="review",enabled=True))
     now = int(team.time.time())
-    mirror = dict(mode="app",captured=now,scanned=2,generation=2,rows={
+    mirror = dict(repo=REPO,mode="app",captured=now,scanned=2,generation=3,rows={
         "7":dict(pr=True,number=7,head="a"*40,merge_state="DIRTY",draft=False,labels=[])})
     monkeypatch.setattr(pool.pool_meter,"cache",lambda *_:mirror)
     entries={"review":[7,8]}

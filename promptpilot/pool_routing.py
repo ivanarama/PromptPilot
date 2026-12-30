@@ -279,6 +279,21 @@ def conflicts(mirror, now):
             and not set(r["labels"]) & {"manual", "hold", "needs-decision", "changes-requested"}}
 
 
+def external_review_conflicts(mirror, repo, now):
+    """A known conflict can suppress a free offer while unrelated events are reconciled.
+
+    This negative hint never grants eligibility, changes routing inside the pool
+    or invalidates an assigned job. A clean observation lifts it immediately.
+    """
+    if (not mirror or mirror.get("mode") != "app" or mirror.get("repo") != repo
+            or mirror.get("failure") or mirror.get("scanned") is None
+            or not 0 <= now-mirror.get("captured", 0) < 900):
+        return set()
+    return {r["number"] for r in mirror.get("rows", {}).values()
+            if r.get("pr") and r.get("head") and r.get("draft") is False
+            and r.get("merge_state") == "DIRTY" and type(r.get("number")) is int}
+
+
 def _prefer_green_review(block, mirror, excluded):
     """After a stalled scan, yield within the same priority only. No grant of ownership."""
     clean = set()
