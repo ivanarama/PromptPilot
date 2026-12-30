@@ -330,3 +330,21 @@ def test_approved_precheck_is_read_only_scoped_and_fenced(tmp_path):
     assert offers == []
     assert attempt() == [17]
     assert offers == [17]
+
+
+def test_returning_buffer_one_per_account_and_no_spend_when_idle(tmp_path):
+    team = pool_team.Team(tmp_path/"returning.db")
+    repo = mod.REPO
+    team.call("feed",dict(repo=repo,stage="triage",enabled=True))
+    for name in ("one","two","three","four","five"):
+        inv = team.call("invite",dict(repo=repo,login=name,stages=["triage"],capacity=3))
+        team.call("join",dict(login=name),bearer=inv["invitation"])
+    with sqlite3.connect(team.path) as db:
+        db.execute("UPDATE members SET seen=seen-172800")
+        db.execute("UPDATE members SET login='ONE' WHERE login='five'")
+        db.commit()
+        assert mod.manage(db) == {}
+        db.execute("UPDATE members SET seen=seen+165600 WHERE login='two'")
+        db.commit()
+        assert mod.manage(db)["needed"] == 4
+        assert mod.manage(db,[11,12,13,14,15]) == dict(added=[11,12,13,14])

@@ -33,15 +33,19 @@ def manage(db, candidates=None, *, coordinator=False):
             return {}
         # Keep a small buffer for returning contributors. No volunteers in a
         # day means no background GitHub reads for this feed.
-        people, recent=db.execute("""SELECT count(*),sum(seen>?) FROM members
-             WHERE repo=? AND revoked=0 AND expires>?
-             AND seen>? AND credential IS NOT NULL AND ','||stages||',' LIKE '%,triage,%'""",
-             (now-3600,repo,now,now-86400)).fetchone()
+        # Size the quiet buffer for the last week's distinct volunteers, but only
+        # poll when someone checked in during the last day. Devices share a login.
+        people,recent,weekly=db.execute("""SELECT count(CASE WHEN last_seen>? THEN 1 END),
+             count(CASE WHEN last_seen>? THEN 1 END),count(*) FROM
+             (SELECT max(seen) AS last_seen FROM members
+              WHERE repo=? AND revoked=0 AND expires>? AND seen>?
+              AND credential IS NOT NULL AND ','||stages||',' LIKE '%,triage,%'
+              GROUP BY lower(login))""",(now-86400,now-3600,repo,now,now-7*86400)).fetchone()
         if not people:
             return {}
         active=db.execute("""SELECT count(*) FROM jobs j WHERE repo=? AND stage='triage' AND state='queued'
              AND NOT EXISTS (SELECT 1 FROM team_exclusions x WHERE x.repo=j.repo AND x.stage=j.stage AND x.number=j.number)""",(repo,)).fetchone()[0]
-        target=min(20,max(3,5*recent))
+        target=min(20,max(3,weekly,5*recent))
         if active >= target:
             return {}
         if candidates is None and not recent:
