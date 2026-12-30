@@ -734,8 +734,13 @@ class Coordinator:
                     try:
                         for stage in ("triage", "plan", "review"):
                             if stage in entries:
+                                items = [abs(i) for i in entries[stage] if (i>0) == (stage=="review")]
+                                if stage == "review" and items:
+                                    blocked = pool_routing.conflicts(pool_meter.cache(now, repo), now)
+                                    if blocked:
+                                        items = [n for n in items if n not in blocked]
                                 self.team.call("sync", dict(repo=repo, stage=stage, captured=captured,
-                                    items=[abs(i) for i in entries[stage] if (i>0) == (stage=="review")]))
+                                    items=items))
                     except (sqlite3.Error, ValueError):
                         print("Team catalog sync deferred", file=sys.stderr)
                 # A foreground scan also satisfies the background discovery interval.

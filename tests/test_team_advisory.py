@@ -13,6 +13,8 @@ def test_advisory_gates():
     item=dict(plan,labels=[],draft=False,base=dict(ref='main',repo=repo),head=dict(repo=repo),
               changed_files=1,additions=12,deletions=2)
     assert allowed(item,'review')
+    assert not allowed(dict(item,mergeable=False),'review')
+    assert not allowed(dict(item,mergeable_state='dirty'),'review')
     assert not allowed(dict(item,draft=True),'review')
     assert not allowed(dict(item,labels=[dict(name='pilot:c195')]),'review')
     assert not allowed(dict(item,head=dict(repo=None)),'review')

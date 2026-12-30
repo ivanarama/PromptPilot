@@ -87,7 +87,7 @@ def has_source(item, comments):
     return any(re.search(r"\b(?:internal|cmd)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.(?:go|js):[1-9]\d{0,5}\b", t) for t in texts)
 
 
-def review_buffer(db, checked=None, *, coordinator=False, advisory=None):
+def review_buffer(db, checked=None, *, coordinator=False, advisory=None, conflicts=()):
     """A catalog nominates PRs. Only a fresh public GitHub read renews an offer."""
     repo = 'ivanarama/onebase'
     now = int(time.time())
@@ -99,6 +99,12 @@ def review_buffer(db, checked=None, *, coordinator=False, advisory=None):
             # The timer attaches the coordinator's catalog read-only.
             occupied = {r[0] for r in db.execute(
                 "SELECT number FROM pool.runs WHERE repo=? AND finished IS NULL", (repo,))}
+            # An automatic offer can outlive a base change. Leave assigned work,
+            # manual offers and the internal maintenance catalog untouched.
+            occupied.update(conflicts)
+            db.executemany("""UPDATE jobs SET state='cancelled',finished=?
+                WHERE repo=? AND number=? AND stage='review' AND automatic=1
+                  AND state='queued' AND member IS NULL""", [(now,repo,n) for n in conflicts])
             # A signed reviewer may have bound since the previous refresh.
             # Withdraw only unclaimed automatic offers. Never interrupt a contributor.
             db.execute("""UPDATE jobs SET state='cancelled', finished=?
@@ -201,11 +207,19 @@ def advisory_heads(mirror, now):
 
 
 def coordinator_reviews(db, github, pool_path, mirror=None):
+    if __package__:
+        from promptpilot import pool_routing
+    else:
+        import pool_routing
     db.execute("ATTACH DATABASE ? AS pool", (pool_path.resolve().as_uri()+"?mode=ro",))
     try:
-        advisory=advisory_heads(mirror, int(time.time()))
+        now=int(time.time())
+        advisory=advisory_heads(mirror, now)
+        conflicts = ()
+        if mirror and mirror.get("repo")==REPO and mirror.get("scanned") is not None:
+            conflicts = pool_routing.conflicts(mirror,now) or ()
         def send(checked=None):
-            return review_buffer(db,checked,coordinator=True,advisory=advisory)
+            return review_buffer(db,checked,coordinator=True,advisory=advisory,conflicts=conflicts)
         result=offer_reviews(send,github,advisory=advisory)
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS team_review_service(repo TEXT PRIMARY KEY,seen INTEGER)")

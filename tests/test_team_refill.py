@@ -80,6 +80,34 @@ def test_coordinator_reviews_paginate_and_avoid_occupied_pr(tmp_path):
         assert db.execute("select number from jobs").fetchall()==[(2,)]
 
 
+def test_conflict_withdraws_only_unclaimed_automatic_reviews(tmp_path):
+    import json
+    b=pool_team.Team(tmp_path/"db")
+    repo=mod.REPO
+    b.call("feed",dict(repo=repo,stage="review",enabled=True))
+    now=int(mod.time.time())
+    src=tmp_path/"catalog.db"
+    with sqlite3.connect(src) as db:
+        db.execute("create table catalog(repo,captured,entries)")
+        db.execute("create table runs(repo,number,finished)")
+        db.execute("insert into catalog values(?,?,?)",(repo,now,json.dumps({"review":[1,2,3]})))
+    mirror=dict(repo=repo,mode='app',captured=now,scanned=4,generation=4,rows={
+        str(i):dict(number=i,pr=True,head='a'*40,merge_state='DIRTY',draft=False,labels=[])
+        for i in (1,2,3)})
+    with sqlite3.connect(b.path,uri=True) as db:
+        db.executemany("""insert into jobs(repo,stage,number,state,created,automatic)
+                          values(?,'review',?,?,?,?)""",
+                       [(repo,1,'queued',now,1),(repo,2,'queued',now,0),(repo,3,'running',now,1)])
+        db.commit()
+        def github(path):
+            raise AssertionError("no eligible candidates")
+        assert not mod.coordinator_reviews(db,github,src,dict(mirror,generation=5))
+        assert db.execute("select state from jobs where number=1").fetchone()[0]=='queued'
+        assert not mod.coordinator_reviews(db,github,src,mirror)
+        assert db.execute("select number,state from jobs order by number").fetchall()==[
+            (1,'cancelled'),(2,'queued'),(3,'running')]
+
+
 def test_empty_integrating_catalog_only_offers_current_public_advisories(tmp_path):
     import json
     b=pool_team.Team(tmp_path/"db")

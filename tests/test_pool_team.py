@@ -94,6 +94,25 @@ def test_team_fencing(broker):
     assert sum(r["accepted"] for r in b.call("status", {})["members"]) == 1
 
 
+def test_external_catalog_omits_conflicts_without_changing_internal_queue(tmp_path, monkeypatch):
+    monkeypatch.setenv("PP_TEAM_DB", str(tmp_path/"team.sqlite"))
+    p = pool.Coordinator(tmp_path/"private")
+    node = p.add("trusted", REPO, ["review"])
+    admin = p.key.read_text()
+    p.call("team-feed", admin, dict(repo=REPO,stage="review",enabled=True))
+    now = int(team.time.time())
+    mirror = dict(mode="app",captured=now,scanned=2,generation=2,rows={
+        "7":dict(pr=True,number=7,head="a"*40,merge_state="DIRTY",draft=False,labels=[])})
+    monkeypatch.setattr(pool.pool_meter,"cache",lambda *_:mirror)
+    entries={"review":[7,8]}
+    result=p.call("catalog",node["token"],dict(node,captured=now,entries=entries))
+    assert result["catalog"]["entries"]==entries
+    assert [r["number"] for r in p.call("team-status",admin,{})["jobs"]]==[8]
+    mirror["rows"]["7"]["merge_state"]="BEHIND"
+    p.call("catalog",node["token"],dict(node,captured=now+1,entries=entries))
+    assert {r["number"] for r in p.call("team-status",admin,{})["jobs"]}=={7,8}
+
+
 def test_catalog_only_opt_in(tmp_path, monkeypatch):
     monkeypatch.setenv("PP_TEAM_DB", str(tmp_path/"team.sqlite"))
     p = pool.Coordinator(tmp_path/"private")
