@@ -158,13 +158,21 @@ def test_sync_only_rebinds_the_verified_submission_once(stopped):
     assert fresh['hold_event']==row['hold_event']
 
 
+STOP_TIMING = '\nphase=validate prepare=1.11s codex=3.22s validate=0.00s total=4.33s'
+
+
+@pytest.mark.parametrize('report', [
+    'Execution stopped: fix:stop',
+    'Execution stopped: STOP TEST_BLOCKED'+STOP_TIMING,
+    'Execution stopped: STOP INSUFFICIENT_CONTEXT'+STOP_TIMING,
+])
 @pytest.mark.parametrize('case', ['clear','recent','changed','branch','ambiguous','partial','hold','race'])
-def test_unpublished_legacy_stop_releases_only_member(stopped,monkeypatch,case):
+def test_unpublished_stop_releases_only_member(stopped,monkeypatch,case,report):
     team,call,row,replies=stopped
     now=int(board.time.time())
     with sqlite3.connect(team.path) as db:
-        db.execute("""UPDATE jobs SET started=?,finished=?,report='Execution stopped: fix:stop'
-                       WHERE id=?""",(now-400,now-(2 if case=='recent' else 200),row['job']))
+        db.execute("""UPDATE jobs SET started=?,finished=?,report=?
+                       WHERE id=?""",(now-400,now-(2 if case=='recent' else 200),report,row['job']))
     row=call('read')[0]
     fork=replies['pulls'][0]['head']['repo']
     fork['pushed_at']=datetime.fromtimestamp(now-(20 if case=='changed' else 900),timezone.utc).isoformat()
@@ -318,3 +326,18 @@ def test_release(setup,monkeypatch,changed):
         assert ops[-1][-1]=='DELETE'
         assert not call('read')
 
+
+
+@pytest.mark.parametrize('report', [
+    'Execution stopped: STOP '+reason+STOP_TIMING
+    for reason in ('NEEDS_OWNER','UNSAFE','ALREADY_FIXED','UNKNOWN','OUT_OF_SCOPE','CONFLICTING_REQUIREMENTS')
+]+['Execution stopped: STOP TEST_BLOCKED'+suffix for suffix in (
+    '',STOP_TIMING+' extra',STOP_TIMING.replace('validate','publish'),STOP_TIMING+'\n')])
+def test_new_stop_rejects_decisions_and_unrecognized_reports(stopped,report):
+    team,call,row,_=stopped
+    with sqlite3.connect(team.path) as db:
+        db.execute('UPDATE jobs SET report=?,finished=? WHERE id=?',(report,int(board.time.time())-500,row['job']))
+    row=call('read')[0]
+    assert not row['legacy_stop']
+    assert not call('cancel_unpublished',dict(row,legacy_stop=True))
+    assert call('read')[0]['job_state']=='quarantine'

@@ -14,6 +14,19 @@ STOP_GRACE = 180  # The remote transaction also enforces this minimum independen
 
 
 def transact(db, repo, action, data):
+    # This function is also sent to the coordinator by remote(). An early
+    # STOP can release the worker, never the held issue or its board slot.
+    import re
+
+    def stoppable(report):
+        if report == 'Execution stopped: fix:stop':
+            return 1
+        return int(bool(re.fullmatch(
+            r'Execution stopped: STOP (?:INSUFFICIENT_CONTEXT|TEST_BLOCKED)\n'
+            r'phase=validate prepare=[0-9]{1,6}\.[0-9]{2}s codex=[0-9]{1,6}\.[0-9]{2}s '
+            r'validate=[0-9]{1,6}\.[0-9]{2}s total=[0-9]{1,6}\.[0-9]{2}s', report or '')))
+
+    db.create_function('pp_stoppable', 1, stoppable)
     db.row_factory = sqlite3.Row
     now = int(time.time())
     with db:
@@ -42,7 +55,7 @@ def transact(db, repo, action, data):
                        job INTEGER,previous TEXT,head TEXT,base TEXT,observed INTEGER,
                        PRIMARY KEY(job,previous))""")
             return [dict(r) for r in db.execute("""SELECT b.*,j.state AS job_state,j.started,m.login,j.pr,j.revision,
-                j.finished,j.report='Execution stopped: fix:stop' AS legacy_stop,
+                j.finished,pp_stoppable(j.report) AS legacy_stop,
                 s.previous AS sync_previous,s.base AS sync_base,a.decision AS acceptance
                 FROM fix_board b LEFT JOIN jobs j ON j.id=b.job AND j.member=b.member
                 AND j.repo=b.repo AND j.number=b.number AND j.stage='fix'
@@ -120,7 +133,7 @@ def transact(db, repo, action, data):
             return db.execute("""UPDATE jobs SET state='cancelled' WHERE id=? AND repo=? AND number=?
                 AND stage='fix' AND member=? AND started=? AND finished=? AND finished<=?
                 AND state='quarantine' AND pr IS NULL AND revision IS NULL
-                AND report='Execution stopped: fix:stop'
+                AND pp_stoppable(report)=1
                 AND EXISTS(SELECT 1 FROM members m WHERE m.id=jobs.member AND m.repo=jobs.repo
                     AND m.login=? AND m.revoked=0)
                 AND NOT EXISTS(SELECT 1 FROM team_exclusions WHERE repo=? AND number=?)""",
@@ -141,7 +154,7 @@ def transact(db, repo, action, data):
                     report=substr(coalesce(report,''),1,5700)||?
                 WHERE id=? AND repo=? AND number=? AND member=? AND started=? AND stage='fix'
                 AND state=? AND pr IS NULL AND revision IS NULL
-                AND (?=0 OR (finished=? AND report='Execution stopped: fix:stop'))
+                AND (?=0 OR (finished=? AND pp_stoppable(report)=1))
                 AND EXISTS(SELECT 1 FROM members WHERE id=? AND repo=? AND login=?
                     AND revoked=0 AND ','||stages||',' LIKE '%,fix,%')
                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE repo=? AND (pr=? OR
