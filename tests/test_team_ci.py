@@ -1,3 +1,7 @@
+import json
+import subprocess
+import sys
+
 import pytest
 from tools import team_ci as ci
 
@@ -83,3 +87,47 @@ def test_allow_only_bound_run(monkeypatch):
     monkeypatch.setattr(ci.board,'api',api)
     assert ci.inspect(row,trusted,lambda:row,True)=='approved'
     assert called==[('actions/runs/4/approve',('-X','POST'))]
+
+
+def test_missing_run_is_not_a_duplicate(monkeypatch):
+    row=dict(job=10,pr=42,member=7,login='alice',revision='a'*40,phase='taken',job_state='submitted')
+    def query(path,*args):
+        assert not args and path.startswith('actions/workflows/')
+        return dict(total_count=0,workflow_runs=[])
+    monkeypatch.setattr(ci.board,'api',query)
+    assert ci.inspect(row,dict(member=7,login='alice'),None,True)=='awaiting run'
+    monkeypatch.setattr(ci.board,'api',lambda path:dict(total_count=2,workflow_runs=[{},{}]))
+    with pytest.raises(ValueError,match='ambiguous run'):
+        ci.inspect(row,dict(member=7,login='alice'),None,True)
+
+
+def test_skip_only_redundant_reads_for_current_projection(monkeypatch,tmp_path):
+    path=tmp_path/'team_ci.py'
+    monkeypatch.setattr(ci,'__file__',str(path))
+    monkeypatch.setattr(sys,'argv',['team_ci','--host','pi','--apply'])
+    path.with_suffix('.policy.json').write_text(json.dumps({'7':{'member':7}}))
+    rows=[dict(number=n,job=n,pr=n,member=7,login='alice',revision='a'*40,job_state='submitted')
+          for n in range(1,11)]
+    results={str(n)+'-'+'a'*40:dict(result='ambiguous run',next=0) for n in range(1,10)}
+    path.with_suffix('.status.json').write_text(json.dumps(dict(results=results)))
+    phases=[dict(row,phase='owner') for row in rows]
+    phases[1]['job']=100
+    phases[2]['pr']=100
+    phases[3]['revision']='b'*40
+    phases[4]['phase']='approval'
+    phases[5]['phase']='verify'
+    phases[6]['phase']='sync'
+    phases[7]['phase']='review'
+    phases.pop(8)
+    phases.append(dict(phases[7],phase='approval'))
+    calls=[]
+    monkeypatch.setattr(ci.board,'remote',lambda host,action,data:rows if action=='read' else phases)
+    monkeypatch.setattr(ci,'inspect',lambda row,*args:calls.append(row['pr']) or 'awaiting run')
+    ci.main()
+    assert calls==[2,3,4,5,6,8,9,10]
+    status=json.loads(path.with_suffix('.status.json').read_text())
+    assert status['results']['10-'+'a'*40]['next']<=status['at']+90
+    def offline(*args):
+        raise subprocess.CalledProcessError(1,'ssh')
+    monkeypatch.setattr(ci.board,'remote',offline)
+    assert not ci.past_approval('pi')

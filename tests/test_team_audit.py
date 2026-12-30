@@ -61,6 +61,40 @@ def test_other_response_does_not_unlock_delivery(monkeypatch):
         d.verdict({},'promptpilot-mac')
 
 
+@pytest.mark.parametrize('name,quote,valid',[
+    ('a.go','E1',True),('b.go','E1',False),('a.go','E2',False),('a.go','E0',False),
+    ('a.go','E1 ',False),('a.go','+\treturn originalValue  ',True)])
+def test_citations_resolve_only_against_the_named_original_patch(monkeypatch,name,quote,valid):
+    audit=d.team_audit
+    line='+\treturn originalValue  '
+    payload=dict(issue='E1 +forged text',files=[
+        dict(filename='a.go',patch='+++ b/a.go\r\n+short\r\n unchanged context\r\n'+line+'\r\n'),
+        dict(filename='b.go',patch='+another long line')])
+    original=json.dumps(payload)
+    def run(cmd,**kw):
+        marked=json.loads(kw['input'].decode().split('\n',1)[1])
+        assert marked['files'][0]['patch'].endswith('E1 '+line+'\r\n')
+        assert marked['files'][1]['patch']=='E2 +another long line'
+        (kw['cwd']/'answer.json').write_text(json.dumps(dict(
+            file=name,quote=quote,outcome='ready',reason='checked')))
+        return SimpleNamespace(stdout=b'')
+    monkeypatch.setattr(audit,'restricted_exec',lambda:[])
+    monkeypatch.setattr(audit.subprocess,'run',run)
+    result=audit.verdict(payload)
+    assert d.supported(result,payload['files']) is valid
+    assert result['quote']==(line if valid else quote)
+    assert json.dumps(payload)==original
+
+
+def test_citation_overhead_cannot_truncate_a_patch():
+    payload=dict(issue='',files=[dict(filename='file',patch='+added line in a large patch\n'*200)])
+    payload['issue']='x'*(42000-len(json.dumps(payload)))
+    assert d.team_audit.evidence(payload)==(json.dumps(payload),{})
+    payload['issue']+='x'
+    with pytest.raises(ValueError,match='review too large'):
+        d.team_audit.evidence(payload)
+
+
 @pytest.mark.parametrize("newer",[True,False])
 def test_restrictions_match_cli_capabilities(newer,monkeypatch):
     from tools import team_audit

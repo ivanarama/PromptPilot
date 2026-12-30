@@ -130,6 +130,40 @@ def test_local_report_never_becomes_an_audit_or_a_github_action(runner):
         d.owner_report(row,trusted,lambda:row,lambda:None,entry,True)
 
 
+def test_retry_only_completed_unverified_remote_report_once(runner,monkeypatch):
+    _,entry,writes,calls,_,_=runner
+    row=dict(ROW,acceptance='owner')
+    t=dict(owner_report=True,retry_unverified=True,remote_reports_only=True,remote_interval=300)
+    entry.update(advice_started=10,advice_job=row['job'],advice_state='unverified advice',advice_next=10000)
+    old=entry.copy()
+    def due(e=entry,policy=t,now=10000):
+        return d.report_due(row,policy,'owner',e,{'same':e},now)
+    assert due() and not due(now=9999)
+    for k in t:
+        if k!='remote_interval':
+            assert not due(policy=dict(t,**{k:False}))
+    for delta in [dict(advice_job=11),dict(advice_state='TimeoutExpired'),dict(advice_state='retry started'),
+                  dict(confirmation={}),dict(advice={}),dict(followup_state='reviewers disagree'),
+                  dict(ready_requested=1),dict(sync_requested=2)]:
+        assert not due(dict(entry,**delta))
+    monkeypatch.setattr(d,'audit_target',lambda held:'local')
+    assert d.owner_report(row,t,None,None,entry,True)=='memory_wait'
+    assert entry==old and not calls
+    monkeypatch.setattr(d,'audit_target',lambda held:'mac')
+    saved=[]
+    def verdict(payload,host):
+        assert host=='mac' and saved[-1]['prior_advice']==old
+        assert not due(saved[-1],now=10**10)
+        return dict(outcome='ready',file=FILE,quote='invalid',reason='test')
+    monkeypatch.setattr(d,'verdict',verdict)
+    with pytest.raises(ValueError,match='unverified advice'):
+        d.owner_report(row,t,lambda:row,lambda:saved.append(entry.copy()),entry,True)
+    entry['advice_state']='unverified advice'
+    assert not due(now=10**10) and not writes and 'advice' not in entry
+    with pytest.raises(ValueError,match='already attempted'):
+        d.owner_report(row,t,lambda:row,None,entry,True)
+
+
 def test_read_only_report_limits_and_assignment_change(runner):
     _,entry,writes,calls,_,_=runner
     row=dict(ROW,acceptance='owner')

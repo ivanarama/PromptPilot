@@ -360,10 +360,20 @@ def diagnose(row,trusted,call,read,apply):
     return 'revision'
 
 
+def citation_retry(row,trusted,entry):
+    """Only a completed, uncitable report can be proposed for one fresh remote read."""
+    return (trusted.get('retry_unverified') is True and trusted.get('remote_reports_only') is True
+            and entry.get('advice_state')=='unverified advice' and entry.get('advice_started')
+            and row.get('job') and entry.get('advice_job')==row['job']
+            and not any(k in entry for k in ('prior_advice','advice','confirmation','followup_state',
+                                             'ready_requested','sync_requested')))
+
+
 def owner_report(row,trusted,read,save,entry,apply):
     """Only local evidence. Never clear owner decisions or grant write access."""
     check(trusted.get('owner_report') is True and row.get('acceptance')=='owner','not opted in')
-    check(not entry.get('advice_started'),'already attempted')
+    retry=citation_retry(row,trusted,entry)
+    check(not entry.get('advice_started') or retry,'already attempted')
     n,sha=row['pr'],row['revision']
     path=f'pulls/{n}'
     pr=b.api(path)
@@ -377,6 +387,9 @@ def owner_report(row,trusted,read,save,entry,apply):
         return 'memory_wait'
     payload=review_payload(issue,pr,files,main)
     check(read()==row,'assignment changed')
+    if retry:
+        entry['prior_advice']={k:v for k,v in entry.items() if k.startswith('advice_')}
+        entry['advice_state']='retry started'
     entry.update(advice_host=host,advice_started=int(time.time()),advice_job=row['job'])
     save()
     answer=verdict(payload) if host=='local' else verdict(payload,host)
@@ -598,7 +611,7 @@ def report_slot(trusted,saved,now):
 def report_due(row,trusted,stage,entry,saved,now):
     remote=trusted.get('remote_reports_only') is True if trusted else False
     if (not trusted or trusted.get('owner_report') is not True or stage!='owner'
-            or row.get('acceptance')!='owner' or entry.get('advice_started')
+            or row.get('acceptance')!='owner' or (entry.get('advice_started') and not citation_retry(row,trusted,entry))
             or entry.get('advice_next',0)>now or not report_slot(trusted,saved,now)):
         return False
     if entry.get('advice_state')=='memory_wait':
@@ -698,7 +711,8 @@ def main():
         trusted=policy.get(str(jobs[n]['member']))
         if trusted and followup_due(jobs[n],trusted,phase(n),e,saved,now):
             return (1 if e['advice']['outcome']=='ready' else 3,e.get('followup_next',0),n)
-        return (0 if phase(n)=='changed' else 4 if phase(n)=='owner' and e.get('state')=='independent review'
+        return (0 if phase(n)=='changed' else 6 if phase(n)=='owner' and e.get('advice_started')
+                else 4 if phase(n)=='owner' and e.get('state')=='independent review'
                 else 5 if phase(n)=='owner' else 1 if phase(n)=='audit' or e.get('audit') else
                 2 if phase(n)=='failure' else 3,
                 e.get('at',0),n)
@@ -731,7 +745,10 @@ def main():
                 state=owner_report(row,trusted,lambda:rows().get(n),save,entry,args.apply)
             except Exception as exc:
                 state=str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
-            entry.update(advice_state=state,advice_next=now+(300 if state=='memory_wait' else 21600))
+            if state=='memory_wait' and citation_retry(row,trusted,entry):
+                entry['advice_next']=now+300
+            else:
+                entry.update(advice_state=state,advice_next=now+(300 if state=='memory_wait' else 21600))
             save()
             print(n,'owner report',state,flush=True)
             break
