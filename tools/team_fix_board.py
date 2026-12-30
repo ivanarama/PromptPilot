@@ -216,7 +216,22 @@ print(json.dumps(transact(db,{REPO!r},{action!r},{data!r})))"""
 
 
 def gh(path,*args):
-    return output(['gh','api','--hostname','github.com',path,*args])
+    cmd=['gh','api','--hostname','github.com',path,*args]
+    # Only a bare REST GET is replayable. gh infers POST from -f and -F.
+    if args or not path.startswith(('repos/','search/')):
+        return output(cmd)
+    try:
+        return output(cmd)
+    except subprocess.CalledProcessError as exc:
+        error=exc.stderr or b''
+        if not any(marker in error for marker in (
+                b'TLS handshake timeout',b'i/o timeout',b'connection reset by peer',
+                b'context deadline exceeded',b'HTTP 502',b'HTTP 503',b'HTTP 504')):
+            raise
+    except subprocess.TimeoutExpired:
+        pass
+    time.sleep(2)
+    return output(cmd)
 
 
 def api(path,*args):

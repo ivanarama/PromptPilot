@@ -1,4 +1,5 @@
 import sqlite3
+import subprocess
 from copy import deepcopy
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +8,31 @@ import pytest
 
 from promptpilot.pool_team import Team
 from tools import team_fix_board as board
+
+
+@pytest.mark.parametrize('path,args,reason,retry',[
+    ('repos/o/r/pulls/1',(),b'TLS handshake timeout',True),
+    ('search/issues?q=org',(),b'HTTP 503',True),
+    ('repos/o/r/actions/runs/1',(),None,True),
+    ('repos/o/r/actions/runs/1',(),b'HTTP 403',False),
+    ('repos/o/r/pulls/1',(),b'HTTP 429',False),
+    ('repos/o/r/actions/runs/1/approve',('-X','POST'),None,False),
+    ('repos/o/r/issues/1/labels',('-f','labels[]=ship'),b'HTTP 502',False),
+    ('repos/o/r/issues/1/comments',('-F','body=text'),b'TLS handshake timeout',False),
+    ('graphql',('-f','query=mutation {x}'),b'HTTP 504',False),
+])
+def test_only_retry_a_transient_rest_read_once(monkeypatch,path,args,reason,retry):
+    calls=[]
+    def fail(cmd):
+        calls.append(cmd)
+        if reason is None:
+            raise subprocess.TimeoutExpired(cmd,50)
+        raise subprocess.CalledProcessError(1,cmd,stderr=reason)
+    monkeypatch.setattr(board,'output',fail)
+    monkeypatch.setattr(board.time,'sleep',lambda seconds:None)
+    with pytest.raises(subprocess.SubprocessError):
+        board.gh(path,*args)
+    assert calls==[['gh','api','--hostname','github.com',path,*args]]*(2 if retry else 1)
 
 
 @pytest.fixture
