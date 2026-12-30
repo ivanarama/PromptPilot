@@ -286,3 +286,47 @@ def test_source_in_visible_issue_or_selected_comments():
     assert not mod.has_source({}, [{"body":"x"*3001+" internal/not_seen.go:3"}])
     assert mod.eligible(dict(title="Export",state="open",assignees=[],
                              labels=[dict(name=i) for i in ("bug","ready-fix","queue:p2")]))
+
+
+def test_approved_precheck_is_read_only_scoped_and_fenced(tmp_path):
+    stamp = "2026-12-26T00:00:00Z"
+    obj = dict(number=17, title="DSL", state="open", assignees=[], locked=False, comments=1,
+               updated_at=stamp, labels=[dict(name=x) for x in ("approved", "decision:1", "bug")])
+    offers = []
+
+    def attempt(delta=None, ref=None, linked=0, skip=False):
+        reads = []
+        def github(path):
+            if path == "repos/" + mod.REPO:
+                return {"private": False}
+            if path.endswith("/issues/17"):
+                reads.append(path)
+                return {**obj, **(delta if len(reads) > 1 and delta else {})}
+            if "search/issues" in path:
+                return dict(incomplete_results=False, total_count=linked)
+            if "matching-refs" in path:
+                return [1] if ref and ref in path else []
+            if "/comments?" in path:
+                return [dict(body="internal/ui/form.go:10")]
+            assert "labels=bug,ready-fix" in path
+            return []
+
+        def send(nums=None):
+            if nums is None:
+                return dict(skip=[17] if skip else [], needed=1)
+            offers.extend(nums)
+            return dict(added=nums)
+        return mod.offer_prechecks(send, github, tmp_path/"c", [], 3, nominated={"17": stamp})
+
+    for change in (dict(updated_at="new"), dict(locked=True), dict(state="closed"),
+                   dict(assignees=[{}]), dict(number=18)):
+        assert not attempt(change)
+    for label in ("hold", "manual", "needs-decision", "in-work", "plan-needed", "ready-fix", "queue:p0"):
+        assert not attempt(dict(labels=obj["labels"] + [dict(name=label)]))
+    assert not attempt(ref="plan/")
+    assert not attempt(ref="fix/")
+    assert not attempt(linked=1)
+    assert not attempt(skip=True)
+    assert offers == []
+    assert attempt() == [17]
+    assert offers == [17]
