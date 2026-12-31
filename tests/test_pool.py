@@ -2368,3 +2368,86 @@ def test_waiting_merge_gets_first_idle_slot_before_review(hub, monkeypatch):
     assert req(1, "check", **offer("review", False), signed_review=True)["wait"] == "queued MERGE has priority"
     req(0, "hello", available=[])
     assert req(1, "check", **offer("review", False), signed_review=True)["ok"]
+
+
+@pytest.mark.parametrize("fault", ["disabled", "busy", "stale", "no_proof", "legacy", "policy", "multiple",
+                                   "changed", "new_head", "finish", "paused", "ok"])
+def test_isolated_plan_and_direct_merge(hub, monkeypatch, fault):
+    hub, _, req = hub
+    hub.routing[REPO] = dict(order={}, max_parallel=2, adaptive=True, isolated_plan="second")
+    if fault == "disabled":
+        del hub.routing[REPO]["isolated_plan"]
+    if fault == "policy":
+        hub.routing[REPO]["max_parallel"] = 1
+    req(None, "assign", node="second", stages=["plan"])
+    req(None, "schedule", repo=REPO, stage="plan", cooldown=0, enabled=True)
+    plan = req(1, "claim", **offer("plan", False), confirm_start=fault=="busy")
+    now = int(time.time())
+    mirror = app_mirror(now)
+    row = mirror["rows"]["9"]
+    row.update(labels=["ship","reviewed"], plan_safe=row["head"], ci="SUCCESS", merge_state="CLEAN")
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *a:mirror)
+    if fault == "stale":
+        mirror["captured"] -= 301
+    if fault == "no_proof":
+        row.pop("plan_safe")
+    if fault == "multiple":
+        mirror["rows"]["11"] = dict(row, number=11)
+    if fault == "changed":
+        mirror["changed"] = [9]
+    merge = dict(offer("merge", False),direct_merge=fault!="legacy")
+    reply = req(0, "claim", **merge)
+    if fault not in ("new_head", "finish", "paused", "ok"):
+        assert "wait" in reply
+        return
+    assert reply["direct_merge"] == [9, "a"*40] and reply["exact"] and not reply["excluded"]
+    assert "wait" in req(2, "check", **offer())
+    args = dict(ticket=reply["ticket"],number=9,revision="a"*40,direct_merge=True)
+    assert not req(0, "bind", **dict(args,revision="b"*40))["ok"]
+    if fault == "new_head":
+        row["plan_safe"] = "b"*40
+    if fault == "finish":
+        req(1, "finish", ticket=plan["ticket"], status="completed", result="ГОТОВО")
+    if fault == "paused":
+        req(None, "node-pause", node="second", paused=True)
+    assert req(0,"bind",**args)["ok"] == (fault=="ok")
+    assert "wait" in req(2, "check", **offer())
+
+
+def test_plan_gives_green_merge_first_choice(hub, monkeypatch):
+    hub, _, req = hub
+    hub.routing[REPO] = dict(order={}, max_parallel=2, adaptive=True)
+    req(None, "assign",node="second",stages=["plan"])
+    req(None, "schedule",repo=REPO,stage="plan",cooldown=0,enabled=True)
+    now = int(time.time())
+    with sqlite3.connect(hub.db) as db:
+        db.execute("INSERT INTO idle_dispatch VALUES(?)", (REPO,))
+        db.execute("UPDATE queue SET cooldown=300,due=? WHERE stage='merge'",(now+90,))
+    req(0,"hello",available=["merge"])
+    mirror = app_mirror(now)
+    mirror["rows"]["9"].update(labels=["ship","reviewed"],ci="SUCCESS",merge_state="CLEAN")
+    monkeypatch.setattr(pool.pool_meter,"cache",lambda *a:mirror)
+    assert req(1,"check",**offer("plan",False))["wait"] == "queued MERGE has priority"
+    assert req(0,"claim",**offer("merge",False))["ticket"]
+
+
+@pytest.mark.parametrize("stage", ["triage", "merge", "review"])
+def test_skip_unchanged_poll_after_unrelated_refresh(hub, monkeypatch, stage):
+    hub, _, req = hub
+    hub.routing[REPO] = dict(order={}, max_parallel=2, adaptive=True)
+    req(None,"assign",node="first",stages=[stage])
+    req(None,"schedule",repo=REPO,stage=stage,cooldown=0,enabled=True)
+    now = int(time.time())
+    mirror = app_mirror(now)
+    monkeypatch.setattr(pool.pool_meter,"cache",lambda *a:mirror)
+    data = dict(adaptive(stage),filters=["is:open is:pr label:ship"])
+    t = req(0,"claim",**data)["ticket"]
+    req(0,"finish",ticket=t,status="completed",result="ПУСТО")
+    monkeypatch.setattr(pool.time,"time",lambda:now+1860)
+    mirror.update(last_event=now+1800,captured=now+1850)
+    assert req(0,"check",**data)["wait"] == "recent empty queue"
+    mirror["rows"]["9"]["comments"] += 1
+    assert req(0,"check",**data)["ok"]
+    mirror["rows"]["9"]["comments"] -= 1
+    req(None,"enqueue",repo=REPO,stage=stage)
+    assert req(0,"check",**data)["ok"]

@@ -178,3 +178,25 @@ def test_adaptive_admission(gateway, tmp_path):
     t = claim()
     call("finish", ticket=t, status="pending", core_end=dict(remaining=2100, reset=now+901))
     assert c.call("status", admin, {})["usage"][0]["spent"] is None
+
+
+def test_only_evidence_disjoint_from_plans_allows_overlap():
+    from promptpilot.pool_github import independent_of_plan
+    repo="example/project"
+    ref=dict(number=1,repository=dict(nameWithOwner=repo))
+    file=dict(path="internal/cli/a.go")
+    links=dict(nodes=[ref],pageInfo=dict(hasNextPage=False))
+    rows={"1":dict(pr=False,labels=["hold","bug"])}
+    item=dict(headRefName="fix/1",headRefOid="a"*40,changedFiles=1,files=dict(nodes=[file]),
+              closingIssuesReferences=links)
+    def ok(**changes):
+        return independent_of_plan(dict(item,**changes),"a"*40,rows,repo)
+    assert ok()
+    assert not ok(changedFiles=2) and not ok(headRefName="plan/1") and not ok(headRefOid="b"*40)
+    assert not ok(closingIssuesReferences=None)
+    assert not ok(files=dict(nodes=[dict(path="Plans/1.md")]))
+    links["pageInfo"]["hasNextPage"]=True
+    assert not ok()
+    links["pageInfo"]["hasNextPage"]=False
+    rows["1"]["labels"]=["plan-needed"]
+    assert not ok()

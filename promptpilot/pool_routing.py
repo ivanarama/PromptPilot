@@ -35,7 +35,9 @@ def load(path, stages):
         raise ValueError("invalid dispatch policies")
     for repo, rule in policies.items():
         if (not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", repo)
-                or not isinstance(rule, dict) or set(rule) != {"order", "max_parallel", "adaptive"}
+                or not isinstance(rule, dict) or set(rule) - {"isolated_plan"} != {"order", "max_parallel", "adaptive"}
+                or ("isolated_plan" in rule and (not isinstance(rule["isolated_plan"], str)
+                    or not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", rule["isolated_plan"])))
                 or type(rule["max_parallel"]) is not int or not 1 <= rule["max_parallel"] <= 3
                 or type(rule["adaptive"]) is not bool or not isinstance(rule["order"], dict)
                 or not set(rule["order"]) <= set(stages)):
