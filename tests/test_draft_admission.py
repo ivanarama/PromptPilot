@@ -325,6 +325,48 @@ def test_changed_main_cannot_reuse_a_confirmation_or_loop(runner,monkeypatch):
     assert len(calls)==2 and not writes
 
 
+def test_authorized_stale_confirmation_waits_for_capacity_and_revalidates_once(runner,monkeypatch):
+    _,entry,writes,calls,answer,pr=runner
+    row=dict(ROW,login='alice',acceptance='owner')
+    pin=dict(job=10,member=6,number=7,hold_event=23,user=20,fork=30,source=SHA,digest='1'*64,
+             resync_limit=0)
+    t=dict(member=6,login='alice',user=20,fork=30,owner_report=True,technical_followup=True,
+           documented_sync={'41':pin})
+    entry.update(advice=dict(answer,head=SHA,updated='date',reason='advice'),
+                 advice_job=10,advice_state='reported',state='path or binary')
+    monkeypatch.setattr(d,'check_draft',lambda *a:None)
+    monkeypatch.setattr(d.sync,'lineage',lambda *a:0)
+    plan=dict(tree='e'*40)
+    monkeypatch.setattr(d.sync,'predict',lambda *a:plan)
+    block=[False]
+    monkeypatch.setattr(d.sync,'merge_pending',lambda gh:block[0])
+    clock=[10000]
+    monkeypatch.setattr(d.time,'time',lambda:clock[0])
+    def run(capacity=True):
+        return d.operate(row,t,None,lambda:row,lambda:None,entry,True,
+                         capacity=lambda:capacity,followup=True)
+    assert run()=='wait_stable_main'
+    clock[0]+=1800
+    assert run(False)=='sync_capacity'
+    block[0]=True
+    assert run()=='wait_merge'
+    assert not calls and not writes
+    block[0]=False
+    slots=iter((True,False))
+    assert d.operate(row,t,None,lambda:row,lambda:None,entry,True,
+                     capacity=lambda:next(slots),followup=True)=='sync_capacity'
+    entry['confirmation']['base']=PREV
+    entry.update(followup_state='stale confirmation',followup_done=True)
+    assert d.followup_due(row,t,'owner',entry,{},clock[0])
+    assert not d.followup_due(row,dict(t,documented_sync={}), 'owner',entry,{},clock[0])
+    assert run()=='fresh_review'
+    assert entry['retired_checks'][0]['base']==PREV and len(calls)==1 and not writes
+    assert run()=='sync_requested'
+    assert len(calls)==2 and entry['document_plan']==plan
+    assert writes==[('pulls/41/update-branch',('-X','PUT','-f','expected_head_sha='+SHA))]
+    assert not d.followup_due(row,t,'owner',entry,{},clock[0])
+
+
 def test_feedback_only_changes_never_expand_ci_and_require_complete_files(monkeypatch):
     files=[dict(FILES[0],filename='internal/configfmt/yaml_test.go')]
     monkeypatch.setattr(d,'check_draft',lambda *a:None)

@@ -10,8 +10,10 @@ import time
 
 if __package__:
     from . import team_fix_board as board
+    from . import team_sync as sync
 else:
     import team_fix_board as board
+    import team_sync as sync
 
 WORKFLOW = '.github/workflows/ci.yml'
 WORKFLOW_ID = 265454103
@@ -82,6 +84,12 @@ def exact_merge(pin,sha,files):
     commit=board.api('commits/'+sha)
     check(commit['sha']==sha and [p['sha'] for p in commit['parents']]==[old,base]
           and commit['commit']['tree']['sha']==tree,'unexpected merge tree')
+    same_edits(pin,files)
+
+
+def same_edits(pin,files):
+    base,old=pin['main'],pin['source']
+    check(re.fullmatch('[0-9a-f]{40}',base),'original base')
     original=board.api(f'compare/{base}...{old}')['files']
     check(document_digest(original)==pin['digest'],'original diff changed')
     def edits(items):
@@ -96,14 +104,17 @@ def checked_changes(row,trusted,pr,files,*,source=False,binding=False):
     docs=[f for f in files if f['filename']=='docs/features.md']
     pin=document_pin(row,trusted)
     if not docs:
-        check(not (source or pin and (row.get('revision')==pin['source']
+        check(not (source or pin and (sync.enabled(pin) or row.get('revision')==pin['source']
                   or row.get('sync_previous')==pin['source'])),'documented diff changed')
         return check_files(pr,files)
     check(pin and len(docs)==1 and len(files)==pr['changed_files']==len({x['filename'] for x in files})
           and 1<len(files)<=8 and pr['additions']+pr['deletions']<=400,'path or binary')
     old=pin['source']
     sha=pr['head']['sha']
-    if binding:
+    bounded=sync.enabled(pin)
+    if bounded and sha!=old:
+        sync.lineage(row,pin,sha,board.api,binding=binding)
+    elif binding:
         # Caller has already verified both parents against the recorded sync intent.
         check(row['revision']==old and sha!=old and not row.get('sync_previous'),'sync receipt')
     elif sha==old:
@@ -123,7 +134,10 @@ def checked_changes(row,trusted,pr,files,*,source=False,binding=False):
     check(any(f['filename'].endswith('_test.go') and f['additions'] for f in code),'documented diff changed')
     if document_digest(files)!=pin['digest']:
         check(sha!=old,'documented diff changed')
-        exact_merge(pin,sha,files)
+        if bounded:
+            same_edits(pin,files)
+        else:
+            exact_merge(pin,sha,files)
     return pin
 
 

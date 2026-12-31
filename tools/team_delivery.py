@@ -18,6 +18,7 @@ else:
 
 b=ci.board
 check=ci.check
+sync=ci.sync
 ROOT=Path(__file__).resolve().parent
 REQUIRED={'build','lint','postgres-integration','vuln','smoke','e2e','test-windows','launcher-webview-build'}
 
@@ -438,7 +439,13 @@ def followup_kind(row,trusted,entry):
 
 def followup_due(row,trusted,stage,entry,saved,now):
     if (stage!='owner' or not followup_kind(row,trusted,entry)
-            or entry.get('followup_next',0)>now or entry.get('followup_done')):
+            or entry.get('followup_next',0)>now):
+        return False
+    if entry.get('followup_done') and not (
+            entry.get('followup_state')=='stale confirmation'
+            and sync.enabled(ci.document_pin(row,trusted))
+            and entry.get('confirmation',{}).get('audit',{}).get('outcome')=='ready'
+            and not entry.get('retired_checks')):
         return False
     if entry.get('confirmation',{}).get('audit_started'):
         return bool(entry['confirmation'].get('audit'))
@@ -492,6 +499,18 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
     check(pr.get('mergeable') is True and pr['mergeable_state'] in ('behind','clean','blocked','unstable'),'conflict or unknown')
     if entry.get('sync_requested') or entry.get('ready_requested'):
         return 'verify_previous_request'
+    pin=ci.document_pin(row,trusted)
+    bounded=sync.enabled(pin)
+    if apply and bounded and pr['mergeable_state']=='behind':
+        # Cheap negative checks first. Only the full reads below can allow a write.
+        check_draft(row,trusted,pr,sha)
+        observed=b.api('commits/main')['sha']
+        if not sync.stable(entry,observed,bool(row.get('sync_previous')),previous_at):
+            return 'wait_stable_main'
+        if not capacity():
+            return 'sync_capacity'
+        if sync.merge_pending(b.gh):
+            return 'wait_merge'
     scope={'feedback_only':True} if kind=='revise' else {}
     if kind=='ready' and entry.get('state')=='path or binary':
         scope={'documented_source':True}
@@ -503,8 +522,7 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
     behind=sync_required(pr,main,sha)
     if scope.get('documented_source'):
         check(behind and not row.get('sync_previous'),'initial sync only')
-    pin=ci.document_pin(row,trusted)
-    if behind and pin and row.get('sync_previous')==pin['source']:
+    if behind and pin and not bounded and row.get('sync_previous')==pin['source']:
         raise ValueError('documented sync limit')
     check(b.api('contents/'+ci.WORKFLOW+'?ref='+main)['sha']==ci.WORKFLOW_BLOB,'workflow changed')
     related=b.gh(f"search/issues?q=repo:{b.REPO}+is:pr+is:open+in:body+%23{row['number']}")
@@ -513,6 +531,9 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
     check(not b.api("git/matching-refs/heads/fix/"+str(row['number'])),'competing branch')
     reviews=b.api(path+'/reviews?per_page=100')
     check(len(reviews)<100 and not any(r['state']=='CHANGES_REQUESTED' for r in reviews),'review requested')
+    if bounded and behind:
+        depth=sync.lineage(row,pin,sha,b.api)
+        check(depth<sync.budget(pin),'documented sync limit')
     if not apply:
         if followup:
             return 'eligible_confirmation'
@@ -523,6 +544,18 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
     # Keep previous reports and the original audit immutable. The second
     # reviewer receives upstream excerpts and the patch, never the first vote.
     review=entry.setdefault('confirmation',{}) if followup else entry
+    if bounded and behind:
+        if not sync.stable(entry,main,depth,previous_at):
+            return 'wait_stable_main'
+    if bounded and review.get('audit') and review.get('base')!=main:
+        check(review.get('job')==row['job'] and review.get('audit_input')==proof
+              and review.get('description')==pr['updated_at']
+              and supported(review['audit'],files),'stale audit')
+        retired=entry.setdefault('retired_checks',[])
+        check(len(retired)<2,'fresh review limit')
+        fields=('job','audit','audit_host','audit_started','description','audit_input','base')
+        retired.append({k:review.pop(k) for k in fields if k in review})
+        return 'fresh_review'
     if (kind=='ready' and behind and row.get('sync_previous')
             and entry.get('followup_state') in ('wait_stable_main','sync_capacity')
             and review.get('audit',{}).get('outcome')=='ready' and review.get('base')!=main
@@ -536,7 +569,7 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
     if not review.get('audit'):
         check(not review.get('audit_started'),'audit interrupted')
         host=audit_target(entry.get('followup_state' if followup else 'state')=='memory_wait')
-        if not host or (followup and trusted.get('remote_reports_only') is True and host=='local'):
+        if not host or ((followup or bounded) and trusted.get('remote_reports_only') is True and host=='local'):
             return 'memory_wait'
         payload=review_payload(issue,pr,files,main)
         if followup:
@@ -562,14 +595,20 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
         check(supported(answer,files),'independent review')
         if not behind:
             check(review['base']==main and review['description']==pr['updated_at'],'stale audit')
-        elif resync_wait(row,entry,main,int(time.time()),previous_at):
+        elif not bounded and resync_wait(row,entry,main,int(time.time()),previous_at):
             return 'wait_stable_main'
+    plan=None
+    if bounded and behind and not note:
+        check(review['base']==main and review['description']==pr['updated_at'],'stale audit')
+        plan=sync.predict(row,pin,main,ROOT/'document-sync.git')
     fresh=b.api(path)
     issue2,files2=inspect(row,trusted,fresh,sha,**scope)
     check(issue2['updated_at']==issue['updated_at'] and fresh['updated_at']==pr['updated_at']
           and fresh['mergeable'] is True and fresh['mergeable_state']==pr['mergeable_state']
           and fresh['base']['sha']==pr['base']['sha'] and files2==files,'target changed')
     check(read()==row,'assignment changed')
+    if plan and sync.merge_pending(b.gh):
+        return 'wait_merge'
     check(b.api('commits/main')['sha']==main,'main changed')
     if note:
         check(call('confirmed_revision' if followup else 'acceptance',
@@ -579,6 +618,8 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
     if behind:
         if not capacity():
             return 'sync_capacity'
+        if plan:
+            entry['document_plan']=plan
         entry.update(sync_requested=int(time.time()),job=row['job'],base=main,previous=sha)
         save()
         b.api(path+'/update-branch','-X','PUT','-f','expected_head_sha='+sha)
@@ -592,7 +633,7 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
     return 'ready'
 
 
-def sync_capacity(saved,jobs,phase,now):
+def sync_capacity(saved,jobs,phase,now,*,single=False):
     """Do not fill Actions with new syncs when previous ones still wait for runners."""
     waiting=set()
     for key,entry in saved.items():
@@ -601,13 +642,17 @@ def sync_capacity(saved,jobs,phase,now):
             continue
         if at>now-900:
             return False
-        if at<=now-7200:
+        if not single and at<=now-7200:
             continue
         n=int(key.split('-',1)[0])
+        if single and at<=now-7200:
+            current=jobs.get(n,{})
+            if key.split('-',1)[1] not in (current.get('revision'),current.get('sync_previous')):
+                continue
         if jobs.get(n,{}).get('job')==entry.get('job') and phase(n) in (
                 None,'ci','approval','changed','verify'):
             waiting.add(n)
-    return len(waiting)<2
+    return len(waiting)<(1 if single else 2)
 
 
 def report_slot(trusted,saved,now):
@@ -739,14 +784,17 @@ def main():
                 call('attention',dict(row,phase=phase(n)))
             continue
         entry=saved.setdefault(str(n)+'-'+row['revision'],{})
+        def capacity():
+            return sync_capacity(saved,jobs,phase,int(time.time()),
+                                 single=sync.enabled(ci.document_pin(row,trusted)))
         if followup_due(row,trusted,phase(n),entry,saved,now):
             try:
                 state=operate(row,trusted,call,lambda:rows().get(n),save,entry,args.apply,
-                              capacity=lambda:sync_capacity(saved,jobs,phase,int(time.time())),
+                              capacity=capacity,
                               previous_at=sync_time(saved,row),followup=True)
             except Exception as exc:
                 state=str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
-            retry=state in ('memory_wait','wait_stable_main','sync_capacity',
+            retry=state in ('memory_wait','wait_stable_main','sync_capacity','wait_merge','fresh_review',
                             'CalledProcessError','TimeoutExpired','ci pending or failed','conflict or unknown')
             entry.update(followup_state=state,followup_next=int(time.time())+600,followup_done=not retry)
             save()
@@ -789,12 +837,12 @@ def main():
                 state=diagnose(row,trusted,call,lambda:rows().get(n),args.apply)
             else:
                 state=operate(row,trusted,call,lambda:rows().get(n),save,entry,args.apply,
-                              capacity=lambda:sync_capacity(saved,jobs,phase,int(time.time())),
+                              capacity=capacity,
                               previous_at=sync_time(saved,row))
         except Exception as exc:
             state=str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
         delay=120 if state in ('sync_requested','verify_previous_request','memory_wait') else 1800
-        if state in ('wait_stable_main','sync_capacity'):
+        if state in ('wait_stable_main','sync_capacity','wait_merge','fresh_review'):
             delay=600
         if phase(n)=='failure' and state not in ('runner retry','CalledProcessError','TimeoutExpired'):
             delay=21600
