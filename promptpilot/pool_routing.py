@@ -35,7 +35,9 @@ def load(path, stages):
         raise ValueError("invalid dispatch policies")
     for repo, rule in policies.items():
         if (not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", repo)
-                or not isinstance(rule, dict) or set(rule) != {"order", "max_parallel", "adaptive"}
+                or not isinstance(rule, dict) or set(rule) - {"isolated_plan"} != {"order", "max_parallel", "adaptive"}
+                or ("isolated_plan" in rule and (not isinstance(rule["isolated_plan"], str)
+                    or not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", rule["isolated_plan"])))
                 or type(rule["max_parallel"]) is not int or not 1 <= rule["max_parallel"] <= 3
                 or type(rule["adaptive"]) is not bool or not isinstance(rule["order"], dict)
                 or not set(rule["order"]) <= set(stages)):
@@ -277,6 +279,21 @@ def conflicts(mirror, now):
     return {r["number"] for r in mirror["rows"].values() if r["pr"] and r.get("head")
             and r.get("merge_state") == "DIRTY" and r.get("draft") is False
             and not set(r["labels"]) & {"manual", "hold", "needs-decision", "changes-requested"}}
+
+
+def external_review_conflicts(mirror, repo, now):
+    """A known conflict can suppress a free offer while unrelated events are reconciled.
+
+    This negative hint never grants eligibility, changes routing inside the pool
+    or invalidates an assigned job. A clean observation lifts it immediately.
+    """
+    if (not mirror or mirror.get("mode") != "app" or mirror.get("repo") != repo
+            or mirror.get("failure") or mirror.get("scanned") is None
+            or not 0 <= now-mirror.get("captured", 0) < 900):
+        return set()
+    return {r["number"] for r in mirror.get("rows", {}).values()
+            if r.get("pr") and r.get("head") and r.get("draft") is False
+            and r.get("merge_state") == "DIRTY" and type(r.get("number")) is int}
 
 
 def _prefer_green_review(block, mirror, excluded):

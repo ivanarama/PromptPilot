@@ -61,6 +61,26 @@ EVENTS = ["issues", "issue_comment", "pull_request", "pull_request_review",
           "check_suite", "workflow_run", "push", "status"]
 
 
+def independent_of_plan(ship, head, rows, repo):
+    """Check only the bounded set already nominated for shipping, with no extra API calls."""
+    if (not head or head != ship.get("headRefOid") or not ship.get("headRefName")
+            or ship["headRefName"].lower().startswith("plan/")):
+        return False
+    paths = [f.get("path") for f in (ship.get("files") or {}).get("nodes", [])]
+    links = ship.get("closingIssuesReferences") or {}
+    if (not paths or len(paths) != ship.get("changedFiles")
+            or not all(p and p.startswith(("internal/", "cmd/", "docs/", "e2e/", "tools/")) for p in paths)
+            or (links.get("pageInfo") or {}).get("hasNextPage") is not False
+            or not links.get("nodes")):
+        return False
+    for issue in links["nodes"]:
+        row = rows.get(str(issue["number"]))
+        if ((issue.get("repository") or {}).get("nameWithOwner") != repo
+                or not row or row["pr"] or {"plan-needed", "plan-in-review"} & set(row["labels"])):
+            return False
+    return True
+
+
 class Gateway:
     def __init__(self, root):
         self.root = Path(root)
@@ -246,6 +266,11 @@ class Gateway:
             owner, name = self.repo.split("/")
             cursor = None
             history_query = query.replace("pullRequests(first:50", """
+                shipping:pullRequests(first:8,states:OPEN,labels:["ship"],baseRefName:"main") {
+                  nodes {number headRefOid headRefName changedFiles files(first:24) {nodes {path}}
+                         closingIssuesReferences(first:8) {
+                           nodes {number repository {nameWithOwner}} pageInfo {hasNextPage}}}
+                }
                 history:pullRequests(first:50,states:MERGED,baseRefName:"main",
                                       orderBy:{field:UPDATED_AT,direction:DESC}) {
                   nodes {number mergedAt updatedAt}
@@ -259,11 +284,19 @@ class Gateway:
                 if obj.get("errors"):
                     raise ValueError
                 if cursor is None:
-                    history = merged_history(obj["data"]["repository"].get("history"))
+                    repository = obj["data"]["repository"]
+                    history = merged_history(repository.get("history"))
+                    shipping = {p["number"]:p for p in (repository.get("shipping") or {}).get("nodes", [])}
                 prs = obj["data"]["repository"]["pullRequests"]
                 for pr in prs["nodes"]:
                     row = rows.get(str(pr["number"]))
                     if row and row["pr"]:
+                        # REST pages may be reused on 304. Never reuse a prior overlap certificate.
+                        row = rows[str(pr["number"])] = dict(row)
+                        row.pop("plan_safe", None)
+                        ship = shipping.get(pr["number"])
+                        if ship and independent_of_plan(ship, pr["headRefOid"], rows, self.repo):
+                            row["plan_safe"] = pr["headRefOid"]
                         commits = pr["commits"]["nodes"]
                         roll = commits[0]["commit"]["statusCheckRollup"] if commits else None
                         row.update(head=pr["headRefOid"], review=pr["reviewDecision"],

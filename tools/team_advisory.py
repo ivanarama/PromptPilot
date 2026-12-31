@@ -72,6 +72,7 @@ def allowed(item,stage):
         return ('pull_request' not in item and {'approved','plan-needed'}<=labels
                 and labels<={'approved','plan-needed','enhancement','bug'})
     return (stage=='review' and not labels and item.get('draft') is False
+            and item.get('mergeable') is not False and item.get('mergeable_state')!='dirty'
             and item['base']['ref']=='main' and item['base']['repo']['full_name'].lower()==REPO
             and (item['head']['repo'] or {}).get('full_name','').lower()==REPO
             and 0<item['changed_files']<=25 and item['additions']+item['deletions']<=600)

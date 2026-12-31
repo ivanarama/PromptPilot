@@ -33,15 +33,19 @@ def manage(db, candidates=None, *, coordinator=False):
             return {}
         # Keep a small buffer for returning contributors. No volunteers in a
         # day means no background GitHub reads for this feed.
-        people, recent=db.execute("""SELECT count(*),sum(seen>?) FROM members
-             WHERE repo=? AND revoked=0 AND expires>?
-             AND seen>? AND credential IS NOT NULL AND ','||stages||',' LIKE '%,triage,%'""",
-             (now-3600,repo,now,now-86400)).fetchone()
+        # Size the quiet buffer for the last week's distinct volunteers, but only
+        # poll when someone checked in during the last day. Devices share a login.
+        people,recent,weekly=db.execute("""SELECT count(CASE WHEN last_seen>? THEN 1 END),
+             count(CASE WHEN last_seen>? THEN 1 END),count(*) FROM
+             (SELECT max(seen) AS last_seen FROM members
+              WHERE repo=? AND revoked=0 AND expires>? AND seen>?
+              AND credential IS NOT NULL AND ','||stages||',' LIKE '%,triage,%'
+              GROUP BY lower(login))""",(now-86400,now-3600,repo,now,now-7*86400)).fetchone()
         if not people:
             return {}
         active=db.execute("""SELECT count(*) FROM jobs j WHERE repo=? AND stage='triage' AND state='queued'
              AND NOT EXISTS (SELECT 1 FROM team_exclusions x WHERE x.repo=j.repo AND x.stage=j.stage AND x.number=j.number)""",(repo,)).fetchone()[0]
-        target=min(20,max(3,5*recent))
+        target=min(20,max(3,weekly,5*recent))
         if active >= target:
             return {}
         if candidates is None and not recent:
@@ -87,7 +91,7 @@ def has_source(item, comments):
     return any(re.search(r"\b(?:internal|cmd)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.(?:go|js):[1-9]\d{0,5}\b", t) for t in texts)
 
 
-def review_buffer(db, checked=None, *, coordinator=False, advisory=None):
+def review_buffer(db, checked=None, *, coordinator=False, advisory=None, conflicts=()):
     """A catalog nominates PRs. Only a fresh public GitHub read renews an offer."""
     repo = 'ivanarama/onebase'
     now = int(time.time())
@@ -99,6 +103,12 @@ def review_buffer(db, checked=None, *, coordinator=False, advisory=None):
             # The timer attaches the coordinator's catalog read-only.
             occupied = {r[0] for r in db.execute(
                 "SELECT number FROM pool.runs WHERE repo=? AND finished IS NULL", (repo,))}
+            # An automatic offer can outlive a base change. Leave assigned work,
+            # manual offers and the internal maintenance catalog untouched.
+            occupied.update(conflicts)
+            db.executemany("""UPDATE jobs SET state='cancelled',finished=?
+                WHERE repo=? AND number=? AND stage='review' AND automatic=1
+                  AND state='queued' AND member IS NULL""", [(now,repo,n) for n in conflicts])
             # A signed reviewer may have bound since the previous refresh.
             # Withdraw only unclaimed automatic offers. Never interrupt a contributor.
             db.execute("""UPDATE jobs SET state='cancelled', finished=?
@@ -201,11 +211,17 @@ def advisory_heads(mirror, now):
 
 
 def coordinator_reviews(db, github, pool_path, mirror=None):
+    if __package__:
+        from promptpilot import pool_routing
+    else:
+        import pool_routing
     db.execute("ATTACH DATABASE ? AS pool", (pool_path.resolve().as_uri()+"?mode=ro",))
     try:
-        advisory=advisory_heads(mirror, int(time.time()))
+        now=int(time.time())
+        advisory=advisory_heads(mirror, now)
+        conflicts = pool_routing.external_review_conflicts(mirror,REPO,now)
         def send(checked=None):
-            return review_buffer(db,checked,coordinator=True,advisory=advisory)
+            return review_buffer(db,checked,coordinator=True,advisory=advisory,conflicts=conflicts)
         result=offer_reviews(send,github,advisory=advisory)
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS team_review_service(repo TEXT PRIMARY KEY,seen INTEGER)")
@@ -230,15 +246,68 @@ def refill(host, github):
     return offer_prechecks(send, github, cursor, reserve)
 
 
-def offer_prechecks(send, github, cursor, reserve, budget=14):
+def approved_precheck(item, number, updated):
+    """Explicit, revision-pinned nominations for independent, read-only TRIAGE."""
+    labels = {x["name"] for x in item["labels"]}
+    return (item["number"] == number and item["state"] == "open"
+            and item.get("updated_at") == updated and not item.get("pull_request")
+            and item.get("assignees") == [] and item.get("locked") is False
+            and "approved" in labels and len(labels & {"bug", "enhancement"}) == 1
+            and len(labels & {"decision:1", "decision:2"}) == 1
+            and labels <= {"bug", "enhancement", "approved", "decision:1", "decision:2",
+                           "queue:p1", "queue:p2", "queue:p3"}
+            and not re.search(r"парол|токен|авториза|уязвим|безопасн|секрет|сесси|аудит|deploy|skills|скил|DSN|\bCI\b",
+                              item["title"], re.I))
+
+
+def nominated_checks(send, github, state, cursor, nominated, budget):
+    if not nominated or budget < 2:
+        return [], budget
+    if (not isinstance(nominated, dict) or len(nominated) > 100 or
+            not all(re.fullmatch(r"[1-9]\d{0,8}", n) and isinstance(t, str)
+                    and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", t)
+                    for n, t in nominated.items())):
+        raise ValueError("invalid precheck nominations")
+    base = "repos/" + REPO
+    eligible_ids = [int(k) for k in nominated if int(k) not in state["skip"]]
+    if not eligible_ids:
+        return [], budget
+    marker = cursor.with_name(cursor.name + ".approved")
+    previous = int(marker.read_text()) if marker.exists() else 0
+    ordered = sorted(eligible_ids, key=lambda n: (n >= previous, -n))
+    added = []
+    for n in ordered[:budget-1]:  # Keep at least one slot for regular discovery.
+        marker.write_text(str(n))
+        budget -= 1
+        path = base + "/issues/" + str(n)
+        stamp = nominated[str(n)]
+        item = github(path)
+        if not approved_precheck(item, n, stamp):
+            continue
+        linked = github("search/issues?q=repo:" + REPO + "+is:pr+is:open+in:body+%23" + str(n))
+        if (linked["incomplete_results"] or linked["total_count"]
+                or any(github(base+"/git/matching-refs/heads/"+s+"/"+str(n)) for s in ("fix", "plan"))):
+            continue
+        comments = github(path+"/comments?per_page=30")
+        if (len(comments) == item.get("comments") and has_source(item, comments)
+                and approved_precheck(github(path), n, stamp)):
+            added.extend(send([n]).get("added", []))
+            if len(added) >= state["needed"]:
+                break
+    return added, budget
+
+
+def offer_prechecks(send, github, cursor, reserve, budget=14, *, nominated=None):
     state=send()
     if "skip" not in state:
         return []
     base="repos/"+REPO
     if github(base)["private"] is not False:
         return []
-    offers=[]
     state["skip"].extend(reserve)
+    offers, budget = nominated_checks(send, github, state, cursor, nominated, budget)
+    if len(offers) >= state["needed"]:
+        return offers
     last=int(cursor.read_text()) if cursor.exists() else 0
     items=[]
     for page in range(1,6):

@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS queue (
  cooldown INTEGER DEFAULT 900, PRIMARY KEY(repo,stage));
 CREATE TABLE IF NOT EXISTS merge_priority (
  repo TEXT PRIMARY KEY, signature TEXT NOT NULL, sent INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS plan_overlap (
+ run INTEGER PRIMARY KEY, planner INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS integration_notice (
+ repo TEXT, number INTEGER, head TEXT, sent INTEGER NOT NULL, PRIMARY KEY(repo,number,head));
 CREATE TABLE IF NOT EXISTS requests (
  repo TEXT, stage TEXT, queued INTEGER, notified_until INTEGER DEFAULT 0, PRIMARY KEY(repo,stage));
 CREATE TABLE IF NOT EXISTS runs (
@@ -333,6 +337,9 @@ class Coordinator:
                 wake = []
                 if not data.get("paused") and not db.execute(
                         "SELECT 1 FROM runs WHERE node=? AND finished IS NULL", (name,)).fetchone():
+                    if ("review" in assigned and "review" in enabled
+                            and self.routing.get(node["repo"], {}).get("adaptive")):
+                        self.ready_integration(db, node["repo"], now)
                     reviewing = node["repo"] in self.routing and pool_routing.waiting_review(db, node["repo"], now, STALE)
                     if reviewing:
                         self.wake_stage(db, node["repo"], "review", now)
@@ -354,7 +361,10 @@ class Coordinator:
                         if reviewing and stage != "review":
                             continue
                         if stage in assigned and stage in enabled:
-                            if row["busy"] and stage != "fix":
+                            if row["busy"] and stage == "merge":
+                                if not self.claim(db, node, {"stage":stage, "direct_merge":True}, now, True).get("ok"):
+                                    continue
+                            elif row["busy"] and stage != "fix":
                                 # Only notify a known signed reviewer beside bound FIX work.
                                 # This probe grants no ticket. The worker must claim and bind again.
                                 if (stage != "review" or node["repo"] not in self.routing
@@ -509,6 +519,8 @@ class Coordinator:
                         and db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (run["repo"],)).fetchone()):
                     # Remember the handoff even while another node is finishing FIX.
                     # A wake requests normal MERGE election, never approval of a PR.
+                    if self.routing.get(run["repo"], {}).get("adaptive"):
+                        self.advance_poll(db, run["repo"], "merge", now)
                     self.wake_stage(db, run["repo"], "merge", now)
                 if status == "pending" and result.startswith("Бюджет GitHub API"):
                     # Avoid repeating a full scan on this node after the execution
@@ -561,6 +573,12 @@ class Coordinator:
                 elif "review_owner" in data:
                     return {"ok": False}
                 if run["stage"] == "merge":
+                    planner = db.execute("SELECT planner FROM plan_overlap WHERE run=?", (rid,)).fetchone()
+                    if planner:
+                        peer = db.execute("SELECT * FROM runs WHERE id=? AND repo=? AND finished IS NULL",
+                                          (planner[0],run["repo"])).fetchone()
+                        if not peer or self.plan_merge(db,run["repo"],peer,now) != [run["number"],run["revision"]]:
+                            return {"ok": False}
                     # A parallel MERGE is a single direct completion. The worker
                     # must independently elect the very same target before writing.
                     if (data.get("direct_merge") is not True or data.get("exclusive") or data.get("integration")
@@ -727,8 +745,13 @@ class Coordinator:
                     try:
                         for stage in ("triage", "plan", "review"):
                             if stage in entries:
+                                items = [abs(i) for i in entries[stage] if (i>0) == (stage=="review")]
+                                if stage == "review" and items:
+                                    blocked = pool_routing.external_review_conflicts(pool_meter.cache(now, repo), repo, now)
+                                    if blocked:
+                                        items = [n for n in items if n not in blocked]
                                 self.team.call("sync", dict(repo=repo, stage=stage, captured=captured,
-                                    items=[abs(i) for i in entries[stage] if (i>0) == (stage=="review")]))
+                                    items=items))
                     except (sqlite3.Error, ValueError):
                         print("Team catalog sync deferred", file=sys.stderr)
                 # A foreground scan also satisfies the background discovery interval.
@@ -825,10 +848,72 @@ class Coordinator:
         db.execute("UPDATE observations SET owner=NULL,ticket=NULL,expires=0,due=? WHERE repo=?", (due, repo))
         return {"wait": max(1, due-now)}
 
+    @staticmethod
+    def advance_poll(db, repo, stage, now):
+        # Shorten only the normal inter-poll delay. No change to cooldown, node
+        # backoff, quotas, enabled stages, existing tickets or election rules.
+        db.execute("""UPDATE queue SET due=? WHERE repo=? AND stage=? AND enabled
+                      AND due>? AND due<=?+cooldown""", (now, repo, stage, now, now))
+
+    def ready_integration(self, db, repo, now):
+        """A fresh green base sync can wake one REVIEW without another MERGE probe."""
+        row = db.execute("""SELECT m.number,m.head,m.created FROM merge_observations m
+            JOIN idle_dispatch i USING(repo) JOIN queue q USING(repo)
+            WHERE m.repo=? AND q.stage='review' AND q.enabled AND m.ready AND m.confirmed
+              AND m.created BETWEEN ? AND ?
+              AND NOT EXISTS (SELECT 1 FROM runs WHERE repo=m.repo AND finished IS NULL)
+            ORDER BY m.created DESC, m.rowid DESC LIMIT 1""", (repo, now-86400, now)).fetchone()
+        if not row:
+            return
+        key = repo, row["number"], row["head"]
+        if db.execute("""SELECT 1 FROM integration_notice WHERE repo=? AND number=? AND head=?
+                UNION ALL SELECT 1 FROM runs r JOIN bound_integration b ON b.run=r.id
+                  WHERE r.repo=? AND r.number=? AND r.revision=? AND r.started>=? LIMIT 1""",
+                      (*key, *key, row["created"])).fetchone():
+            return
+        snapshot = pool_meter.cache(now, repo)
+        if (not snapshot or snapshot.get("mode") != "app" or snapshot.get("failure")
+                or snapshot.get("repo") != repo or snapshot.get("generation") is None
+                or snapshot["generation"] != snapshot.get("scanned")
+                or not max(row["created"], now-299) <= snapshot.get("captured", 0) <= now
+                or row["number"] in snapshot.get("changed", [])):
+            return
+        item = snapshot.get("rows", {}).get(str(row["number"]))
+        if (not item or item.get("review") == "CHANGES_REQUESTED"
+                or [row["number"], row["head"]] not in pool_flow.candidates(snapshot, now)):
+            return
+        db.execute("DELETE FROM integration_notice WHERE sent<?", (now-86400,))
+        db.execute("INSERT INTO integration_notice VALUES(?,?,?,?)", (*key, now))
+        self.advance_poll(db, repo, "review", now)
+        self.wake_stage(db, repo, "review", now)
+
+    def plan_merge(self, db, repo, peer, now):
+        rule = self.routing.get(repo, {})
+        if (not rule.get("adaptive") or rule.get("max_parallel", 1) < 2
+                or rule.get("isolated_plan") != peer["node"] or peer["stage"] != "plan"
+                or peer["phase"] != "running" or peer["seen"] < now-STALE
+                or self.node_paused(db, peer["node"])
+                or db.execute("SELECT 1 FROM pending_start WHERE run=?", (peer["id"],)).fetchone()
+                or db.execute("SELECT 1 FROM fix_recovery WHERE repo=?", (repo,)).fetchone()
+                or db.execute("SELECT 1 FROM merge_observations WHERE repo=? AND confirmed=0 AND created>?",
+                              (repo, now-86400)).fetchone()):
+            return None
+        mirror = pool_meter.cache(now, repo)
+        if (not pool_routing.fresh(mirror, now) or mirror.get("changed")
+                or now-mirror["captured"] >= 300):
+            return None
+        choices = pool_flow.candidates(mirror, now)
+        if len(choices) == 1:
+            number, head = choices[0]
+            row = pool_routing.target(mirror, repo, number, now)
+            if row.get("plan_safe") == head and row.get("review") != "CHANGES_REQUESTED":
+                return choices[0]
+        return None
+
     def prioritize_merge(self, db, node, now):
         repo = node["repo"]
         if (not db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (repo,)).fetchone()
-                or db.execute("SELECT 1 FROM runs WHERE repo=? AND finished IS NULL", (repo,)).fetchone()
+                or db.execute("SELECT 1 FROM runs WHERE repo=? AND finished IS NULL AND stage!='plan'", (repo,)).fetchone()
                 or db.execute("SELECT 1 FROM requests WHERE repo=? AND stage='merge'", (repo,)).fetchone()):
             return
         ready = pool_flow.candidates(pool_meter.cache(now, repo), now)
@@ -838,7 +923,7 @@ class Coordinator:
         signature = digest(json.dumps(ready))
         if prior and now-prior["sent"] < (3600 if signature == prior["signature"] else STALE):
             return
-        if self.claim(db, node, {"stage": "merge"}, now, True).get("ok"):
+        if self.claim(db, node, {"stage": "merge", "direct_merge": True}, now, True).get("ok"):
             # Hint only. The worker still elects and verifies the actual PR.
             self.wake_stage(db, repo, "merge", now)
             db.execute("INSERT OR REPLACE INTO merge_priority VALUES(?,?,?)", (repo, signature, now))
@@ -1000,6 +1085,19 @@ class Coordinator:
                       AND o.ready AND NOT o.confirmed AND o.created>?""", (repo, now, now-86400)).fetchone():
                 if pool_flow.candidates(pool_meter.cache(now, repo), now):
                     self.wake_stage(db, repo, "merge", now)
+            # A clean candidate may appear during the ordinary MERGE cooldown.
+            # Give a live merger first refusal before an exclusive PLAN begins.
+            if (stage == "plan" and not peers and rule and rule["adaptive"]
+                    and db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (repo,)).fetchone()):
+                snap = pool_meter.cache(now, repo)
+                ready = pool_flow.candidates(snap, now)
+                prior = db.execute("SELECT * FROM merge_priority WHERE repo=?", (repo,)).fetchone()
+                if (ready and not snap.get("changed") and (not prior or prior["signature"] != digest(json.dumps(ready))
+                                                          or now-prior["sent"] >= 3600)):
+                    self.advance_poll(db, repo, "merge", now)
+                    self.wake_stage(db, repo, "merge", now)
+                    db.execute("INSERT OR REPLACE INTO merge_priority VALUES(?,?,?)",
+                               (repo, digest(json.dumps(ready)), now))
             waiting = db.execute("""SELECT r.queued FROM requests r JOIN queue q USING(repo,stage)
                 WHERE r.repo=? AND r.stage='merge' AND q.enabled AND q.due<=?
                 AND EXISTS (SELECT 1 FROM nodes n JOIN availability a USING(name)
@@ -1008,9 +1106,9 @@ class Coordinator:
                     AND instr(','||a.available||',', ',merge,')>0
                     AND NOT EXISTS (SELECT 1 FROM quota_retry t WHERE t.name=n.name
                                     AND t.stage='merge' AND t.retry>?))
-                AND NOT EXISTS (SELECT 1 FROM requests f WHERE f.repo=r.repo
-                                AND f.stage='fix' AND f.queued<r.queued)""",
-                (repo, now, now-STALE, now)).fetchone()
+                AND (? OR NOT EXISTS (SELECT 1 FROM requests f WHERE f.repo=r.repo
+                                AND f.stage='fix' AND f.queued<r.queued))""",
+                (repo, now, now-STALE, now, bool(stage == "plan" and rule and rule["adaptive"]))).fetchone()
             # Do not let a new REVIEW/PLAN take an idle repository while an
             # available MERGE has already waited through a heartbeat window.
             if waiting and rule and not integration and (peers or now-waiting["queued"] < STALE):
@@ -1033,7 +1131,13 @@ class Coordinator:
                     and not db.execute("SELECT 1 FROM fix_recovery WHERE repo=?", (repo,)).fetchone()):
                 direct = choices[0]
                 exact = True
-        if peers:
+        alongside_plan = False
+        if (stage == "merge" and len(peers) == 1 and peers[0]["stage"] == "plan"
+                and data.get("direct_merge") is True and queue["due"] <= now and not integration):
+            direct = self.plan_merge(db, repo, peers[0], now)
+            if direct:
+                exact = alongside_plan = True
+        if peers and not alongside_plan:
             # Whole-stage skills remain exclusive. Direct MERGE additionally binds before completion.
             if (not exact or len(peers) >= (rule["max_parallel"] if rule else 2)
                     or any(not r["exact"] or not r["number"] or r["phase"] != "running"
@@ -1072,11 +1176,17 @@ class Coordinator:
                     JOIN runs r USING(repo,stage) WHERE p.repo=? AND p.stage=? ORDER BY r.id DESC LIMIT 1""",
                     (repo, stage)).fetchone()
                 if (previous and previous["signature"] == signature and previous["status"] == "completed"
-                        and previous["result"] == "ПУСТО" and now-previous["finished"] < pool_meter.QUIET_REFRESH
+                        and previous["result"] == "ПУСТО" and previous["finished"]
+                        and 0 <= now-previous["finished"] < (2700 if rule and rule["adaptive"]
+                            and stage in ("triage", "review", "merge") else pool_meter.QUIET_REFRESH)
                         and not db.execute("SELECT 1 FROM requests WHERE repo=? AND stage=?", (repo, stage)).fetchone()
                         and not db.execute("""SELECT 1 FROM merge_observations WHERE repo=? AND confirmed=0
                             AND created>?""", (repo, now-86400)).fetchone()
-                        and mirror["last_event"] < previous["finished"]-5):
+                        and (mirror["last_event"] < previous["finished"]-5
+                             or (rule and rule["adaptive"] and stage in ("triage", "review", "merge")
+                                 and not mirror.get("changed") and mirror["captured"] > previous["finished"]
+                                 and mirror["captured"] >= mirror["last_event"]
+                                 and (stage != "merge" or not pool_flow.candidates(mirror, now))))):
                     db.execute("INSERT INTO admission_events VALUES(?,?,?,?,?,?,?)",
                                (now, repo, node["name"], stage, "unchanged", None, None))
                     return {"wait": "recent empty queue"}
@@ -1158,6 +1268,9 @@ class Coordinator:
                 db.execute("INSERT INTO paired_reviews VALUES(?,?)", (rid, integration))
         if direct:
             db.execute("UPDATE runs SET number=?,revision=? WHERE id=?", (*direct,rid))
+            if alongside_plan:
+                db.execute("DELETE FROM plan_overlap WHERE run IN (SELECT id FROM runs WHERE finished IS NOT NULL)")
+                db.execute("INSERT INTO plan_overlap VALUES(?,?)", (rid, peers[0]["id"]))
         if rule:
             if rule["adaptive"] and stage in ("fix", "plan") and not recovery:
                 key = pool_routing.intake_key(mirror, repo, now, set(cooldowns) | {p["number"] for p in peers})
@@ -1180,7 +1293,7 @@ class Coordinator:
             pool_meter.record(db, rid, remaining["core"], reset)
         db.execute("UPDATE queue SET due=?+cooldown WHERE repo=? AND stage=?", (now, repo, stage))
         db.execute("DELETE FROM requests WHERE repo=? AND stage=?", (repo, stage))
-        excluded = {row["number"] for row in peers} | set(cooldowns) | denied
+        excluded = {row["number"] for row in peers if row["number"] is not None} | set(cooldowns) | denied
         excluded.update(row["number"] for row in recovery if row["node"] != node["name"])
         db.execute("DELETE FROM pool_preview WHERE repo=? AND stage=?", (repo, stage))
         if signature:

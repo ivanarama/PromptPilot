@@ -80,6 +80,34 @@ def test_coordinator_reviews_paginate_and_avoid_occupied_pr(tmp_path):
         assert db.execute("select number from jobs").fetchall()==[(2,)]
 
 
+def test_conflict_withdraws_only_unclaimed_automatic_reviews(tmp_path):
+    import json
+    b=pool_team.Team(tmp_path/"db")
+    repo=mod.REPO
+    b.call("feed",dict(repo=repo,stage="review",enabled=True))
+    now=int(mod.time.time())
+    src=tmp_path/"catalog.db"
+    with sqlite3.connect(src) as db:
+        db.execute("create table catalog(repo,captured,entries)")
+        db.execute("create table runs(repo,number,finished)")
+        db.execute("insert into catalog values(?,?,?)",(repo,now,json.dumps({"review":[1,2,3]})))
+    mirror=dict(repo=repo,mode='app',captured=now,scanned=4,generation=4,rows={
+        str(i):dict(number=i,pr=True,head='a'*40,merge_state='DIRTY',draft=False,labels=[])
+        for i in (1,2,3)})
+    with sqlite3.connect(b.path,uri=True) as db:
+        db.executemany("""insert into jobs(repo,stage,number,state,created,automatic)
+                          values(?,'review',?,?,?,?)""",
+                       [(repo,1,'queued',now,1),(repo,2,'queued',now,0),(repo,3,'running',now,1)])
+        db.commit()
+        def github(path):
+            raise AssertionError("no eligible candidates")
+        assert not mod.coordinator_reviews(db,github,src,dict(mirror,captured=now-901))
+        assert db.execute("select state from jobs where number=1").fetchone()[0]=='queued'
+        assert not mod.coordinator_reviews(db,github,src,dict(mirror,generation=5))
+        assert db.execute("select number,state from jobs order by number").fetchall()==[
+            (1,'cancelled'),(2,'queued'),(3,'running')]
+
+
 def test_empty_integrating_catalog_only_offers_current_public_advisories(tmp_path):
     import json
     b=pool_team.Team(tmp_path/"db")
@@ -258,3 +286,65 @@ def test_source_in_visible_issue_or_selected_comments():
     assert not mod.has_source({}, [{"body":"x"*3001+" internal/not_seen.go:3"}])
     assert mod.eligible(dict(title="Export",state="open",assignees=[],
                              labels=[dict(name=i) for i in ("bug","ready-fix","queue:p2")]))
+
+
+def test_approved_precheck_is_read_only_scoped_and_fenced(tmp_path):
+    stamp = "2026-12-26T00:00:00Z"
+    obj = dict(number=17, title="DSL", state="open", assignees=[], locked=False, comments=1,
+               updated_at=stamp, labels=[dict(name=x) for x in ("approved", "decision:1", "bug")])
+    offers = []
+
+    def attempt(delta=None, ref=None, linked=0, skip=False):
+        reads = []
+        def github(path):
+            if path == "repos/" + mod.REPO:
+                return {"private": False}
+            if path.endswith("/issues/17"):
+                reads.append(path)
+                return {**obj, **(delta if len(reads) > 1 and delta else {})}
+            if "search/issues" in path:
+                return dict(incomplete_results=False, total_count=linked)
+            if "matching-refs" in path:
+                return [1] if ref and ref in path else []
+            if "/comments?" in path:
+                return [dict(body="internal/ui/form.go:10")]
+            assert "labels=bug,ready-fix" in path
+            return []
+
+        def send(nums=None):
+            if nums is None:
+                return dict(skip=[17] if skip else [], needed=1)
+            offers.extend(nums)
+            return dict(added=nums)
+        return mod.offer_prechecks(send, github, tmp_path/"c", [], 3, nominated={"17": stamp})
+
+    for change in (dict(updated_at="new"), dict(locked=True), dict(state="closed"),
+                   dict(assignees=[{}]), dict(number=18)):
+        assert not attempt(change)
+    for label in ("hold", "manual", "needs-decision", "in-work", "plan-needed", "ready-fix", "queue:p0"):
+        assert not attempt(dict(labels=obj["labels"] + [dict(name=label)]))
+    assert not attempt(ref="plan/")
+    assert not attempt(ref="fix/")
+    assert not attempt(linked=1)
+    assert not attempt(skip=True)
+    assert offers == []
+    assert attempt() == [17]
+    assert offers == [17]
+
+
+def test_returning_buffer_one_per_account_and_no_spend_when_idle(tmp_path):
+    team = pool_team.Team(tmp_path/"returning.db")
+    repo = mod.REPO
+    team.call("feed",dict(repo=repo,stage="triage",enabled=True))
+    for name in ("one","two","three","four","five"):
+        inv = team.call("invite",dict(repo=repo,login=name,stages=["triage"],capacity=3))
+        team.call("join",dict(login=name),bearer=inv["invitation"])
+    with sqlite3.connect(team.path) as db:
+        db.execute("UPDATE members SET seen=seen-172800")
+        db.execute("UPDATE members SET login='ONE' WHERE login='five'")
+        db.commit()
+        assert mod.manage(db) == {}
+        db.execute("UPDATE members SET seen=seen+165600 WHERE login='two'")
+        db.commit()
+        assert mod.manage(db)["needed"] == 4
+        assert mod.manage(db,[11,12,13,14,15]) == dict(added=[11,12,13,14])

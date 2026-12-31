@@ -1,4 +1,4 @@
-"""Owner-side one-shot scheduler. Only explicitly selected OneBase bugs qualify."""
+"""Owner-side scheduler for the explicit reserve and opt-in, triaged UI bugs."""
 import argparse
 import inspect
 import json
@@ -66,6 +66,16 @@ def transact(db, repo, action, data):
         n = data['number']
         args = (repo, n)
         if action == 'list':
+            if 'auto_target' in data:
+                target = data['auto_target']
+                if (type(target) is not int or not 1 <= target <= 10
+                        or db.execute("""SELECT count(*) FROM fix_board WHERE repo=?
+                                      AND phase='open' AND valid>?""", (repo,now)).fetchone()[0] >= target
+                        or db.execute("""SELECT 1 FROM fix_board WHERE repo=? AND number=?
+                              UNION ALL SELECT 1 FROM jobs WHERE repo=? AND number=? AND
+                              (stage='fix' OR state IN ('running','quarantine','queued')) LIMIT 1""",
+                                      (*args,*args)).fetchone()):
+                    return False
             if db.execute("""SELECT 1 FROM team_exclusions WHERE repo=? AND number=?
                     UNION ALL SELECT 1 FROM jobs WHERE repo=? AND number=? AND stage='fix'
                     AND state!='cancelled' LIMIT 1""", (*args,*args)).fetchone():
@@ -385,7 +395,7 @@ def confirmed_stamp(row, item, ev):
             and event(n)==ev and eligible(n,True)==item and time.time()<row['claim_by'])
 
 
-def handle(call, row, allowed):
+def handle(call, row, allowed, *, automatic=False):
     n, phase = row['number'],row['phase']
     now=int(time.time())
     if phase=='taken':
@@ -395,7 +405,7 @@ def handle(call, row, allowed):
             call('close',row)
         elif row['valid']<now+600:
             item=eligible(n)
-            if item:
+            if item and (not automatic or item['stamp']==row['stamp']):
                 call('list',item)
             else:
                 call('close',row)
@@ -456,6 +466,71 @@ def reserve_issues(rows, policy, retry, now):
     return [n for n in dict.fromkeys(reserve) if n not in rows and now>=retry.get(str(n),0)][:max(0,target-ready)]
 
 
+def triaged_ui(issue):
+    """Read the owner's completed triage, never a routing claim in the issue body."""
+    count = issue.get('comments')
+    if type(count) is not int or not 2 <= count <= 100:
+        return False
+    comments = api(f"issues/{issue['number']}/comments?per_page=100")
+    if not isinstance(comments,list) or len(comments)!=count:
+        return False
+
+    def trusted(c):
+        return (c.get('author_association')=='OWNER' and (c.get('user') or {}).get('login')=='ivanarama'
+                and c.get('created_at') and c['created_at']==c.get('updated_at'))
+
+    last = comments[-1]
+    done = re.fullmatch(r'<!-- pp:triage-route-done claim=([1-9]\d*) fingerprint-sha256=([0-9a-f]{64}) -->',
+                        (last.get('body') or '').strip())
+    if not done or not trusted(last) or issue.get('updated_at')!=last['created_at']:
+        return False
+    claim = next((c for c in comments[:-1] if c.get('id')==int(done[1])),None)
+    if not claim or not trusted(claim):
+        return False
+    body = (claim.get('body') or '').replace('\r\n','\n')
+    if (not body.startswith('**Триаж.') or '\nclass=bug\nroute=ready-fix\nmanual=false\n' not in body
+            or not re.search(r'(?m)^<!-- pp:triage-route-claim fingerprint-sha256='+done[2]+
+                             r' owner=[0-9a-f-]{36} -->$',body)):
+        return False
+    text = issue['title']+'\n'+(issue.get('body') or '')+'\n'+body
+    paths = re.findall(r'\b(?:internal|cmd|tools|scripts|e2e)/[\w./-]+',text)
+    return (any(re.fullmatch(r'internal/ui/(?:[\w-]+/)*[\w-]+\.(?:go|js)',p) for p in paths)
+            and all(p.startswith('internal/ui/') and '..' not in p for p in paths)
+            and not re.search(r'парол|токен|авториза|уязвим|безопасн|секрет|сесси|аудит|скилл|'
+                              r'auth|password|token|secret|session|security|permission|credential|'
+                              r'\b(?:CI|2FA|DSN|deploy|workflow|pipelinehealth)\b|\.github/',text,re.I))
+
+
+def discover_ui(call, rows, policy, excluded, retry, now):
+    """Fill gaps after the explicit reserve. Bound searches even when nothing qualifies."""
+    target = policy.get('target',0)
+    if (policy.get('discover_ui') is not True or not 1 <= target <= 10
+            or sum(r['phase']=='open' and r['valid']>now for r in rows.values())>=target):
+        return {}
+    repo = gh('repos/'+REPO)
+    if repo.get('private') is not False or repo.get('full_name')!=REPO:
+        return {}
+    items = api('issues?state=open&labels=bug,ready-fix&per_page=100&sort=updated&direction=desc')
+    inspected = 0
+    for issue in items:
+        n = issue['number']
+        if (type(n) is not int or n<=0 or n in rows or n in excluded or retry.get(str(n),0)>now
+                or issue.get('state')!='open' or issue.get('assignees')!=[] or 'pull_request' in issue
+                or {v['name'] for v in issue['labels']}!={'bug','ready-fix'}):
+            continue
+        inspected += 1
+        retry[str(n)] = now+3600
+        if triaged_ui(issue):
+            slot = eligible(n)
+            if (slot and slot['stamp']==issue['updated_at']
+                    and call('list',dict(slot,auto_target=target))):
+                retry.pop(str(n),None)
+                return {str(n):slot['stamp']}
+        if inspected>=4:
+            break
+    return {}
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host',required=True)
@@ -474,6 +549,10 @@ def main():
     policy=json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
     allowed=set(args.issues)|set(policy.get('reserve',[]))
     extra=reserve_issues(rows,policy,retry,time.time())
+    auto = {k:stamp for k,stamp in previous.get('auto_ui',{}).items()
+            if policy.get('discover_ui') is True and int(k) in rows and int(k) not in allowed
+            and rows[int(k)]['phase'] in ('open','requested') and rows[int(k)]['stamp']==stamp}
+    next_scan = previous.get('next_ui_scan',0)
     errors={}
     for n in sorted(set(args.issues)|set(rows)|set(extra),key=lambda k:rows.get(k,{}).get('phase','open')=='open'):
         try:
@@ -499,7 +578,7 @@ def main():
                     if entry['result']=='cancelled_unpublished':
                         entry['released_job']=rows[n]['job']
             elif n in rows:
-                handle(call,rows[n],n in allowed)
+                handle(call,rows[n],n in allowed or key in auto,automatic=key in auto)
             elif time.time()>=retry.get(str(n),0):
                 item=eligible(n)
                 if item and call('list',item):
@@ -508,7 +587,19 @@ def main():
                     retry[str(n)]=int(time.time())+1800
         except Exception as e:
             errors[n]=type(e).__name__
-    result=dict(retry=retry,recovery=recovery,at=int(time.time()),errors=errors,board={r['number']:r['phase'] for r in call('read',{})})
+    current = {r['number']:r for r in call('read',{})}
+    auto = {k:stamp for k,stamp in auto.items() if int(k) in current
+            and current[int(k)]['phase'] in ('open','requested') and current[int(k)]['stamp']==stamp}
+    now = int(time.time())
+    if policy.get('discover_ui') is True and now>=next_scan:
+        next_scan = now+600
+        try:
+            auto.update(discover_ui(call,current,policy,allowed,retry,now))
+        except Exception as exc:
+            errors['discover_ui']=type(exc).__name__
+    result=dict(retry={k:v for k,v in retry.items() if v>now},recovery=recovery,at=now,errors=errors,
+                auto_ui=auto,next_ui_scan=next_scan,board={r['number']:r['phase'] for r in current.values()})
+    result['board'].update({int(k):'open' for k in auto if int(k) not in current})
     tmp=status.with_suffix('.tmp')
     tmp.write_text(json.dumps(result))
     tmp.replace(status)

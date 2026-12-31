@@ -1559,7 +1559,8 @@ def test_complete_merge_revalidates_exact_intent_before_mutation(monkeypatch):
         pp.complete_merge(FakeGitHub(), config, pp.encode_lease(lease))
 
 
-def test_recover_merge_cleanup_finishes_labels_before_done(tmp_path, monkeypatch):
+@pytest.mark.parametrize("unstable", [False, True])
+def test_recover_merge_cleanup_finishes_labels_before_done(tmp_path, monkeypatch, unstable):
     monkeypatch.setenv("PP_DATA_DIR", str(tmp_path))
     comments = []
 
@@ -1593,10 +1594,16 @@ def test_recover_merge_cleanup_finishes_labels_before_done(tmp_path, monkeypatch
             return ""
 
     intent = {"id": 700, "number": 42, "head": HEAD, "issues": [9]}
-    monkeypatch.setattr(
-        pp, "validate_merged_intent",
-        lambda gh, config, value: ({"body": "Fixes #9"}, "f" * 40),
-    )
+    calls = []
+    sleeps = []
+    monkeypatch.setattr(pp.time, "sleep", sleeps.append)
+    def validate(gh, config, value):
+        calls.append(value)
+        assert gh.labels == {9: {"in-work"}, 42: {"ship"}} and not comments
+        if unstable and len(calls) == 1:
+            raise pp.PipelineError("timeline changed between stable reads")
+        return {"body": "Fixes #9"}, "f" * 40
+    monkeypatch.setattr(pp, "validate_merged_intent", validate)
     gh = FakeGitHub()
     result = pp.recover_merge_cleanup(gh, {
         "repository": "owner/repo", "trusted_account": "owner",
@@ -1604,11 +1611,33 @@ def test_recover_merge_cleanup_finishes_labels_before_done(tmp_path, monkeypatch
 
     assert result["action"] == "completed"
     assert result["in_work_removed"] == [9]
+    assert calls == [intent] * (2 if unstable else 1)
+    assert sleeps == ([0.5] if unstable else [])
     assert gh.labels == {9: set(), 42: set()}
     assert comments == [
         f"{pp.MERGE_DONE_MESSAGE}\n"
         f"<!-- pp:merge-cleanup-done intent=700 head={HEAD} merge={'f' * 40} -->",
     ]
+
+
+@pytest.mark.parametrize("reason,attempts", [
+    ("timeline changed between stable reads", 3),
+    ("merged PR body changed after cleanup intent", 1),
+    ("unsupported event after merge cleanup intent: PullRequestCommit", 1),
+])
+def test_unstable_cleanup_never_writes_or_retries_a_changed_target(monkeypatch, reason, attempts):
+    monkeypatch.setattr(pp, "ensure_identity", lambda *_: None)
+    sleeps = []
+    monkeypatch.setattr(pp.time, "sleep", sleeps.append)
+    reads = []
+    def reject(*_):
+        reads.append(True)
+        raise pp.PipelineError(reason)
+    monkeypatch.setattr(pp, "validate_merged_intent", reject)
+    with pytest.raises(pp.PipelineError) as caught:
+        pp.recover_merge_cleanup(object(), {}, {})
+    assert str(caught.value) == reason
+    assert len(reads) == attempts and sleeps == [0.5, 1.0][:attempts-1]
 
 
 def test_visible_service_markers_preserve_legacy_protocol_parsing():

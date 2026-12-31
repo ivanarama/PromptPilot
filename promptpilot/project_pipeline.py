@@ -1400,9 +1400,9 @@ def validate_merged_intent(gh: GitHub, config: dict, intent: dict) -> tuple[dict
 
 def recover_merge_cleanup(gh: GitHub, config: dict, intent: dict) -> dict:
     ensure_identity(gh, config)
-    # REST can report a successful merge a fraction earlier than the GraphQL
-    # timeline exposes its MergedEvent. Retry only that transient observation;
-    # every actual invariant violation remains fail-closed on the first read.
+    # REST may already confirm the exact merge while the MergedEvent arrives
+    # between GraphQL reads. Discard BOTH reads and validate from REST again.
+    # Never repeat a merge or any cleanup mutation in this retry loop.
     for attempt in range(3):
         try:
             pr, merge_sha = validate_merged_intent(gh, config, intent)
@@ -1411,6 +1411,7 @@ def recover_merge_cleanup(gh: GitHub, config: dict, intent: dict) -> dict:
             transient = (
                 "matching merged event" in str(exc)
                 or "merged GraphQL snapshot" in str(exc)
+                or str(exc) == "timeline changed between stable reads"
             )
             if not transient or attempt == 2:
                 raise

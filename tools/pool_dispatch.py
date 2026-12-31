@@ -125,7 +125,8 @@ def main():
                 def send(candidates=None):
                     return team_refill.manage(db,candidates,coordinator=True)
                 report['prechecks']=team_refill.offer_prechecks(
-                    send,read,ROOT/'precheck_cursor.txt',policy['reserve'],budget=4)
+                    send,read,ROOT/'precheck_cursor.txt',policy['reserve'],budget=4,
+                    nominated=policy.get('approved_prechecks'))
             except Exception as exc:
                 # Keep the independent FIX board available. The next tick can retry.
                 report['precheck_error']=type(exc).__name__

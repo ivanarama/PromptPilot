@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -604,6 +605,13 @@ def test_previously_attempted_refresh_is_passive_even_under_contention(prepared,
     assert ledger(f) == before
 
 
+def patch_prepared_wait(monkeypatch, sleep, monotonic=time.monotonic):
+    # Git subprocess polling can call time.sleep before the final scan starts.
+    # Only the publication wait inside the checkpoint may fire this callback.
+    clock = SimpleNamespace(time=time.time, monotonic=monotonic, sleep=sleep)
+    monkeypatch.setattr(merge_pre_intent_wait, "time", clock)
+
+
 def test_busy_scanner_publishes_during_prepared_wait(prepared, monkeypatch, capsys):
     from promptpilot import merge_election_source
     f = prepared
@@ -618,7 +626,7 @@ def test_busy_scanner_publishes_during_prepared_wait(prepared, monkeypatch, caps
         waits.append(seconds)
         assert f.db.release_pipeline_scan_lease("github-default", "sampler")
         assert f.publish()["cache"]["token"]["revision"] > original["revision"]
-    monkeypatch.setattr(time, "sleep", publish)
+    patch_prepared_wait(monkeypatch, publish)
     monkeypatch.setattr(pipeline_source_refresh, "refresh", lambda *_a, **_kw: pytest.fail("duplicate scan"))
     result = prepared_cli(f, monkeypatch, capsys)
     assert waits and result["state"] == "observed" and result["source_token"]["revision"] > original["revision"]
@@ -712,7 +720,7 @@ def test_prepared_source_recovers_on_new_publication_without_second_scan(
         assert f.publish()["cache"]["complete"]
 
     monkeypatch.setattr(pipeline_source_refresh, "refresh", collide)
-    monkeypatch.setattr(time, "sleep", publish)
+    patch_prepared_wait(monkeypatch, publish)
     result = prepared_cli(f, monkeypatch, capsys)
     assert scanned == [True]
     if collision == "hard-budget":
@@ -730,8 +738,8 @@ def test_unfinished_competing_scan_yields_with_old_wait_receipt(prepared, monkey
     before = ledger(f)
     assert f.db.acquire_pipeline_scan_lease("github-default", "sampler", 300)["acquired"]
     clock = [0]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    patch_prepared_wait(monkeypatch, lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+                        monotonic=lambda: clock[0])
     monkeypatch.setattr(pipeline_source_refresh, "refresh", lambda *_a, **_kw: pytest.fail("duplicate scan"))
     result = prepared_cli(f, monkeypatch, capsys)
     assert (result["state"], result["reason"]) == ("wait", "scan_in_progress")
