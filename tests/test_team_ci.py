@@ -166,6 +166,30 @@ def test_documented_sync_is_bound_to_one_reviewed_diff(monkeypatch,change):
         ci.checked_changes(row,trusted,pr,files)
 
 
+@pytest.mark.parametrize('case',['ok','tree','parents','base','source','context','length','hunk','addition'])
+def test_shifted_hunks_require_predicted_tree_and_exact_patch(monkeypatch,case):
+    base,old,tree,head=[c*40 for c in 'abcd']
+    file=dict(filename='docs/features.md',status='modified',sha='1'*40,additions=1,deletions=1,
+              patch='@@ -10,2 +10,2 @@ foo\n context\n-old\n+new')
+    pin=dict(main=base,source=old,tree=tree,digest=ci.document_digest([file]))
+    commit=dict(sha=head,parents=[dict(sha=old),dict(sha=base)],commit=dict(tree=dict(sha=tree)))
+    new=dict(file,sha='2'*40,patch=file['patch'].replace('10,2','11,2'))
+    if case=='tree': commit['commit']['tree']['sha']='0'*40
+    if case=='parents': commit['parents'].reverse()
+    if case=='base': commit['parents'][1]['sha']='e'*40
+    if case=='source': file['sha']='3'*40
+    for k,x in [('context','context'),('length',',2'),('hunk','foo'),('addition','+new')]:
+        if case==k:
+            new['patch']=new['patch'].replace(x,x+'1')
+    monkeypatch.setattr(ci.board,'api',lambda p:{'commits/'+head:commit,
+                                                f'compare/{base}...{old}':dict(files=[file])}[p])
+    if case=='ok':
+        ci.exact_merge(pin,head,[new])
+    else:
+        with pytest.raises(ValueError):
+            ci.exact_merge(pin,head,[new])
+
+
 def test_missing_run_is_not_a_duplicate(monkeypatch):
     row=dict(job=10,pr=42,member=7,login='alice',revision='a'*40,phase='taken',job_state='submitted')
     def query(path,*args):

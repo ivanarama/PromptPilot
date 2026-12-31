@@ -73,6 +73,25 @@ def document_digest(files):
     return hashlib.sha256(json.dumps(data,ensure_ascii=False).encode()).hexdigest()
 
 
+def exact_merge(pin,sha,files):
+    """Only an owner-predicted tree can explain shifted context after a base update."""
+    base,tree=pin.get('main'),pin.get('tree')
+    check(all(isinstance(x,str) and re.fullmatch('[0-9a-f]{40}',x) for x in (base,tree)),
+          'documented diff changed')
+    old=pin['source']
+    commit=board.api('commits/'+sha)
+    check(commit['sha']==sha and [p['sha'] for p in commit['parents']]==[old,base]
+          and commit['commit']['tree']['sha']==tree,'unexpected merge tree')
+    original=board.api(f'compare/{base}...{old}')['files']
+    check(document_digest(original)==pin['digest'],'original diff changed')
+    def edits(items):
+        # Ignore only start positions, never lengths, hunk labels or context lines.
+        return sorted((f['filename'],f['status'],f['additions'],f['deletions'],
+                       re.sub(r'(?m)^@@ -\d+(,\d+)? \+\d+(,\d+)? @@',r'@@ -\1 +\2 @@',f['patch']))
+                      for f in items)
+    check(edits(original)==edits(files),'documented edits changed')
+
+
 def checked_changes(row,trusted,pr,files,*,source=False,binding=False):
     docs=[f for f in files if f['filename']=='docs/features.md']
     pin=document_pin(row,trusted)
@@ -101,8 +120,10 @@ def checked_changes(row,trusted,pr,files,*,source=False,binding=False):
           and sum(l.startswith('-') for l in patch.splitlines())==doc['deletions'],'documentation patch')
     code=[f for f in files if f['filename']!='docs/features.md']
     check_files(dict(changed_files=len(code)),code)
-    check(any(f['filename'].endswith('_test.go') and f['additions'] for f in code)
-          and document_digest(files)==pin['digest'],'documented diff changed')
+    check(any(f['filename'].endswith('_test.go') and f['additions'] for f in code),'documented diff changed')
+    if document_digest(files)!=pin['digest']:
+        check(sha!=old,'documented diff changed')
+        exact_merge(pin,sha,files)
     return pin
 
 
