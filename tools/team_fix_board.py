@@ -14,6 +14,19 @@ STOP_GRACE = 180  # The remote transaction also enforces this minimum independen
 
 
 def transact(db, repo, action, data):
+    # This function is also sent to the coordinator by remote(). An early
+    # STOP can release the worker, never the held issue or its board slot.
+    import re
+
+    def stoppable(report):
+        if report == 'Execution stopped: fix:stop':
+            return 1
+        return int(bool(re.fullmatch(
+            r'Execution stopped: STOP (?:INSUFFICIENT_CONTEXT|TEST_BLOCKED)\n'
+            r'phase=validate prepare=[0-9]{1,6}\.[0-9]{2}s codex=[0-9]{1,6}\.[0-9]{2}s '
+            r'validate=[0-9]{1,6}\.[0-9]{2}s total=[0-9]{1,6}\.[0-9]{2}s', report or '')))
+
+    db.create_function('pp_stoppable', 1, stoppable)
     db.row_factory = sqlite3.Row
     now = int(time.time())
     with db:
@@ -42,7 +55,7 @@ def transact(db, repo, action, data):
                        job INTEGER,previous TEXT,head TEXT,base TEXT,observed INTEGER,
                        PRIMARY KEY(job,previous))""")
             return [dict(r) for r in db.execute("""SELECT b.*,j.state AS job_state,j.started,m.login,j.pr,j.revision,
-                j.finished,j.report='Execution stopped: fix:stop' AS legacy_stop,
+                j.finished,pp_stoppable(j.report) AS legacy_stop,
                 s.previous AS sync_previous,s.base AS sync_base,a.decision AS acceptance
                 FROM fix_board b LEFT JOIN jobs j ON j.id=b.job AND j.member=b.member
                 AND j.repo=b.repo AND j.number=b.number AND j.stage='fix'
@@ -65,12 +78,30 @@ def transact(db, repo, action, data):
         if not row or (row['phase'],row['requested'],row['member']) != (
                 data['phase'],data['requested'],data['member']):
             return False
-        if action == 'acceptance' and row['phase']=='taken':
+        if action in ('acceptance','confirmed_revision') and row['phase']=='taken':
             decision,note=data['decision'],data['note']
             if (decision not in ('owner','revision','ci_fix') or not isinstance(note,str)
                     or not 0<len(note)<=320 or not note.isprintable()
                     or not row['hold_event'] or any(row[k]!=data[k] for k in ('job','hold_event','held_stamp'))):
                 return False
+            if action=='confirmed_revision':
+                # Only the trusted owner process may replace its own technical
+                # deferral. Never turn a dashboard report into approval.
+                if decision!='revision' or data.get('acceptance')!='owner':
+                    return False
+                return db.execute("""UPDATE team_acceptance SET decision='revision',note=?,checked=?
+                    WHERE job=? AND pr=? AND revision=? AND decision='owner'
+                    AND note IN ('path or binary','independent review')
+                    AND EXISTS(SELECT 1 FROM jobs j JOIN members m ON j.member=m.id AND m.repo=j.repo
+                        JOIN team_delivery d ON d.job=j.id AND d.pr=j.pr AND d.revision=j.revision
+                        WHERE j.repo=? AND j.number=? AND j.stage='fix' AND j.state='submitted'
+                        AND j.id=team_acceptance.job AND j.pr=team_acceptance.pr
+                        AND j.revision=team_acceptance.revision AND j.member=?
+                        AND m.login=? AND m.revoked=0 AND m.expires>? AND ','||m.stages||',' LIKE '%,fix,%'
+                        AND d.phase='owner' AND d.checked BETWEEN ? AND ?
+                        AND NOT EXISTS(SELECT 1 FROM team_exclusions WHERE repo=j.repo AND number=j.number))""",
+                    (note,now,row['job'],data['pr'],data['revision'],repo,n,row['member'],
+                     data['login'],now,now-1800,now)).rowcount==1
             return db.execute("""INSERT INTO team_acceptance
                 SELECT j.id,j.pr,j.revision,?,?,? FROM jobs j JOIN members m ON j.member=m.id
                 WHERE j.repo=? AND j.number=? AND j.stage='fix' AND j.state='submitted'
@@ -120,7 +151,7 @@ def transact(db, repo, action, data):
             return db.execute("""UPDATE jobs SET state='cancelled' WHERE id=? AND repo=? AND number=?
                 AND stage='fix' AND member=? AND started=? AND finished=? AND finished<=?
                 AND state='quarantine' AND pr IS NULL AND revision IS NULL
-                AND report='Execution stopped: fix:stop'
+                AND pp_stoppable(report)=1
                 AND EXISTS(SELECT 1 FROM members m WHERE m.id=jobs.member AND m.repo=jobs.repo
                     AND m.login=? AND m.revoked=0)
                 AND NOT EXISTS(SELECT 1 FROM team_exclusions WHERE repo=? AND number=?)""",
@@ -141,7 +172,7 @@ def transact(db, repo, action, data):
                     report=substr(coalesce(report,''),1,5700)||?
                 WHERE id=? AND repo=? AND number=? AND member=? AND started=? AND stage='fix'
                 AND state=? AND pr IS NULL AND revision IS NULL
-                AND (?=0 OR (finished=? AND report='Execution stopped: fix:stop'))
+                AND (?=0 OR (finished=? AND pp_stoppable(report)=1))
                 AND EXISTS(SELECT 1 FROM members WHERE id=? AND repo=? AND login=?
                     AND revoked=0 AND ','||stages||',' LIKE '%,fix,%')
                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE repo=? AND (pr=? OR
@@ -185,7 +216,22 @@ print(json.dumps(transact(db,{REPO!r},{action!r},{data!r})))"""
 
 
 def gh(path,*args):
-    return output(['gh','api','--hostname','github.com',path,*args])
+    cmd=['gh','api','--hostname','github.com',path,*args]
+    # Only a bare REST GET is replayable. gh infers POST from -f and -F.
+    if args or not path.startswith(('repos/','search/')):
+        return output(cmd)
+    try:
+        return output(cmd)
+    except subprocess.CalledProcessError as exc:
+        error=exc.stderr or b''
+        if not any(marker in error for marker in (
+                b'TLS handshake timeout',b'i/o timeout',b'connection reset by peer',
+                b'context deadline exceeded',b'HTTP 502',b'HTTP 503',b'HTTP 504')):
+            raise
+    except subprocess.TimeoutExpired:
+        pass
+    time.sleep(2)
+    return output(cmd)
 
 
 def api(path,*args):

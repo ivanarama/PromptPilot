@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
+import subprocess
 import time
 
 if __package__:
@@ -86,6 +87,8 @@ def inspect(row, trusted, reread, apply=False):
           and re.fullmatch('[a-f0-9]{40}',row['revision']), 'assignment')
     sha=row['revision']
     runs=board.api(f'actions/workflows/{WORKFLOW_ID}/runs?event=pull_request&head_sha={sha}')
+    if runs['total_count']==0 and runs['workflow_runs']==[]:
+        return 'awaiting run'
     check(runs['total_count']==len(runs['workflow_runs'])==1, 'ambiguous run')
     run=runs['workflow_runs'][0]
     if run['conclusion']!='action_required':
@@ -112,6 +115,25 @@ def inspect(row, trusted, reread, apply=False):
     return 'approved' if apply else 'eligible'
 
 
+def past_approval(host):
+    """A fresh projection can suppress redundant reads, never authorize a run."""
+    try:
+        phases=board.remote(host,'phases',{})
+        seen=set()
+        skip=set()
+        for item in phases:
+            key=(item['job'],item['pr'],item['revision'])
+            if key not in seen and item['phase'] in (
+                    'owner','sync','audit','review','revision','changed','failure'):
+                skip.add(key)
+            else:
+                skip.discard(key)
+            seen.add(key)
+        return skip
+    except (KeyError,TypeError,ValueError,OSError,subprocess.SubprocessError):
+        return set()
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--host',required=True)
@@ -124,6 +146,7 @@ def main():
     status=Path(__file__).with_suffix('.status.json')
     saved=json.loads(status.read_text()) if status.exists() else {}
     results=saved.get('results',{})
+    skip=None
     for n,row in rows().items():
         if not row['pr'] or row['job_state']!='submitted' or not row['login']:
             continue
@@ -134,11 +157,16 @@ def main():
         last=results.get(key,{})
         if last.get('next',0)>time.time() and not (args.apply and last.get('result')=='eligible'):
             continue
+        if last.get('result') in ('ambiguous run','no approval needed','approved'):
+            if skip is None:
+                skip=past_approval(args.host)
+            if (row['job'],row['pr'],row['revision']) in skip:
+                continue
         try:
             result=inspect(row,trusted,lambda:rows().get(n),args.apply)
         except Exception as exc:
             result=str(exc)[:60] if type(exc) is ValueError else type(exc).__name__
-        delay=86400 if result in ('approved','no approval needed') else 900
+        delay=86400 if result in ('approved','no approval needed') else 90 if result=='awaiting run' else 900
         results[key]=dict(result=result,next=int(time.time())+delay)
         print(row['pr'],result,flush=True)
     tmp=status.with_suffix('.tmp')

@@ -1,4 +1,5 @@
 import sqlite3
+import subprocess
 from copy import deepcopy
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +8,31 @@ import pytest
 
 from promptpilot.pool_team import Team
 from tools import team_fix_board as board
+
+
+@pytest.mark.parametrize('path,args,reason,retry',[
+    ('repos/o/r/pulls/1',(),b'TLS handshake timeout',True),
+    ('search/issues?q=org',(),b'HTTP 503',True),
+    ('repos/o/r/actions/runs/1',(),None,True),
+    ('repos/o/r/actions/runs/1',(),b'HTTP 403',False),
+    ('repos/o/r/pulls/1',(),b'HTTP 429',False),
+    ('repos/o/r/actions/runs/1/approve',('-X','POST'),None,False),
+    ('repos/o/r/issues/1/labels',('-f','labels[]=ship'),b'HTTP 502',False),
+    ('repos/o/r/issues/1/comments',('-F','body=text'),b'TLS handshake timeout',False),
+    ('graphql',('-f','query=mutation {x}'),b'HTTP 504',False),
+])
+def test_only_retry_a_transient_rest_read_once(monkeypatch,path,args,reason,retry):
+    calls=[]
+    def fail(cmd):
+        calls.append(cmd)
+        if reason is None:
+            raise subprocess.TimeoutExpired(cmd,50)
+        raise subprocess.CalledProcessError(1,cmd,stderr=reason)
+    monkeypatch.setattr(board,'output',fail)
+    monkeypatch.setattr(board.time,'sleep',lambda seconds:None)
+    with pytest.raises(subprocess.SubprocessError):
+        board.gh(path,*args)
+    assert calls==[['gh','api','--hostname','github.com',path,*args]]*(2 if retry else 1)
 
 
 @pytest.fixture
@@ -142,6 +168,35 @@ def test_acceptance_cannot_replace_a_job_or_confer_owner_identity(stopped):
     assert fresh['acceptance'] is fresh['sync_previous'] is fresh['sync_base'] is None
 
 
+def test_only_current_technical_deferral_can_be_returned_once(stopped):
+    team,call,row,_=stopped
+    now=int(board.time.time())
+    sha='a'*40
+    with sqlite3.connect(team.path) as db:
+        db.execute("UPDATE jobs SET state='submitted',revision=?,pr=90 WHERE id=?",(sha,row['job']))
+        db.execute("""CREATE TABLE IF NOT EXISTS team_delivery(
+                    job INTEGER PRIMARY KEY,pr INTEGER,revision TEXT,phase TEXT,checked INTEGER)""")
+        db.execute("INSERT INTO team_delivery VALUES(?,90,?,'owner',?)",(row['job'],sha,now-1801))
+    assert call('acceptance',dict(call('read')[0],decision='owner',note='path or binary'))
+    data=dict(call('read')[0],decision='revision',note='internal/ui/x.go — Обработка неполна')
+    assert not call('confirmed_revision',data)
+    with sqlite3.connect(team.path) as db:
+        db.execute('UPDATE team_delivery SET checked=?',(now,))
+        db.execute("UPDATE team_acceptance SET note='manual inspection'")
+    assert not call('confirmed_revision',data)
+    with sqlite3.connect(team.path) as db:
+        db.execute("UPDATE team_acceptance SET note='path or binary'")
+    for k,v in [('decision','ready'),('acceptance',None),('job',999),('pr',91),('revision','b'*40),
+                ('hold_event',0),('held_stamp','changed'),('login','other'),('note','line\nbreak')]:
+        assert not call('confirmed_revision',dict(data,**{k:v}))
+    assert not call('acceptance',data)
+    assert call('confirmed_revision',data)
+    assert not call('confirmed_revision',data)
+    assert call('read')[0]['acceptance']=='revision'
+    assert call('reply_head',dict(data,updated_head='b'*40,base='c'*40))
+    assert call('read')[0]['acceptance'] is None
+
+
 def test_sync_only_rebinds_the_verified_submission_once(stopped):
     team,call,row,_=stopped
     with sqlite3.connect(team.path) as db:
@@ -158,13 +213,21 @@ def test_sync_only_rebinds_the_verified_submission_once(stopped):
     assert fresh['hold_event']==row['hold_event']
 
 
+STOP_TIMING = '\nphase=validate prepare=1.11s codex=3.22s validate=0.00s total=4.33s'
+
+
+@pytest.mark.parametrize('report', [
+    'Execution stopped: fix:stop',
+    'Execution stopped: STOP TEST_BLOCKED'+STOP_TIMING,
+    'Execution stopped: STOP INSUFFICIENT_CONTEXT'+STOP_TIMING,
+])
 @pytest.mark.parametrize('case', ['clear','recent','changed','branch','ambiguous','partial','hold','race'])
-def test_unpublished_legacy_stop_releases_only_member(stopped,monkeypatch,case):
+def test_unpublished_stop_releases_only_member(stopped,monkeypatch,case,report):
     team,call,row,replies=stopped
     now=int(board.time.time())
     with sqlite3.connect(team.path) as db:
-        db.execute("""UPDATE jobs SET started=?,finished=?,report='Execution stopped: fix:stop'
-                       WHERE id=?""",(now-400,now-(2 if case=='recent' else 200),row['job']))
+        db.execute("""UPDATE jobs SET started=?,finished=?,report=?
+                       WHERE id=?""",(now-400,now-(2 if case=='recent' else 200),report,row['job']))
     row=call('read')[0]
     fork=replies['pulls'][0]['head']['repo']
     fork['pushed_at']=datetime.fromtimestamp(now-(20 if case=='changed' else 900),timezone.utc).isoformat()
@@ -318,3 +381,18 @@ def test_release(setup,monkeypatch,changed):
         assert ops[-1][-1]=='DELETE'
         assert not call('read')
 
+
+
+@pytest.mark.parametrize('report', [
+    'Execution stopped: STOP '+reason+STOP_TIMING
+    for reason in ('NEEDS_OWNER','UNSAFE','ALREADY_FIXED','UNKNOWN','OUT_OF_SCOPE','CONFLICTING_REQUIREMENTS')
+]+['Execution stopped: STOP TEST_BLOCKED'+suffix for suffix in (
+    '',STOP_TIMING+' extra',STOP_TIMING.replace('validate','publish'),STOP_TIMING+'\n')])
+def test_new_stop_rejects_decisions_and_unrecognized_reports(stopped,report):
+    team,call,row,_=stopped
+    with sqlite3.connect(team.path) as db:
+        db.execute('UPDATE jobs SET report=?,finished=? WHERE id=?',(report,int(board.time.time())-500,row['job']))
+    row=call('read')[0]
+    assert not row['legacy_stop']
+    assert not call('cancel_unpublished',dict(row,legacy_stop=True))
+    assert call('read')[0]['job_state']=='quarantine'

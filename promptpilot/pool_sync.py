@@ -36,6 +36,63 @@ def save(directory, snapshot):
     tmp.replace(target)
 
 
+def resume_green_bench(repo, snapshot, now):
+    """Wake a paused MERGE schedule only. The ordinary worker still proves every gate."""
+    from . import db, pipeline_insights as pi
+    if (db.is_paused() or not isinstance(snapshot,dict) or snapshot.get('repo')!=repo
+            or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+            or type(snapshot.get('captured')) is not int or not 0<=now-snapshot['captured']<300):
+        return False
+    for series in db.list_series():
+        if (not series['paused'] or series['ended'] or series.get('next_status')
+                or series.get('last_verdict')!='НЕ СМОГ'):
+            continue
+        reason=series.get('auto_pause_reason') or ''
+        match=re.fullmatch(r'#([1-9][0-9]*) — UNSTABLE из-за bench(?: без |, отсутствует )merge-cleanup-intent',
+                           reason)
+        if not match:
+            continue
+        number=int(match[1])
+        sid,tid=series['id'],series['last_task_id']
+        task=db.get_task(tid)
+        queue=pi._matching_queue(task) if task else None
+        if (not queue or queue[2]['id']!='merge' or queue[1]['repository'].lower()!=repo
+                or task.series_id!=sid or not task.completed_at
+                or task.completed_at.timestamp()>=snapshot['captured']):
+            continue
+        held=[item['record'] for item in db.list_pipeline_item_holds(sid)['holds']
+              if item['number']==number]
+        if len(held)!=1 or held[0].get('stage')!='merge':
+            continue
+        sha=held[0].get('head')
+        rows=[r for r in snapshot['rows'] if r[0]==number]
+        if (not SHA.fullmatch(sha or '') or len(rows)!=1 or len(rows[0])!=4
+                or rows[0][1]!=sha or rows[0][3]!='CLEAN'):
+            continue
+        # SYNC only filters candidates. Prove the passing job against GitHub,
+        # then re-read the open PR. Never retry a job, edit holds or issue a merge.
+        prefix=f'repos/{repo}'
+        data=pi._gh_api_json([f'{prefix}/commits/{sha}/check-runs?check_name=bench&filter=latest&per_page=100'])
+        if data['total_count']!=1 or len(data['check_runs'])!=1:
+            return False
+        run=data['check_runs'][0]
+        if (run['name']!='bench' or run['head_sha']!=sha or run['app']['id']!=15368
+                or run['app']['slug']!='github-actions' or run['status']!='completed'
+                or run['conclusion']!='success'):
+            return False
+        pr=pi._gh_api_json([f'{prefix}/pulls/{number}'])
+        labels={label['name'] for label in pr['labels']}
+        if (pr['number']!=number or pr['state']!='open' or pr['draft'] is not False
+                or pr['base']['repo']['full_name'].lower()!=repo or pr['base']['ref']!='main'
+                or pr['head']['repo']['full_name'].lower()!=repo or pr['head']['sha']!=sha
+                or pr['mergeable'] is not True or pr['mergeable_state']!='clean'
+                or pr['updated_at']!=rows[0][2] or labels & STOP
+                or not {'ship','reviewed'}<=labels or db.is_paused()):
+            return False
+        return db.resume_resolved_pipeline_blocker(sid,tid)
+    return False
+
+
 def eligible(health):
     """Keep priority order, postponing a confirmed DIRTY prefix only for a measured alternative."""
     items=health.get('merge_executable') or []
