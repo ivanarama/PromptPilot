@@ -43,7 +43,14 @@ def main():
     host=host_args.host
     if not re.fullmatch(r"[\w][\w.@-]*",host):parser.error('invalid host')
     job=relay(host,triage=host_args.triage)
-    if not job:return
+    if not job:
+        if host_args.triage and (root/'team_recheck.policy.json').is_file():
+            if __package__:
+                from . import team_recheck
+            else:
+                import team_recheck
+            team_recheck.run(host)
+        return
     try:
         result=t.evaluate(job,host_args.model,deep=True)
     except Exception as exc:

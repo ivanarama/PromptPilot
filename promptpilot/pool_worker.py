@@ -488,6 +488,7 @@ def announce(stop):
 
     def catalog_loop():
         from . import pool_catalog
+        next_bench_check = 0
         while not stop.is_set():
             try:
                 pool_catalog.sync(client)
@@ -499,6 +500,18 @@ def announce(stop):
                     pool_intake.publish(client)
             except Exception as exc:
                 print(f"Pool intake unavailable ({type(exc).__name__})", flush=True)
+            # Keep slow GitHub reads out of the heartbeat thread.
+            if client.config.get("merge_watch") is True and time.monotonic() >= next_bench_check:
+                next_bench_check = time.monotonic() + 600
+                try:
+                    from . import pool_sync
+                    path = pi.DB_DIR / "pool-sync.json"
+                    if ((pi.DB_DIR / "pool-sync.enabled").is_file() and path.is_file()
+                            and pool_sync.resume_green_bench(client.config["repository"],
+                                                            json.loads(path.read_bytes()), time.time())):
+                        print("Pool MERGE resumed after verified bench recovery", flush=True)
+                except Exception as exc:
+                    print(f"Pool MERGE recovery unavailable ({type(exc).__name__})", flush=True)
             stop.wait(90)
     threading.Thread(target=catalog_loop, daemon=True, name="pp-pool-catalog").start()
 
