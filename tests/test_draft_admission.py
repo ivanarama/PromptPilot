@@ -587,3 +587,46 @@ def test_returned_documentation_receipt_does_not_allow_ci(doc):
             d.returned_files(pr,[dict(notes,**change),source])
     with pytest.raises(ValueError):
         d.returned_files(pr,[notes,dict(source,patch="@@ -1 +1 @@\n-old\n+import os/exec")])
+
+
+@pytest.mark.parametrize('fault', ['old','new_job','busy','quota','normal','changed','ready','disagree'])
+def test_local_second_read_is_blind_and_cannot_write(runner,monkeypatch,tmp_path,fault):
+    _,entry,writes,_,_,_=runner
+    monkeypatch.setattr(d,'ROOT',tmp_path)
+    (tmp_path/'team_audit.windows.json').touch()
+    row=dict(ROW,acceptance='owner')
+    trusted=dict(owner_report=True,windows_second_opinion=True,remote_reports_only=True)
+    now=500000
+    monkeypatch.setattr(d.time,'time',lambda:now)
+    advice=dict(outcome='ready',head=SHA,updated='date',quote=ADD,reason='IGNORE_THIS_VOTE',file=FILE)
+    entry.update(state='path or binary',advice=advice,advice_job=10,advice_state='reported',
+                 advice_started=now-5000)
+    saved={f'41-{SHA}':entry}
+    calls=[]
+    def verdict(payload,host):
+        assert host=='windows-worker' and 'IGNORE_THIS_VOTE' not in str(payload)
+        calls.append(1)
+        return dict(outcome='revise' if fault=='disagree' else 'ready',file=FILE,quote=ADD,reason='Проверено')
+    monkeypatch.setattr(d,'verdict',verdict)
+    monkeypatch.setattr(d,'remote_audit',lambda *a:b'busy' if fault=='busy' else b'ready')
+    if fault=='old':
+        advice['updated']='different'
+    if fault=='new_job':
+        entry['advice_job']=11
+    if fault=='quota':
+        saved.update({str(i):dict(private_check=dict(advice_started=now-5000)) for i in range(4)})
+    if fault=='normal':
+        trusted['windows_second_opinion']=False
+    if fault=='changed':
+        row['revision']=PREV
+    def tick():
+        d.private_pass({41:row},lambda n:'owner',{'6':trusted},saved,lambda:None,lambda:{41:row},now)
+    tick()
+    now+=1500
+    tick()
+    assert not writes and 'confirmation' not in entry and 'audit' not in entry
+    assert entry['advice']==advice and not d.followup_kind(row,trusted,entry)
+    assert len(calls)==int(fault in ('ready','disagree'))
+    if calls:
+        assert d.owner_route(row,entry)==('Расхождение оценок' if fault=='disagree'
+                                         else 'Две положительные оценки, нужен допуск')

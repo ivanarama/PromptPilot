@@ -11,10 +11,11 @@ import tempfile
 import time
 
 if __package__:
-    from . import team_ci as ci, team_audit
+    from . import team_ci as ci, team_audit, team_audit_windows
 else:
     import team_ci as ci
     import team_audit
+    import team_audit_windows
 
 b=ci.board
 check=ci.check
@@ -198,11 +199,55 @@ def review_payload(issue,pr,files,main):
     return data
 
 
+def windows_worker():
+    path = ROOT/'team_audit.windows.json'
+    if not path.exists():
+        return None
+    cfg = json.loads(path.read_bytes())
+    for field in ('host','coordinator'):
+        check(re.fullmatch(r'(?:[a-zA-Z0-9][a-zA-Z0-9_-]*@)?[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}',
+                           cfg[field]),'worker address')
+    check(re.fullmatch(r'[a-zA-Z0-9_-]{1,40}',cfg['node']),'worker node')
+    return cfg
+
+
+SSH_OPTIONS=['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=5','-o','ForwardAgent=no',
+             '-o','StrictHostKeyChecking=yes','-o','ClearAllForwardings=yes']
+
+
+def idle_worker(cfg):
+    # Only the coordinator has the control key. Do not copy it to either worker.
+    source="""import json,urllib.request,pathlib
+key=(pathlib.Path.home()/'.promptpilot-pool/control.key').read_text().strip()
+req=urllib.request.Request('http://10.0.0.2:8744/v1/status',data=b'{}',
+    headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
+s=json.load(urllib.request.urlopen(req,timeout=5))
+name,repo=PARAMS
+node=next(x for x in s['nodes'] if x['name']==name and x['repo']==repo)
+if (0<=s['now']-node['seen']<90 and not node['central_paused'] and not node['outside']
+        and 'review' in (node['available'] or '').split(',')
+        and any(q['repo']==repo and q['stage']=='review' and q['enabled'] for q in s['queue'])
+        and not any(r['node']==name and not r['finished'] for r in s['runs'])):
+    print('idle')
+"""
+    proc=subprocess.run([*SSH_OPTIONS,cfg['coordinator'],'python3 -I -B -'],
+                        input=source.replace('PARAMS',repr((cfg['node'],b.REPO))).encode(),
+                        capture_output=True,check=True,timeout=14,
+                        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    return proc.stdout.strip()==b'idle'
+
+
 def remote_audit(host, mode, raw=b''):
-    check(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}',host) and mode in ('probe','run','ship'),'audit host')
-    command=['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=5','-o','ForwardAgent=no',
-             '-o','StrictHostKeyChecking=yes','-o','ClearAllForwardings=yes',host,
-             'python3 -I -B ~/.promptpilot-pool/team_audit.py '+team_audit.fingerprint()+' '+mode]
+    if host=='windows-worker':
+        cfg=windows_worker()
+        check(cfg and mode in ('probe','run') and idle_worker(cfg),'worker unavailable')
+        command=[*SSH_OPTIONS,cfg['host'],
+                 'py -3.12 -I -B .promptpilot-audit/team_audit_windows.py '
+                 +team_audit_windows.fingerprint()+' '+team_audit.fingerprint()+' '+mode]
+    else:
+        check(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}',host) and mode in ('probe','run','ship'),'audit host')
+        command=[*SSH_OPTIONS,host,
+                 'python3 -I -B ~/.promptpilot-pool/team_audit.py '+team_audit.fingerprint()+' '+mode]
     proc=subprocess.run(command,input=raw,check=True,timeout=330 if mode=='run' else 18,
                         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),
                         capture_output=True)
@@ -211,6 +256,12 @@ def remote_audit(host, mode, raw=b''):
 
 
 def audit_target(held):
+    if (ROOT/'team_audit.windows.json').is_file():
+        try:
+            if remote_audit('windows-worker','probe')==b'ready':
+                return 'windows-worker'
+        except (OSError,subprocess.SubprocessError,ValueError,KeyError,TypeError):
+            pass
     path=ROOT/'team_audit.host'
     if path.exists():
         host=path.read_text(encoding='ascii').strip()
@@ -371,7 +422,7 @@ def citation_retry(row,trusted,entry):
                                              'ready_requested','sync_requested')))
 
 
-def owner_report(row,trusted,read,save,entry,apply):
+def owner_report(row,trusted,read,save,entry,apply,*,second_for=None):
     """Only local evidence. Never clear owner decisions or grant write access."""
     check(trusted.get('owner_report') is True and row.get('acceptance')=='owner','not opted in')
     retry=citation_retry(row,trusted,entry)
@@ -382,9 +433,13 @@ def owner_report(row,trusted,read,save,entry,apply):
     issue,files=inspect(row,trusted,pr,sha,advisory=True)
     check(pr.get('mergeable') is True and pr['mergeable_state'] in ('behind','clean','blocked'),'conflict or unknown')
     main=b.api('commits/main')['sha']
+    if second_for is not None:
+        outcome=second_for.get('outcome')
+        check(outcome in ('ready','revise') and second_for.get('updated')==pr['updated_at']
+              and second_for.get('head')==sha and supported(second_for,files,outcome),'stale report')
     if not apply:
         return 'eligible_report'
-    host=audit_target(entry.get('advice_state')=='memory_wait')
+    host='windows-worker' if second_for is not None else audit_target(entry.get('advice_state')=='memory_wait')
     if not host or (trusted.get('remote_reports_only') is True and host=='local'):
         return 'memory_wait'
     payload=review_payload(issue,pr,files,main)
@@ -668,6 +723,7 @@ def report_slot(trusted,saved,now):
     if type(gap) is not int or not 300 <= gap <= 900:
         gap = 900
     return not any(v.get('advice_started',0)>now-gap or v.get('confirmation',{}).get('audit_started',0)>now-gap
+                   or v.get('private_check',{}).get('advice_started',0)>now-gap
                    for v in saved.values())
 
 
@@ -689,10 +745,91 @@ def sync_time(saved,row):
     return old.get('sync_requested',0) if old.get('job')==row['job'] else 0
 
 
+def owner_route(row,entry):
+    """Read-only grouping. Never use a private assessment as a delivery receipt."""
+    a=entry.get('advice',{})
+    if (row.get('acceptance')!='owner' or not a or entry.get('advice_state')!='reported'
+            or entry.get('advice_job')!=row.get('job') or a.get('head')!=row['revision']):
+        return 'Нет подтверждённого заключения'
+    if entry.get('followup_state') in ('reviewers disagree','finding mismatch'):
+        return 'Расхождение оценок'
+    if entry.get('followup_state') in ('memory_wait','wait_stable_main','sync_capacity',
+                                        'wait_merge','fresh_review','sync_requested','ready'):
+        return 'В работе у планировщика'
+    if a.get('outcome')=='manual':
+        return 'Требуется разбор'
+    second=entry.get('private_check',{})
+    if second.get('advice_job')==row['job'] and second.get('advice_started'):
+        other=second.get('advice',{})
+        if (second.get('state')!='reported' or other.get('head')!=row['revision']
+                or other.get('updated')!=a.get('updated')):
+            return 'Повторная проверка без подтверждения'
+        if other.get('outcome')!=a.get('outcome'):
+            return 'Расхождение оценок'
+        if other.get('outcome')=='revise':
+            if any(other[k]!=a[k] for k in ('file','quote')):
+                return 'Расхождение оценок'
+            return 'Дважды отмечена одна строка'
+        return 'Две положительные оценки, нужен допуск'
+    return ('Проверить замечание' if a.get('outcome')=='revise' else 'Проверить границы допуска')
+
+
+def private_due(row,trusted,entry,saved,now):
+    if (not trusted or trusted.get('windows_second_opinion') is not True
+            or trusted.get('owner_report') is not True or trusted.get('remote_reports_only') is not True
+            or entry.get('confirmation') or entry.get('ready_requested') or entry.get('sync_requested')
+            or entry.get('advice_host')=='windows-worker'
+            or entry.get('private_check',{}).get('advice_started')
+            or entry.get('private_check',{}).get('next',0)>now
+            or entry.get('state') not in ('path or binary','manual inspection')
+            or not entry.get('advice',{}).get('updated') or not row.get('job')
+            or owner_route(row,entry) not in ('Проверить замечание','Проверить границы допуска')
+            or followup_kind(row,trusted,entry) and not entry.get('followup_done')):
+        return False
+    # At most one independent read per assignment and four auxiliary reads in a rolling day.
+    starts=[v.get('private_check',{}).get('advice_started',0) for v in saved.values()]
+    return (sum(stamp>now-86400 for stamp in starts)<4 and report_slot(trusted,saved,now))
+
+
+def private_pass(jobs,phase,policy,saved,save,rows,now):
+    """Called only on an otherwise idle tick. This function has no publication callback."""
+    if not (ROOT/'team_audit.windows.json').is_file():
+        return
+    for n,row in sorted(jobs.items()):
+        if phase(n)!='owner':
+            continue
+        entry=saved.get(f"{n}-{row['revision']}",{})
+        trusted=policy.get(str(row['member']))
+        if not private_due(row,trusted,entry,saved,now):
+            continue
+        try:
+            if remote_audit('windows-worker','probe')!=b'ready':
+                return
+        except (OSError,subprocess.SubprocessError,ValueError,KeyError,TypeError):
+            return
+        private=entry.setdefault('private_check',{})
+        try:
+            state=owner_report(row,trusted,lambda:rows().get(n),save,private,True,
+                               second_for=entry['advice'])
+        except Exception as exc:
+            state=type(exc).__name__
+        private.update(state=state,next=now+21600)
+        save()
+        print(n,'independent owner check',state,flush=True)
+        return
+
+
 def report_text(jobs,phase,saved,now):
     """Private owner view. Suppress detached results, code snippets and model instructions."""
     lines=[time.strftime('%Y-%m-%d %H:%M UTC',time.gmtime(now)),
            'Предварительная проверка Draft PR. Публикация и приёмка требуют отдельных проверок.']
+    groups={}
+    for n,row in sorted(jobs.items()):
+        if phase(n)=='owner':
+            key=owner_route(row,saved.get(f"{n}-{row['revision']}",{}))
+            groups.setdefault(key,[]).append(f'#{n}')
+    for key,items in sorted(groups.items()):
+        lines.append(f"{key} ({len(items)}) · {', '.join(items)}")
     labels={'ready':'К проверке сопровождающим','revise':'Есть замечание','manual':'Нужен разбор'}
     reasons={'path or binary':'Путь вне списка автоматической приёмки или нет текстового патча',
              'manual inspection':'Изменения требуют проверки кода сопровождающим',
@@ -730,6 +867,9 @@ def report_text(jobs,phase,saved,now):
                             'wait_stable_main':'Ожидает стабильного main',
                             'reviewers disagree':'Оценки не совпали','finding mismatch':'Замечания различаются'
                             }.get(state,'Требуется разбор')
+        extra=entry.get('private_check',{})
+        if extra and extra.get('advice_job')==row['job']:
+            detail+=' · '+owner_route(row,entry)
         lines.extend(('',line,detail))
     return '\n'.join(lines)+'\n'
 
@@ -869,6 +1009,9 @@ def main():
             if receipts<3 and int(time.time())-now<180:
                 continue
         break
+    else:
+        if args.apply and not args.pr:
+            private_pass(jobs,phase,policy,saved,save,rows,int(time.time()))
     if args.apply and any(t.get('owner_report') is True for t in policy.values()):
         report=ROOT/'team_owner_report.txt'
         tmp=report.with_suffix('.tmp')
