@@ -6,7 +6,8 @@ import pytest
 from tools import team_ci as ci
 
 
-def test_allow_only_bound_run(monkeypatch):
+@pytest.mark.parametrize('documented',[False,True])
+def test_allow_only_bound_run(monkeypatch,documented):
     sha='a'*40
     trusted=dict(login='alice',member=6,user=123,fork=456)
     row=dict(login='alice',member=6,phase='taken',job_state='submitted',job=5,pr=33,number=22,
@@ -77,6 +78,30 @@ def test_allow_only_bound_run(monkeypatch):
     monkeypatch.setattr(ci.board,'api',lambda path,*args:
         dict(sha=sha,parents=[dict(sha=row['sync_previous']),dict(sha=row['sync_base'])])
         if path.startswith('commits/') else api(path,*args))
+    if documented:
+        files[0].update(filename='internal/query/query_test.go',deletions=0,sha='a'*40)
+        files.append(dict(filename='docs/features.md',status='modified',patch='@@ -1 +1 @@\n-a\n+b',
+                          sha='b'*40,additions=1,deletions=1))
+        pr.update(changed_files=2,additions=2,deletions=1)
+        trusted.update(documented_sync={'33':dict(job=5,member=6,number=22,hold_event=7,user=123,fork=456,
+                                                    source=row['sync_previous'],digest=ci.document_digest(files))})
+        original=ci.board.api
+        assert ci.inspect(row,trusted,lambda:row)=='eligible'
+        reads=[]
+        def race(path,*args):
+            if path.startswith('actions/workflows/'):
+                reads.append(path)
+                if len(reads)>1:
+                    return dict(total_count=2,workflow_runs=[run,dict(run,id=99)])
+            return original(path,*args)
+        monkeypatch.setattr(ci.board,'api',race)
+        with pytest.raises(ValueError,match='documented run changed'):
+            ci.inspect(row,trusted,lambda:row,True)
+        assert not called
+        monkeypatch.setattr(ci.board,'api',original)
+        assert ci.inspect(row,trusted,lambda:row,True)=='approved'
+        assert called==[('actions/runs/4/approve',('-X','POST'))]
+        return
     assert ci.inspect(row,trusted,lambda:row)=='eligible'
     monkeypatch.setattr(ci.board,'api',lambda path,*args:
         dict(sha=sha,parents=[]) if path.startswith('commits/') else api(path,*args))
@@ -87,6 +112,58 @@ def test_allow_only_bound_run(monkeypatch):
     monkeypatch.setattr(ci.board,'api',api)
     assert ci.inspect(row,trusted,lambda:row,True)=='approved'
     assert called==[('actions/runs/4/approve',('-X','POST'))]
+
+
+@pytest.mark.parametrize('change',[
+    'ok','missing','invalid','other_job','hold','user','fork','source','digest','parents',
+    'unrelated_doc','extra_doc','lost_doc','patch','blob','binary','unsafe','wrong_target','no_test',
+])
+def test_documented_sync_is_bound_to_one_reviewed_diff(monkeypatch,change):
+    first,base,second=['%040x'%i for i in (1,2,3)]
+    files=[dict(filename=name,status='modified',patch='@@ -1 +1 @@\n-x\n+y',sha='a'*40,
+                additions=1,deletions=1) for name in ('internal/query/name_test.go','docs/features.md')]
+    row=dict(member=6,login='alice',number=101,pr=11,job=22,revision=first,hold_event=23)
+    pin=dict(job=22,hold_event=23,number=101,member=6,user=44,fork=55,source=first,
+             digest=ci.document_digest(files))
+    trusted=dict(member=6,login='alice',user=44,fork=55,documented_sync={'11':pin})
+    pr=dict(head=dict(sha=first),changed_files=2,additions=2,deletions=2)
+    with pytest.raises(ValueError):
+        ci.check_files(pr,files)
+    with pytest.raises(ValueError,match='no original approval'):
+        ci.checked_changes(row,trusted,pr,files)
+    assert ci.checked_changes(row,trusted,pr,files,source=True)==pin
+    pr.update(head=dict(sha=second))
+    assert ci.checked_changes(row,trusted,pr,files,binding=True)==pin
+    row.update(sync_previous=first,sync_base=base,revision=second)
+    parents=[dict(sha=first),dict(sha=base)]
+    def api(path):
+        assert path=='commits/'+second
+        return dict(sha=second,parents=parents)
+    monkeypatch.setattr(ci.board,'api',api)
+    if change=='ok':
+        assert ci.checked_changes(row,trusted,pr,list(reversed(files)))==pin
+        return
+    if change=='missing': trusted.pop('documented_sync')
+    if change=='invalid': pin['source']=None
+    if change=='other_job': row['job']+=1
+    if change=='hold': row['hold_event']+=1
+    if change in ('user','fork'): trusted[change]+=1
+    if change in ('source','digest'): pin[change]='f'*len(pin[change])
+    if change=='parents': parents.reverse()
+    if change=='wrong_target': row['revision']='c'*40
+    if change=='unrelated_doc': files[-1]['filename']='docs/forms.md'
+    if change=='extra_doc': files.append(dict(files[-1]))
+    if change=='lost_doc': files.pop()
+    if change=='patch': files[-1]['patch']+='changed'
+    if change=='blob': files[0]['sha']='b'*40
+    if change=='binary': files[-1].pop('patch')
+    if change=='unsafe': files[0]['patch']+=' os/exec'
+    if change=='no_test': files[0]['filename']='internal/query/name.go'
+    if change in ('unsafe','no_test','extra_doc','unrelated_doc'):
+        pin['digest']=ci.document_digest(files)
+    pr['changed_files']=len(files)
+    with pytest.raises(ValueError):
+        ci.checked_changes(row,trusted,pr,files)
 
 
 def test_missing_run_is_not_a_duplicate(monkeypatch):

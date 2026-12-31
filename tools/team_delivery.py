@@ -108,7 +108,8 @@ def documentation_delta(relation):
     return delta
 
 
-def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False,feedback_only=False,docs=None):
+def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False,feedback_only=False,docs=None,
+            documented_source=False,binding=False):
     check_draft(row,trusted,pr,sha)
     issue=b.api(f"issues/{row['number']}")
     event=b.event(row['number'])
@@ -151,7 +152,7 @@ def inspect(row,trusted,pr,sha,tests=True,*,advisory=False,receipt=False,feedbac
             and sum(line.startswith('-') for line in f['patch'].splitlines())==f['deletions']
             for f in code),'unsupported advisory diff')
     else:
-        ci.check_files(pr,files)
+        ci.checked_changes(row,trusted,pr,files,source=documented_source,binding=binding)
     check(all('\x00' not in x['patch'] for x in files)
           and any(x['filename'].endswith(('_test.go','_test.js','.spec.js') if advisory or feedback_only else '_test.go')
                   and x['additions']>0 for x in files),'tests required')
@@ -426,6 +427,10 @@ def followup_kind(row,trusted,entry):
         return None
     if entry.get('state')=='independent review' and a.get('outcome')=='ready':
         return 'ready'
+    if entry.get('state')=='path or binary' and a.get('outcome')=='ready':
+        pin=ci.document_pin(row,trusted)
+        if pin and pin['source']==row['revision']:
+            return 'ready'
     if entry.get('state') in ('path or binary','independent review') and a.get('outcome')=='revise':
         return 'revise'
     return None
@@ -472,7 +477,7 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
         receipt={'feedback_only':True} if confirmed_reply else {'receipt':True}
         if docs and not confirmed_reply:
             receipt={'docs':docs}
-        _,files=inspect(row,trusted,pr,head,False,**(receipt if reply else {}))
+        _,files=inspect(row,trusted,pr,head,False,**(receipt if reply else {'binding':True}))
         fresh=b.api(path)
         check_draft(row,trusted,fresh,head)
         if reply:
@@ -488,12 +493,19 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
     if entry.get('sync_requested') or entry.get('ready_requested'):
         return 'verify_previous_request'
     scope={'feedback_only':True} if kind=='revise' else {}
+    if kind=='ready' and entry.get('state')=='path or binary':
+        scope={'documented_source':True}
     issue,files=inspect(row,trusted,pr,sha,**scope)
     if followup:
         check(supported(entry['advice'],files,kind) and
               revision_note(dict(entry['advice'],outcome='revise'),files),'invalid nomination')
     main=b.api('commits/main')['sha']
     behind=sync_required(pr,main,sha)
+    if scope.get('documented_source'):
+        check(behind and not row.get('sync_previous'),'initial sync only')
+    pin=ci.document_pin(row,trusted)
+    if behind and pin and row.get('sync_previous')==pin['source']:
+        raise ValueError('documented sync limit')
     check(b.api('contents/'+ci.WORKFLOW+'?ref='+main)['sha']==ci.WORKFLOW_BLOB,'workflow changed')
     related=b.gh(f"search/issues?q=repo:{b.REPO}+is:pr+is:open+in:body+%23{row['number']}")
     check(not related['incomplete_results'] and related['total_count']==1
@@ -563,7 +575,7 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
         check(call('confirmed_revision' if followup else 'acceptance',
                    dict(row,decision='revision',note=note)),'assignment changed')
         return 'revision'
-    check(not scope,'feedback cannot authorize publication')
+    check(not scope.get('feedback_only'),'feedback cannot authorize publication')
     if behind:
         if not capacity():
             return 'sync_capacity'

@@ -235,6 +235,35 @@ def test_blind_followup_never_uses_advice_as_authority(runner,mode):
     assert not writes
 
 
+@pytest.mark.parametrize('mode',['confirm','disagree','current','no_pin','again'])
+def test_documented_followup_is_one_blind_sync_only(runner,mode):
+    _,entry,writes,calls,answer,pr=runner
+    row=dict(ROW,login='alice',acceptance='owner')
+    pin=dict(job=10,member=6,number=7,hold_event=23,user=20,fork=30,source=SHA,digest='1'*64)
+    trusted=dict(member=6,login='alice',user=20,fork=30,owner_report=True,technical_followup=True,
+                 documented_sync={} if mode=='no_pin' else {'41':pin})
+    entry.update(advice=dict(answer,head=SHA,updated='date',reason='Hidden prior findings'),
+                 advice_job=10,advice_state='reported',state='path or binary')
+    if mode=='current': pr['mergeable_state']='clean'
+    if mode=='disagree': answer['outcome']='manual'
+    if mode=='again':
+        row.update(sync_previous=SHA,revision=PREV,acceptance=None)
+        pr.update(head=dict(sha=PREV,ref='fix/7'))
+    def run():
+        return d.operate(row,trusted,None,lambda:row,lambda:None,entry,True,capacity=lambda:True,
+                         followup=mode!='again')
+    if mode=='confirm':
+        assert run()=='sync_requested'
+        assert writes==[('pulls/41/update-branch',('-X','PUT','-f','expected_head_sha='+SHA))]
+        assert len(calls)==1 and 'Hidden prior findings' not in str(calls[0])
+        assert not d.followup_kind(row,trusted,entry)
+    else:
+        with pytest.raises(ValueError,match={'again':'documented sync limit','current':'initial sync only',
+                                            'disagree':'reviewers disagree','no_pin':'stale nomination'}[mode]):
+            run()
+        assert not writes
+
+
 def test_followup_budget_and_no_retries_after_partial_review():
     t=dict(owner_report=True,technical_followup=True)
     r=dict(ROW,acceptance='owner')
