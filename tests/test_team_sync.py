@@ -93,6 +93,41 @@ def test_merge_waits_for_executable_ships(state,label,blocked):
         sync.merge_pending(lambda *args:data)
 
 
+@pytest.mark.parametrize('case',[
+    'merged','changed','missing','active','closed','wrong_repo','wrong_base','partial',
+    'changed_number','error','timeout','ci','approval','cooldown',
+])
+def test_single_slot_confirms_merged_jobs_without_releasing_active_or_unknown_work(monkeypatch,case):
+    saved={f'{n}-'+O:dict(job=n,sync_requested=1000) for n in (11,12,13)}
+    jobs={n:dict(job=n,revision=F,sync_previous=O) for n in (11,12,13)}
+    phases={11:'verify',12:'changed',13:'verify'}
+    if case in ('ci','approval'):
+        phases[13]=case
+    if case=='missing':
+        phases.pop(13)
+    if case=='cooldown':
+        saved['13-'+O]['sync_requested']=9900
+    queries=[]
+    def gh(command,flag,query):
+        assert (command,flag)==('graphql','-f')
+        assert all(f'p{n}:pullRequest(number:{n})' in query for n in jobs)
+        queries.append(query)
+        repo={f'p{n}':dict(number=n,state='MERGED',merged=True,baseRefName='main') for n in jobs}
+        repo['databaseId']=1219160058
+        if case=='changed': repo['p12']['state']='OPEN'
+        if case=='active': repo['p13'].update(state='OPEN',merged=False)
+        if case=='closed': repo['p13'].update(state='CLOSED',merged=False)
+        if case=='wrong_repo': repo['databaseId']=1
+        if case=='wrong_base': repo['p13']['baseRefName']='other'
+        if case=='partial': repo.pop('p13')
+        if case=='changed_number': repo['p13']['number']=12
+        if case=='timeout': raise subprocess.TimeoutExpired('gh',10)
+        return dict(data=dict(repository=repo),errors=['partial'] if case=='error' else [])
+    monkeypatch.setattr(delivery.b,'gh',gh)
+    assert delivery.sync_capacity(saved,jobs,phases.get,10000,single=True)==(case in ('merged','missing'))
+    assert len(queries)==(0 if case in ('ci','approval','cooldown') else 1)
+
+
 def test_predicted_tree_includes_only_unchanged_diff(tmp_path):
     repo=tmp_path/'bare.git'
     repo.mkdir()

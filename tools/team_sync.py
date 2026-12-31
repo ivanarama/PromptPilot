@@ -76,6 +76,25 @@ def lineage(row, pin, head, api, *, binding=False):
     return depth
 
 
+def merged_in_main(gh, numbers):
+    """The open-PR projection cannot distinguish a completed merge from a missing row."""
+    if not numbers or len(numbers) > 50 or not all(type(n) is int and n > 0 for n in numbers):
+        return set()
+    fields = ' '.join(f'p{n}:pullRequest(number:{n}){{number state merged baseRefName}}'
+                      for n in sorted(numbers))
+    query = '{repository(owner:"ivanarama",name:"onebase"){databaseId ' + fields + '}}'
+    try:
+        reply = gh('graphql', '-f', 'query=' + query)
+        repo = reply['data']['repository']
+        if reply.get('errors') or repo['databaseId'] != 1219160058:
+            return set()
+        return {n for n in numbers if repo.get(f'p{n}') == dict(
+            number=n, state='MERGED', merged=True, baseRefName='main')}
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError):
+        # Unknown status cannot free capacity. Retry at the next ordinary poll.
+        return set()
+
+
 def merge_pending(gh):
     """An actionable ship can obsolete an imminent sync. Ignore parked work."""
     query = '''{repository(owner:"ivanarama",name:"onebase"){

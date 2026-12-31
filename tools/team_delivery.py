@@ -652,6 +652,12 @@ def sync_capacity(saved,jobs,phase,now,*,single=False):
         if jobs.get(n,{}).get('job')==entry.get('job') and phase(n) in (
                 None,'ci','approval','changed','verify'):
             waiting.add(n)
+    if single and waiting:
+        # A submitted job can outlive its CI while Team verifies its result.
+        # Neither a missing projection nor a changed revision proves completion.
+        if any(phase(n) in ('ci','approval') for n in waiting):
+            return False
+        waiting-=sync.merged_in_main(b.gh,waiting)
     return len(waiting)<(1 if single else 2)
 
 
