@@ -86,6 +86,44 @@ def capacity_hint(db, node, stage, mirror, now, requested, peers):
     return dict(repo=node["repo"], at=mirror["captured"], dirty=pairs[:requested])
 
 
+def confirm_capacity(db, run, data, rule, mirror, now, stale):
+    """Re-evaluate a still-unbound attempt against only its own live intake."""
+    repo, stage = run["repo"], run["stage"]
+    check = data.get("intake_check")
+    if (not rule or not rule["adaptive"] or stage not in ("fix", "plan")
+            or run["number"] is not None or not run["attempt"] or data.get("attempt") != run["attempt"]
+            or run["seen"] < now-stale or run["phase"] != ("selecting" if stage == "fix" else "running")
+            or not isinstance(check, dict) or not fresh(mirror, now)
+            or mirror.get("changed") or mirror.get("repo") != repo):
+        return None
+    cap, slots, ids = (check.get(k) for k in ("limit", "slots", "active"))
+    if (type(cap) is not int or type(slots) is not int or not 1 <= slots <= 2
+            or not isinstance(ids, list) or len(ids) > 64 or not 1 <= cap <= len(ids) < cap + slots
+            or any(type(n) is not int or not 0 < n < 2**63 for n in ids) or len(set(ids)) != len(ids)
+            or limit({"limit": cap}, mirror, now) != cap):
+        return None
+    if (db.execute("SELECT 1 FROM fix_recovery WHERE repo=?", (repo,)).fetchone()
+            or db.execute("SELECT 1 FROM node_pauses WHERE name=?", (run["node"],)).fetchone()
+            or not db.execute("SELECT 1 FROM queue WHERE repo=? AND stage=? AND enabled",
+                              (repo, stage)).fetchone()
+            or db.execute("""SELECT 1 FROM runs WHERE repo=? AND id<>? AND finished IS NULL
+                             AND stage IN ('plan','fix')""", (repo, run["id"])).fetchone()):
+        return None
+    # The old report can block the request, never supply missing PRs or heads.
+    block = snapshot(db, run["node"], now).get("stages", {}).get(stage)
+    if block and (block["flags"] or cap != block["limit"]):
+        return None
+    pairs = []
+    for n in sorted(set(ids) & conflicts(mirror, now)):
+        row = target(mirror, repo, n, now)
+        if (row and row.get("labels") == [] and not row.get("review")
+                and re.fullmatch("[a-f0-9]{40}", row.get("head") or "")):
+            pairs.append([n, row["head"]])
+    if len(ids) < cap + min(slots, len(pairs)):
+        return dict(repo=repo, at=mirror["captured"], dirty=pairs[:slots])
+    return None
+
+
 def pin_sync(db, run, data, rule, mirror, now, stale):
     """Narrow a running exclusive MERGE to its one signed base update. Never rebind."""
     pair = data.get("sync_target")

@@ -133,3 +133,72 @@ def test_old_intake_must_rebuild_from_current_unlabelled_conflicts(monkeypatch):
     assert hint()['dirty'] == [[22,'b'*40]]
     mirror['captured'] -= 901
     assert hint() is None
+
+
+def test_recheck_after_refresh_uses_only_active_ticket_and_verified_heads(hub, monkeypatch):
+    from promptpilot import pool_worker, pipeline_insights as pi
+
+    server, _, req = hub
+    server.routing[REPO] = dict(order={}, max_parallel=2, adaptive=True)
+    now = int(time.time())
+    mirror = snapshot(now)
+    mirror["rows"]["22"].update(labels=[], merge_state="DIRTY")
+    mirror["rows"]["24"] = dict(mirror["rows"]["22"], number=24, head="a"*40)
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    args = offer()
+    ticket = req(0,"claim", **args)["ticket"]
+    probes = []
+    def call(action, **kw):
+        probes.append(kw)
+        return req(0, action, **kw)
+
+    active = [dict(number=22,head="b"*40),dict(number=24,head="a"*40)]
+    policy = dict(max_active=1,active_fields=["review_backlog"],candidate_field="fix_candidates",
+                  allow_below_limit=[dict(key="priority",values=[1])],restrict_to_matches=True)
+    client = SimpleNamespace(config=dict(repository=REPO,conflict_slots=2),call=call)
+    attempt = SimpleNamespace(stage="fix",attempt_id=args["attempt"],ticket=ticket,client=client,
+                              fix=True,excluded=[92],capacity_hint=None)
+    monkeypatch.setenv("PP_POOL_CONFIG","unit")
+    token = pool_worker.current.set(attempt)
+    try:
+        gate = pi._backpressure_gate(dict(backpressure=policy),dict(diagnostics=dict(
+            review_backlog=active,fix_candidates=[dict(number=75,priority=1),dict(number=82,priority=2)])),
+            queue_id="fix")
+        assert gate["action"] == "restrict_prompt"
+        assert attempt.allowed == {75} and set(attempt.excluded) == {82,92}
+        assert pool_capacity.allowance(attempt,"fix",policy,dict(review_backlog=active)) == 2
+    finally:
+        pool_worker.current.reset(token)
+    assert len(probes)==1
+    kw = probes[0]
+    assert not req(0,"beat",**dict(kw,attempt="another"))["capacity"]
+    assert not req(0,"beat",**dict(kw,intake_check=dict(kw["intake_check"],active=[22,22])))["capacity"]
+    mirror["changed"] = [22]
+    assert not req(0,"beat",**kw)["capacity"]
+    mirror.pop("changed")
+    mirror["rows"]["22"]["labels"] = ["hold"]
+    assert not req(0,"beat",**kw)["capacity"]
+    mirror["rows"]["22"]["labels"] = []
+    assert req(0,"bind",ticket=ticket,number=75,revision="f"*40)["ok"]
+    assert not req(0,"beat",**kw)["capacity"]
+
+
+@pytest.mark.parametrize("case",["timeout","old","different","stale"])
+def test_late_check_fails_closed_without_repeating(case):
+    now = int(time.time())
+    calls = []
+    def call(action, **kw):
+        calls.append(action)
+        if case=="timeout":
+            raise TimeoutError
+        if case=="old":
+            return {"ok":True}
+        return {"ok":True,"capacity":dict(at=now if case=="different" else now-930,repo=REPO,
+                                           dirty=[[3,("a" if case=="different" else "b")*40]])}
+    client = SimpleNamespace(config=dict(repository=REPO,conflict_slots=1),call=call)
+    attempt = SimpleNamespace(stage="fix",attempt_id="5@now",ticket="test",client=client)
+    policy = dict(active_fields=["review_backlog"],allow_below_limit=[1],max_active=1)
+    for _ in range(2):
+        assert pool_capacity.allowance(attempt,"fix",policy,
+                    dict(review_backlog=[dict(number=3,head="b"*40)])) == 0
+    assert calls == ["beat"]

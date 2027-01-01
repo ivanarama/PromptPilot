@@ -914,6 +914,9 @@ def test_integration_only_signed_provider(config, monkeypatch):
     assert envelope["source_review_command"] == [
         sys.executable, "-m", "promptpilot.fix_reads", "source-review", "42", "--head", HEAD, "--inspect-current"]
     assert "current-review-recovery-only" in route["prompt"]
+    assert "changelog-placeholder" in route["prompt"]
+    assert "без -resolve" in route["prompt"]
+    assert "единственного конфликта CHANGELOG.md" in route["prompt"]
     assert "gate-fallback" in route["gate_command"]
     preflight["handoff"]["lease"] = "invalid"
     assert pipeline_insights.execution_route(SimpleNamespace(), "/the-skill")["action"] == "block"
