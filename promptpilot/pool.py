@@ -526,6 +526,12 @@ class Coordinator:
                 and run["phase"] in ("selecting", "running")
             ):
                 return {"ok": False, "reason": "quarantine"}
+            if action == "beat" and "intake_check" in data:
+                capacity = pool_routing.confirm_capacity(db, run, data, self.routing.get(run["repo"]),
+                                                          pool_meter.cache(now, run["repo"]), now, STALE)
+                # This is a read-only probe. Do not renew an expired ticket,
+                # rebind, or change the exclusion list issued at claim time.
+                return {"ok": True, "capacity": capacity}
             if action == "beat" and "sync_target" in data:
                 pinned = pool_routing.pin_sync(db, run, data, self.routing.get(run["repo"]),
                                                pool_meter.cache(now, run["repo"]), now, STALE)
