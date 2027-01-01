@@ -1,4 +1,4 @@
-"""Owner-side repair for one internal content REVIEW blocked only by CHANGELOG.
+"""Owner-side repair for verified internal content REVIEW with additive metadata conflicts.
 
 No checkout, fork execution, force push, merge, label or review operations.
 """
@@ -103,7 +103,14 @@ def dispatch(items, main, *, repo, receipts, read, health, idle, log, apply=Fals
         if receipt.exists() or not preview.is_file():
             continue
         entry = json.loads(preview.read_bytes())
-        if entry.get("files") == [FILE] and entry.get("preview"):
+        files = entry.get("files")
+        # A legacy text preview exists only for CHANGELOG. The equivalent
+        # machine preview must match all three identifiers and only known files.
+        extended = (isinstance(files, list) and files and files != [FILE]
+                    and all(x in (FILE, "docs/features.md", "internal/i18n/locales/en.json") for x in files)
+                    and len(set(files)) == len(files) and entry.get("pr") == n
+                    and entry.get("base") == main and entry.get("head") == h)
+        if extended or (files == [FILE] and entry.get("preview")):
             shortlisted.add((n, h))
     if not shortlisted:
         return
@@ -131,6 +138,111 @@ def dispatch(items, main, *, repo, receipts, read, health, idle, log, apply=Fals
         return
 
 
+def translations(raw):
+    def distinct(pairs):
+        out = dict(pairs)
+        require(len(out) == len(pairs), "duplicate translation key")
+        return out
+    data = json.loads(raw, object_pairs_hook=distinct)
+    require(isinstance(data, dict) and all(type(k) is type(v) is str and k and v for k,v in data.items()),
+            "non-string locale")
+    return data
+
+
+def relocate_metadata(path, base, source, main):
+    """Only relocate a complete independent insertion, never blend two edits."""
+    for raw in (base, source, main):
+        require(0 < len(raw) <= 2_000_000 and raw.endswith(b"\n") and b"\r" not in raw
+                and b"\0" not in raw and not MARKERS.search(raw.decode("utf8")), "invalid metadata")
+    b, s, m = [v.splitlines(keepends=True) for v in (base, source, main)]
+    k = next((i for i, (x, y) in enumerate(zip(b, s)) if x != y), len(b))
+    size = len(s) - len(b)
+    require(0 < k < len(b)-1 and 0 < size <= 120 and s[k+size:] == b[k:], "not one insertion")
+    added = s[k:k+size]
+    require(m[:k] == b[:k] and len(m) > len(b) and m[len(m)-len(b)+k:] == b[k:],
+            "main changed outside insertion")
+    peer = m[k:len(m)-len(b)+k]
+    if path == "internal/i18n/locales/en.json":
+        before, left, right = map(translations, (base,source,main))
+        require(not (set(left)-set(before)) & (set(right)-set(before)), "same locale key")
+        require(all(line.rstrip().endswith(b",") and len(translations(b"{"+line.rstrip()[:-1]+b"}")) == 1
+                    for line in added + peer), "not simple translation lines")
+        position = k+1
+    else:
+        require(path == "docs/features.md", "unsupported document")
+        def heading(line):
+            return line.startswith(b"## ") and len(line.strip()) > 3
+        require(heading(b[k]) and b[k-1] == b"\n" and not any(
+                x in b"".join(b[:k]+added+peer) for x in (b"\x60\x60\x60", b"~~~", b"<!--")), "ambiguous section")
+        for group in (added,peer):
+            require(heading(group[0]) and group[-1] == b"\n" and not any(
+                ln.startswith(b"# ") for ln in group), "partial section")
+        headings=[line.decode("utf8").strip().casefold() for line in added+peer+b if heading(line)]
+        require(len(headings)==len(set(headings)), "duplicate heading")
+        position = next((i for i in range(k+1,len(b)) if heading(b[i]) and b[i-1]==b"\n"),None)
+        require(position, "missing common section")
+        require(not any(x in b"".join(b[k:position]) for x in
+                        (b"\x60\x60\x60", b"~~~", b"<!--")), "ambiguous common section")
+    revised = b"".join(b[:position]+added+b[position:])
+    expected = b"".join(b[:k]+peer+b[k:position]+added+b[position:])
+    if path.endswith(".json"):
+        require(translations(revised) == left and translations(expected) == {**left, **right},
+                "locale union differs")
+    return revised, expected
+
+
+def metadata_tree(repo, source, main, base, conflict_tree, paths):
+    def read(*args, **kw):
+        return git(repo, *args, **kw)[1]
+
+    def blob(tree, name):
+        entry = read("ls-tree", "-z", tree, "--", name)
+        require(entry.startswith(b"100644 blob ") and entry.endswith(b"\t"+name.encode()+b"\0"),
+                "unsupported file mode")
+        return object_id(entry.split(b"\t")[0][12:])
+
+    def replace(tree, name, oid):
+        directory, _, rest = name.partition("/")
+        entries = read("ls-tree", "-z", tree).split(b"\0")
+        matches = [i for i,e in enumerate(entries) if e.endswith(b"\t"+directory.encode())]
+        require(len(matches)==1, "missing tree entry")
+        i = matches[0]
+        prefix = b"040000 tree " if rest else b"100644 blob "
+        require(entries[i].startswith(prefix), "unexpected mode")
+        if rest:
+            oid = replace(object_id(entries[i][12:].split(b"\t")[0]),rest,oid)
+        entries[i] = prefix+oid.encode()+b"\t"+directory.encode()
+        return object_id(read("mktree","-z",data=b"\0".join(entries)))
+
+    trial_tree, expected_tree = source, conflict_tree
+    updates = {}
+    for raw in paths:
+        name = raw.decode("ascii")
+        stages = [blob(t,name) for t in (base,source,main)]
+        docs = [read("cat-file","blob",oid) for oid in stages]
+        if name == FILE:
+            require(all(len(v)<=2_000_000 for v in docs), "large changelog")
+            revised, expected, union = relocate(*docs)
+            checker = proof._bounded_checker({},repo,main)
+            proof._check_document({},repo,stages,object_id(read("hash-object","-w","--stdin",data=union)),
+                                  checker,("entries",))
+        else:
+            revised, expected = relocate_metadata(name,*docs)
+        left, merged = [object_id(read("hash-object","-w","--stdin",data=v)) for v in (revised,expected)]
+        if name == FILE:
+            proof._check_document({},repo,[stages[0],left,stages[2]],merged,checker,("entries",))
+        updates[name]=revised
+        trial_tree=replace(trial_tree,name,left)
+        expected_tree=replace(expected_tree,name,merged)
+    trial=object_id(read("-c","user.name=PromptPilot","-c","user.email=pilot@localhost",
+                         "commit-tree",trial_tree,"-p",source,"-m","local metadata verification"))
+    require(set(read("diff","--name-only","-z",source,trial).rstrip(b"\0").split(b"\0"))==set(paths),
+            "unexpected file changes")
+    for a,b in ((trial,main),(main,trial)):
+        require(object_id(read("merge-tree","--write-tree",a,b))==expected_tree,"unexpected merge")
+    return trial_tree,updates
+
+
 def prepare(repo, source, main):
     require(OID.fullmatch(source) and OID.fullmatch(main) and source != main, "invalid parents")
 
@@ -149,6 +261,13 @@ def prepare(repo, source, main):
     base = object_id(read("merge-base", "--all", source, main))
     status, raw = git(repo, "merge-tree", "--write-tree", "--name-only", "-z", source, main, codes=(0, 1))
     tree, *paths = raw.split(b"\0\0", 1)[0].split(b"\0")
+    if (status == 1 and paths and paths != [b"CHANGELOG.md"]
+            and len(paths)==len(set(paths)) and set(paths) <= {
+                b"CHANGELOG.md",b"docs/features.md",b"internal/i18n/locales/en.json"}):
+        try:
+            return metadata_tree(repo,source,main,base,object_id(tree),paths)
+        except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise Stop("invalid metadata") from exc
     require(status == 1 and paths == [b"CHANGELOG.md"], "not a sole changelog conflict")
     conflicted, conflict_entry, _ = listing(object_id(tree))
     entries, original, _ = listing(source)
@@ -223,13 +342,17 @@ def candidates(health):
 def publish(pr, tree, revised, directory):
     """GitHub performs the compare-and-set. Never retry an ambiguous mutation."""
     receipt = directory / ("review-changelog-%d-%s.json" % (pr["number"], pr["headRefOid"]))
+    updates = revised if isinstance(revised,dict) else {FILE:revised}
+    require(updates and set(updates) <= {FILE,"docs/features.md","internal/i18n/locales/en.json"},
+            "unexpected path")
     payload = {
         "branch": {"repositoryNameWithOwner": REPO, "branchName": pr["headRefName"]},
         "expectedHeadOid": pr["headRefOid"],
-        "fileChanges": {"additions": [{"path": FILE, "contents": base64.b64encode(revised).decode()}]},
+        "fileChanges": {"additions": [{"path": name, "contents": base64.b64encode(value).decode()}
+                                       for name,value in sorted(updates.items())]},
         "message": {
-            "headline": f"docs(changelog): развести записи #{pr['number']} и main в разделе «Не выпущено»",
-            "body": "Сохранён полный текст записи. Требуются новое REVIEW и CI.\n\nGenerated-with: Codex",
+            "headline": f"chore: устранить конфликт добавлений в #{pr['number']} с main",
+            "body": "Сохранён текст добавлений. Требуются новое REVIEW и CI.\n\nGenerated-with: Codex",
         },
     }
     query = """mutation($input: CreateCommitOnBranchInput!) {

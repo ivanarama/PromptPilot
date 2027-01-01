@@ -396,3 +396,23 @@ def test_new_stop_rejects_decisions_and_unrecognized_reports(stopped,report):
     assert not row['legacy_stop']
     assert not call('cancel_unpublished',dict(row,legacy_stop=True))
     assert call('read')[0]['job_state']=='quarantine'
+
+
+@pytest.mark.parametrize("ready, expected", [(0,[1,3,4]), (1,[1,3,4]), (2,[1]), (5,[])])
+def test_refill_reserve_preserves_verified_issues(monkeypatch,ready,expected):
+    policy = dict(discover_ui=True,target=5)
+    rows = {10+i:dict(phase="open",valid=500) for i in range(ready)}
+    items = [dict(number=i,state="open",assignees=[],labels=[dict(name="bug"),dict(name="ready-fix")],
+                  updated_at="now") for i in range(1,9)]
+    monkeypatch.setattr(board,"api",lambda path:items)
+    monkeypatch.setattr(board,"gh",lambda path:dict(private=False,full_name=board.REPO))
+    monkeypatch.setattr(board,"triaged_ui",lambda issue:issue["number"]!=2)
+    monkeypatch.setattr(board,"eligible",lambda n:dict(number=n,stamp="now"))
+    sent = []
+    def call(action,data):
+        assert action=="list" and data["auto_target"]==5
+        sent.append(data["number"])
+        return True
+    assert board.discover_ui(call,rows,policy,set(),{},100)=={str(i):"now" for i in expected}
+    assert sent==expected
+    assert not board.discover_ui(call,rows,{},set(),{},100)

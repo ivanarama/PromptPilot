@@ -162,12 +162,39 @@ def utilization(runs, now, stale):
     return result
 
 
+def performance(runs, events, now, ready):
+    """Completed attempts in the rolling day, excluding partial older observations."""
+    from statistics import median
+    nodes = {}
+    stages = {}
+    for r in runs:
+        if not r['finished'] or not now-86400 < r['finished'] <= now:
+            continue
+        result = r['result'] or ''
+        outcome = ('done' if result == 'ГОТОВО' and r['status'] == 'completed' else
+                   'deferred' if result.startswith('Ограничение приёма задач') else
+                   'empty' if result == 'ПУСТО' else 'other')
+        for bucket, key in ((nodes, r["node"]), (stages, r["stage"])):
+            counter = bucket.setdefault(key, Counter())
+            counter['attempts'] += 1
+            counter[outcome] += 1
+            if outcome in ('empty','deferred'):
+                counter['wait_seconds'] += max(0,r['finished']-max(now-86400,r['started']))
+    stamps = sorted({ts for ts, _ in events if now-7*86400 <= ts <= now}, reverse=True)[:15]
+    interval = eta = None
+    if len(stamps) >= 3:
+        interval = round(median(a-b for a, b in zip(stamps,stamps[1:])))
+        if ready and stamps[0]+interval > now:
+            eta = stamps[0]+interval
+    return dict(nodes=nodes, stages=stages, interval=interval, eta=eta, samples=len(stamps))
+
+
 def report(db, now, mirror, stale, team_path=None):
     results = []
     for repo, in db.execute("SELECT DISTINCT repo FROM queue"):
         source = mirror if mirror and mirror["repo"] == repo else None
         history = (source or {}).get("merged_main")
-        runs = list(db.execute("""SELECT node,started,finished,seen,status,result,phase FROM runs
+        runs = list(db.execute("""SELECT node,stage,started,finished,seen,status,result,phase FROM runs
             WHERE repo=? AND (finished>? OR finished IS NULL) ORDER BY started""", (repo, now-86400)))
         counts = Counter()
         windows = {}
@@ -212,6 +239,7 @@ def report(db, now, mirror, stale, team_path=None):
         results.append(dict(repo=repo, delivery=outcome, gates=bottlenecks(source) if fresh else None, idle=windows, counts=dict(counts),
                             external=external(team_path,repo,now), sync=sync, stalled=stalled,
                             participation=participation(team_path,repo,now), utilization=utilization(runs,now,stale),
+                            performance=performance(runs, events, now, candidates(source, now)),
                             merged=sum(at > now-86400 for at, _ in events) if complete else None,
                             latest=events[0] if events and events[0][0] >= history["cutoff"] else None,
                             ready=[n for n, _ in candidates(source, now)],

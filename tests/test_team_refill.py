@@ -118,6 +118,10 @@ def test_empty_integrating_catalog_only_offers_current_public_advisories(tmp_pat
         for bad in (dict(generation=5),dict(captured=now-901),dict(failure='timeout')):
             assert not mod.coordinator_reviews(db,github,src,dict(mirror,**bad))
         assert not calls
+        # A regular target already held by an internal worker must not
+        # prevent filling the advisory reserve from this exact snapshot.
+        with sqlite3.connect(src) as p:
+            p.execute("update catalog set entries=?", (json.dumps({"review":[9]}),))
         assert mod.coordinator_reviews(db,github,src,mirror)==[1]
         assert db.execute("select stage,number,state from jobs").fetchall()==[('review',1,'queued')]
         with sqlite3.connect(src) as p:

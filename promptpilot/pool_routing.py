@@ -48,9 +48,83 @@ def load(path, stages):
     return policies
 
 
+def capacity_hint(db, node, stage, mirror, now, requested, peers):
+    # Only the local gate interprets a hint. No relaxation on stale/partial data,
+    # recovery, or when another FIX/PLAN could consume the same spare slot.
+    if (type(requested) is not int or not 1 <= requested <= 2 or stage not in ("plan", "fix")
+            or not fresh(mirror, now) or mirror.get("changed") or mirror.get("repo") != node["repo"]
+            or any(p["stage"] in ("plan", "fix") for p in peers)):
+        return None
+    report = snapshot(db, node["name"], now)
+    block = report.get("stages", {}).get(stage)
+    review = report.get("stages", {}).get("review", {})
+    ids = {v[0] for v in review.get("items", [])}
+    if (not block or not block["limit"] or block["flags"]
+            or limit(block, mirror, now) != block["limit"]):
+        return None
+    dirty = conflicts(mirror, now)
+    if now-report["captured"] >= 900:
+        # A worker may spend a full refresh interval waiting for its turn.
+        # Keep only its configured cap. Rebuild candidates from the fresh App
+        # mirror, never from the old activity count, items or another node.
+        # The worker independently requires a complete non-stale local scan
+        # and an exact (number, HEAD) match before increasing its threshold.
+        ids = {n for n in dirty if (row := target(mirror, node["repo"], n, now))
+               and row.get("labels") == [] and not row.get("review")}
+        active = None
+    else:
+        active = block["active"]
+        if len(ids) != active or active < block["limit"] or active >= block["limit"] + requested:
+            return None
+    pairs = []
+    for n in sorted(ids & dirty):
+        row = target(mirror, node["repo"], n, now)
+        if row and re.fullmatch("[a-f0-9]{40}", row.get("head") or ""):
+            pairs.append([n, row["head"]])
+    if not pairs or (active is not None and active >= block["limit"] + min(requested, len(pairs))):
+        return None
+    return dict(repo=node["repo"], at=mirror["captured"], dirty=pairs[:requested])
+
+
+def pin_sync(db, run, data, rule, mirror, now, stale):
+    """Narrow a running exclusive MERGE to its one signed base update. Never rebind."""
+    pair = data.get("sync_target")
+    if (not rule or not rule["adaptive"] or rule["max_parallel"] < 2 or run["stage"] != "merge"
+            or run["phase"] != "running" or run["exact"] or run["number"] is not None
+            or run["seen"] < now-stale or data.get("attempt") != run["attempt"]
+            or not isinstance(pair, list) or len(pair) != 2 or type(pair[0]) is not int or pair[0] <= 0
+            or not isinstance(pair[1], str) or not re.fullmatch("[a-f0-9]{40}", pair[1])):
+        return False
+    n, sha = pair
+    repo = run["repo"]
+    row = target(mirror, repo, n, now)
+    if (not row or mirror.get("changed") or not row.get("pr") or row.get("draft") is not False
+            or row.get("head") != sha or row.get("ci") != "SUCCESS" or row.get("merge_state") != "BEHIND"
+            or set(row.get("labels", ())) - {"queue:p0", "queue:p1", "queue:p2", "queue:auto:p0",
+                    "queue:auto:p1", "queue:auto:p2"} != {"ship", "reviewed"}
+            or db.execute("SELECT 1 FROM runs WHERE repo=? AND id<>? AND finished IS NULL",
+                          (repo, run["id"])).fetchone()
+            or db.execute("SELECT 1 FROM fix_recovery WHERE repo=?", (repo,)).fetchone()):
+        return False
+    db.execute("UPDATE runs SET exact=1,number=?,revision=? WHERE id=?", (n, sha, run["id"]))
+    return True
+
+
+def retry_worker(db, repo, stage, order, now):
+    if stage != "merge" or len(order) < 2:
+        return order
+    last = db.execute("""SELECT node,finished,result,status FROM runs WHERE repo=? AND stage='merge'
+        AND finished IS NOT NULL AND (status='failed' OR result IN ('ГОТОВО','НЕ СМОГ'))
+        ORDER BY id DESC LIMIT 1""", (repo,)).fetchone()
+    if (last and last[0] in order and 0 <= now-last[1] < 3600
+            and (last[2] == "НЕ СМОГ" or last[3] == "failed")):
+        return [n for n in order if n != last[0]] + [last[0]]
+    return order
+
+
 def handoff(db, repo, stage, name, rule, now, ttl, in_hours):
     """Prefer idle nodes for one heartbeat window. Never extend a failed handoff."""
-    order = rule["order"].get(stage, [])
+    order = retry_worker(db, repo, stage, rule["order"].get(stage, []), now)
     if stage == "review" and len(order) >= 2:
         # Only a finished, bound REVIEW can affect the next election. For a
         # normal review, require the worker's explicit execution timeout.
@@ -200,7 +274,7 @@ def repeated_issue(db, node, attempts, mirror, now):
     return last["id"]
 
 
-def intake_key(mirror, repo, now, excluded):
+def intake_key(mirror, repo, now, excluded, relief=False):
     if not fresh(mirror, now) or mirror.get("repo") != repo or mirror.get("changed"):
         return None
     # CI events on unrelated PRs cannot create room under a work-in-progress cap.
@@ -209,10 +283,10 @@ def intake_key(mirror, repo, now, excluded):
         labels = sorted(item.get("labels", []))
         if item.get("pr"):
             data.append((key, labels, item.get("draft"), item.get("review"),
-                         item.get("head") if "changes-requested" in labels else None))
+                         item.get("head") if "changes-requested" in labels or item.get("merge_state") == "DIRTY" else None))
         elif set(labels) & {"approved", "ready-fix", "queue:p0", "ready-plan"}:
             data.append((key, labels, item.get("updated")))
-    return hashlib.sha256(json.dumps([sorted(data), sorted(excluded)]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([sorted(data), sorted(excluded), bool(relief)]).encode()).hexdigest()
 
 
 def waiting_review(db, repo, now, ttl):
@@ -296,7 +370,7 @@ def _prefer_green_review(block, mirror, excluded):
     return {number for number, priority in behind.items() if priority in clean}
 
 
-def select(db, node, stage, now, peers, excluded, mirror, adaptive, requested):
+def select(db, node, stage, now, peers, excluded, mirror, adaptive, requested, *, relief=False):
     """Use the node's own pass masks. Bit 1 is current, bit 2 is at the WIP cap."""
     repo = node["repo"]
     denied = set()
@@ -340,23 +414,23 @@ def select(db, node, stage, now, peers, excluded, mirror, adaptive, requested):
                       and "changes-requested" in mirror["rows"].get(str(n), {}).get("labels", [])]
             if rework and (not last or last["number"] or now-last["finished"] >= 1200):
                 denied.update(-n for n, p, _, _ in block["items"] if n < 0 and p >= min(rework))
-        if full and stage == "fix":
+        if full and not relief and stage == "fix":
             denied.update(-n for n, _, flags, _ in block["items"] if n < 0 and not flags & mask)
         if full and adaptive and not requested and not eligible - excluded:
-            key = intake_key(mirror, repo, now, excluded)
+            key = intake_key(mirror, repo, now, excluded, relief)
             if key and db.execute("""SELECT 1 FROM intake_signature s JOIN runs r ON r.id=s.run
                     WHERE s.repo=? AND s.node=? AND s.stage=? AND s.signature=?
                     AND r.finished BETWEEN ? AND ? AND r.number IS NULL
-                    AND r.result LIKE 'Ограничение приёма задач%'
+                    AND (r.result LIKE 'Ограничение приёма задач%' OR r.result='ПУСТО')
                     AND NOT EXISTS(SELECT 1 FROM runs newer WHERE newer.repo=s.repo
-                                   AND newer.stage=s.stage AND newer.id>s.run)""",
+                                   AND newer.stage=s.stage AND newer.id>s.run AND (newer.number IS NOT NULL OR newer.result='ГОТОВО'))""",
                     (repo, node["name"], stage, key, now-1800, now)).fetchone():
                 return "intake at capacity", denied
         # A changed input, an explicit wake, or expiry always gets a fresh scan.
-        if (not requested and block["items"] and not eligible - excluded
+        if (not relief and not requested and block["items"] and not eligible - excluded
                 and mirror["last_event"] <= report["captured"] and now-report["captured"] < 900):
             return "intake at capacity" if full else "no eligible targets", denied
-    if (not requested and last and not last["number"] and now-last["finished"] < 1200
+    if (not relief and not requested and last and not last["number"] and now-last["finished"] < 1200
             and mirror["last_event"] <= last["finished"] and report.get("captured", 0) <= last["finished"]
             and (result == "ПУСТО" or result.startswith("Ограничение приёма задач"))
             and (stage != "fix" or (block and not any(

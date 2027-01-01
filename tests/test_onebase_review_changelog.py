@@ -151,7 +151,7 @@ def test_publication_requires_fresh_head_and_exact_write(tmp_path,monkeypatch,ca
         assert not writes
 
 
-@pytest.mark.parametrize("mode", ["ok","stale","pending","protected","missing","unavailable","partial","other"])
+@pytest.mark.parametrize("mode", ["ok","stale","pending","protected","missing","unavailable","partial","other","metadata","wrong_base"])
 def test_one_live_dispatch_from_preview_only(tmp_path,monkeypatch,mode):
     pr=request()
     pr["labels"]["pageInfo"]=dict(hasNextPage=mode=="partial")
@@ -166,6 +166,9 @@ def test_one_live_dispatch_from_preview_only(tmp_path,monkeypatch,mode):
     if mode!="missing":
         (tmp_path/f"41-{B}-{A}.json").write_text(json.dumps(
             dict(files=[c.FILE] if mode!="other" else ["other.md"],preview="preview.diff")))
+    if mode in ("metadata","wrong_base"):
+        (tmp_path/f"41-{B}-{A}.json").write_text(json.dumps(dict(pr=41,head=A,
+            base=C if mode=="wrong_base" else B,files=["docs/features.md"],preview=None)))
     h=snapshot()
     if mode=="unavailable":
         h["content_review_candidates"]=[]
@@ -176,6 +179,6 @@ def test_one_live_dispatch_from_preview_only(tmp_path,monkeypatch,mode):
     monkeypatch.setattr(c,"repair",checked)
     c.dispatch([pr,pr],B,repo=tmp_path,receipts=tmp_path,read=lambda _:pr,health=lambda:h,
                idle=lambda _:True,log=lambda **kw:log.append(kw),apply=True)
-    assert writes==([(41,A)] if mode=="ok" else [])
+    assert writes==([(41,A)] if mode in ("ok","metadata") else [])
     if mode=="stale":
         assert log==[dict(changelog_wait=41,reason="stale preview")]
