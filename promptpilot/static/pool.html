@@ -384,12 +384,30 @@ function showFlow(s){
     '<div><small>Открытых PR через неделю</small><strong>'+(week?'≈ '+Math.max(0,d.pr_open+trend):'—')+'</strong>'+(week?'Сейчас '+d.pr_open+' · при балансе '+delta(d.week_in,d.week_out)+' за 7 дней':'Недостаточно данных')+'</div>'+
     '<div><small>Оценка за слияние · сутки</small><strong>'+(cost==null?'—':cost.toLocaleString('ru-RU',{style:'currency',currency:'USD',maximumFractionDigits:4}))+'</strong>'+
     (!samples.length?'Нет данных о токенах':!d.merged?'Нет данных о слияниях':cost==null?'Задайте ставки выше':'Узлов с данными '+samples.length+' из '+machines.length)+'</div></div>'
+  const perf=x.performance||{}
+  const perNode=n=>{
+    const m=perf.nodes?.[n.name], t=s.now-n.seen<180?n.fleet?.tokens_day:null
+    if(!m)return ''
+    const cost=t?.[0]&&m.done?'<br>'+fmt(t[1]/m.done)+' токенов на «Готово», включая кэш':''
+    return '<br>«Готово» '+fmt(m.done||0)+' из '+fmt(m.attempts)+' запусков'+
+      '<br>Пустых '+fmt(m.empty||0)+' · отложено по лимиту '+fmt(m.deferred||0)+cost
+  }
+  const stageStats=Object.entries(perf.stages||{}).sort().map(([key,v])=>
+    '<tr><td>'+esc(key.toUpperCase())+'</td><td>'+fmt(v.attempts)+'</td><td>'+fmt(v.done||0)+
+    '</td><td>'+fmt(v.empty||0)+'</td><td>'+fmt(v.deferred||0)+'</td><td>'+fmt(v.other||0)+
+    '</td><td>'+fmt((v.wait_seconds||0)/60)+'</td></tr>').join('')
+  const forecast=perf.eta>s.now?'Ориентир следующего слияния — '+new Date(perf.eta*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}):
+    x.ready?.length?'Пока нет надёжного прогноза':'Нет PR, готовых к слиянию без обновления'
+  const pipelineStats=stageStats?'<div class="efficiency"><b>'+forecast+'</b>'+
+    (perf.interval?' · медиана интервалов '+fmt(perf.interval/60)+' мин по последним '+fmt(perf.samples)+' слияниям':'')+
+    '<div style="overflow-x:auto"><table><thead><tr><th>Этап</th><th>Запуски</th><th>Готово</th><th>Пусто</th><th>Лимит очереди</th><th>Прочие</th><th>Пусто и лимит, мин</th></tr></thead><tbody>'+stageStats+
+    '</tbody></table></div><small>За 24 часа. «Готово» означает завершённый этап. Время показано суммарно по всем устройствам. Прогноз зависит от CI.</small></div>':''
   const pct=seconds=>Math.min(100,Math.round(seconds/864))
   const load='<div class="load">'+machines.map(n=>{
     const u=x.utilization?.[n.name]||{busy:0,done:0,intake:0}
     return '<div><b>'+esc(n.name)+'</b><small>'+esc(activity(s,n,s.now-n.seen<=s.stale))+'</small>'+
       '<div class="meter"><span style="width:'+pct(u.busy)+'%"><span style="width:'+(u.busy?Math.min(100,100*u.done/u.busy):0)+'%"></span></span></div>'+
-      '<small>Занят '+pct(u.busy)+'% суток · «Готово» '+pct(u.done)+'% суток<br>Лимит приёма · '+fmt(u.intake/60)+' мин</small></div>'
+      '<small>Занят '+pct(u.busy)+'% суток · «Готово» '+pct(u.done)+'% суток<br>Лимит приёма · '+fmt(u.intake/60)+' мин'+perNode(n)+'</small></div>'
   }).join('')+'</div>'
   const acceptance=quality?'<div>Отчёты участников за 7 дней · принято '+accepted+' из '+judged+' с решением'+
     (judged?' ('+Math.round(100*accepted/judged)+'%)':'')+' · без решения '+(quality.submitted||0)+'</div>':''
@@ -437,7 +455,7 @@ function showFlow(s){
    '<div><small>Все узлы свободны</small><strong>'+x.idle['24']+'%</strong>За 6 часов · '+x.idle['6']+'%</div>'+
    '<div><small>Отложено из-за GitHub API</small><strong>'+(c.budget||0)+'</strong>Из '+(c.total||0)+' завершённых запусков</div>'+
    '<div><small>Причины остановок</small>Пусто · '+(c.empty||0)+'<br>Ошибка · '+(c.failed||0)+'<br>Нет снимка · '+(c.snapshot||0)+'</div></div>'+
-     notice+pace+load+results+split+consumption+acceptance+dispatch+waitingFor+
+     notice+pace+load+pipelineStats+results+split+consumption+acceptance+dispatch+waitingFor+
    (g?'<div>Ждут ship · '+(g.waiting||0)+' (из них CLEAN с зелёным CI · '+(g.clean||0)+') · ship со стоп-метками · '+(g.blocked||0)+'</div>':'')+
    '<div>Кандидаты MERGE по данным GitHub · '+(waiting||'—')+' &nbsp; Нужен человек · '+(c.human||0)+' запусков</div>'+
    (blocked.length?'<div>Временная пауза FIX · '+blocked.map(i=>'#'+i.number+' до '+stamp(i.until)).join(', ')+'</div>':'')+'</article>'

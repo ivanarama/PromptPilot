@@ -69,7 +69,7 @@ _GITHUB_BUDGET_ROUTES = (
 _GITHUB_SCAN_LEASE_SCOPE = "github-default"
 _GITHUB_SCAN_LEASE_RENEW_RETRY_DELAYS = (0.05, 0.15)
 _GITHUB_SCAN_LEASE_RENEW_RETRY_WINDOW_SECONDS = 1.0
-_GITHUB_SCAN_LEASE_RENEW_LOCK_TIMEOUT_SECONDS = 1.0
+_GITHUB_SCAN_LEASE_RENEW_LOCK_TIMEOUT_SECONDS = 10.0
 _scan_lease_context = threading.local()
 _execution_budget_context = threading.local()
 
@@ -417,8 +417,13 @@ class _GitHubScanLease:
         database is currently unavailable: after bounded retries the caller is
         stopped fail-closed, but a later successful heartbeat may recover.
         """
-        if not self._renew_lock.acquire(
-                timeout=_GITHUB_SCAN_LEASE_RENEW_LOCK_TIMEOUT_SECONDS):
+        # SQLite can wait up to ten seconds on a busy disk. If the heartbeat
+        # is already writing, give it time to finish, then prove our own token
+        # again. Never wait past the known expiry or more than one third of TTL.
+        wait = min(_GITHUB_SCAN_LEASE_RENEW_LOCK_TIMEOUT_SECONDS, self.ttl_seconds / 3)
+        if self.expires_at is not None:
+            wait = min(wait, max(0.0, self.expires_at - time.time()))
+        if not self._renew_lock.acquire(timeout=wait):
             error = TimeoutError(
                 "другая проверка SQLite lease не завершилась вовремя")
             self._mark_unavailable(error)
@@ -2735,6 +2740,9 @@ def _backpressure_gate(config: dict, data: dict, *, excluded_numbers=(), queue_i
     active = {item["number"] for field in fields for item in diagnostics[field]
               if isinstance(item, dict) and type(item.get("number")) is int
               and item.get("head")}
+    if queue_id in ("plan", "fix") and len(active) >= limit and os.environ.get("PP_POOL_CONFIG"):
+        from . import pool_capacity, pool_worker
+        limit += pool_capacity.allowance(pool_worker.current.get(), queue_id, policy, diagnostics)
     over_limit = len(active) >= limit
     rules = policy.get("allow_when_match", [])
     below = policy.get("allow_below_limit")
@@ -4958,6 +4966,10 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     if target_reservation is None:
                         from .merge_checkpoint import bind_election
                         bind_election(task, preflight["handoff"]["lease"])
+                        if (provider_route == "fallback_targeted" and validated_target_stage == "merge"
+                                and merge_wait_token and not merge_checkpoint_hint and os.environ.get("PP_POOL_CONFIG")):
+                            from . import pool_capacity, pool_worker
+                            pool_capacity.pin_sync(pool_worker.current.get(), target)
                 gate_command = [*command[:-2], "gate-fallback", stage,
                                 *_lease_argument(task, preflight["handoff"]["lease"], "gate")]
                 envelope = {"protocol": "promptpilot-fallback-target-v1",

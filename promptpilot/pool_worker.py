@@ -620,6 +620,8 @@ def acquire(task):
     if fix and (not Path(fix).is_absolute() or not Path(fix).is_file() or queue.get("execution")):
         return None, "invalid exact FIX configuration"
     params = {"stage": stage, "exact": bool(fix)}
+    if stage in ("fix", "plan") and client.config.get("conflict_slots"):
+        params["conflict_slots"] = client.config["conflict_slots"]
     review = stage == "review" and client.config.get("signed_review") is True and review_tool(queue)
     if review:
         params["signed_review"] = True
@@ -686,6 +688,7 @@ class Attempt:
         self.review = stage == "review" and reply.get("exact") is True
         self.paired_review = reply.get("paired_review") if self.review else None
         self.direct_merge = reply.get("direct_merge") if stage == "merge" and reply.get("exact") else None
+        self.capacity_hint = reply.get("capacity")
         self.excluded = reply["excluded"]
         self.allowed = None
         self.login = None

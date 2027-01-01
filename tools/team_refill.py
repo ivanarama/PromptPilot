@@ -116,8 +116,10 @@ def review_buffer(db, checked=None, *, coordinator=False, advisory=None):
         if not row or not now-21600 < row[0] <= now:
             return []
         catalog = json.loads(row[1])
-        candidates = catalog.get('review') or []
-        if coordinator and advisory and catalog.get('review') == [] and now-row[0] < 900:
+        candidates = list(catalog.get('review') or [])
+        supplemental = set()
+        if (coordinator and advisory and isinstance(catalog.get('review'), list)
+                and 0 <= now-row[0] < 900):
             # The integration lane can have no executable work even though
             # independent PRs are available for advisory, read-only reports.
             # Never use a different node's diagnostics or an earlier scan.
@@ -128,11 +130,17 @@ def review_buffer(db, checked=None, *, coordinator=False, advisory=None):
                 stages = json.loads(intake[0])['stages']
                 occupied.update(abs(item[0]) for stage in ('human','ship','merge')
                                 for item in stages.get(stage, {}).get('items', []))
-                candidates = [item[0] for item in stages.get('review', {}).get('items', [])
-                              if item[0] in advisory]
+                # Top up after exclusions and reservations. Never displace normal
+                # reviews or count duplicates toward the minimum.
+                extra = dict.fromkeys(item[0] for item in stages.get('review', {}).get('items', [])
+                                      if item[0] in advisory and item[0] not in candidates)
+                supplemental.update(extra)
+                candidates.extend(extra)
         result = []
         for n in candidates:
-            if type(n) is not int or not 0 < n < 10**9 or n in occupied:
+            if type(n) is int and n in supplemental and len(result) >= 3:
+                break
+            if type(n) is not int or not 0 < n < 10**9 or n in occupied or n in result:
                 continue
             if db.execute("""SELECT 1 FROM team_exclusions WHERE repo=? AND number=?
                 UNION ALL SELECT 1 FROM jobs WHERE repo=? AND number=? AND state!='cancelled'

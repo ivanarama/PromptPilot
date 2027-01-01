@@ -526,6 +526,11 @@ class Coordinator:
                 and run["phase"] in ("selecting", "running")
             ):
                 return {"ok": False, "reason": "quarantine"}
+            if action == "beat" and "sync_target" in data:
+                pinned = pool_routing.pin_sync(db, run, data, self.routing.get(run["repo"]),
+                                               pool_meter.cache(now, run["repo"]), now, STALE)
+                db.execute("UPDATE runs SET seen=? WHERE id=?", (now, rid))
+                return {"ok": True, "pinned": pinned}
             if action in ("merge-share", "merge-send", "merge-confirmed"):
                 require(run["stage"] == "merge" and run["phase"] == "running")
                 facts = data["facts"]
@@ -601,6 +606,10 @@ class Coordinator:
                 number, revision = data["number"], data["revision"]
                 require(type(number) is int and 0 < number < 2**63 and
                         re.fullmatch(r"[a-f0-9]{40}([a-f0-9]{24})?", revision))
+                if db.execute("""SELECT 1 FROM runs WHERE repo=? AND id<>? AND finished IS NULL
+                                  AND stage='merge' AND (number=? OR ?<>'fix')""",
+                              (run["repo"], rid, number, run["stage"])).fetchone():
+                    return {"ok": False}
                 denied = db.execute("SELECT numbers FROM dispatch_denied WHERE run=?", (rid,)).fetchone()
                 require(not denied or number not in json.loads(denied[0]))
                 require(not db.execute("SELECT 1 FROM fix_recovery WHERE repo=? AND number=? AND node<>?",
@@ -990,10 +999,15 @@ class Coordinator:
                     or (not check and data.get("paired_review") is not True)
                     or any(p["id"] != integration and p["stage"] != "fix" for p in peers)):
                 return {"wait": "repository busy"}
+        # With a single bound base update only a different, exact FIX can start.
+        sync_peer = any(r["stage"] == "merge" and r["exact"] and r["phase"] == "running" for r in peers)
+        if sync_peer and (stage != "fix" or not exact or recovery or not rule or not rule["adaptive"]
+                          or len(peers) != 1 or queue["due"] > now):
+            return {"wait": "repository busy"}
         # A scheduled FIX can race a queued MERGE even without a refill
         # notification. Preserve one parallel slot only for FIX work that
         # already started before the request. Never preempt a running task.
-        if stage in ("fix", "review", "plan", "triage", "tail") and not recovery and not reviewing:
+        if stage in ("fix", "review", "plan", "triage", "tail") and not recovery and not reviewing and not sync_peer:
             if rule and stage in ("fix", "review", "plan") and db.execute("""
                     SELECT 1 FROM queue q JOIN merge_observations o USING(repo)
                     WHERE q.repo=? AND q.stage='merge' AND q.enabled AND q.due<=?
@@ -1043,12 +1057,15 @@ class Coordinator:
             return {"wait": "cooldown"}
         mirror = pool_meter.cache(now, repo) if "filters" in data or rule else None
         denied = set()
+        capacity = None
         if rule and not recovery:
             reason = None
             if (exact or stage == "plan") and stage in ("review", "fix", "plan"):
                 requested = db.execute("SELECT 1 FROM requests WHERE repo=? AND stage=?", (repo, stage)).fetchone()
+                if rule["adaptive"]:
+                    capacity = pool_routing.capacity_hint(db, node, stage, mirror, now, data.get("conflict_slots"), peers)
                 reason, denied = pool_routing.select(db, node, stage, now, peers,
-                    {p["number"] for p in peers} | set(cooldowns), mirror, rule["adaptive"], requested)
+                    {p["number"] for p in peers} | set(cooldowns), mirror, rule["adaptive"], requested, relief=bool(capacity))
             reason = reason or self.prefer(db, node, stage, now)
             if reason:
                 return pool_routing.defer(db, repo, node["name"], stage, reason, now)
@@ -1160,7 +1177,7 @@ class Coordinator:
             db.execute("UPDATE runs SET number=?,revision=? WHERE id=?", (*direct,rid))
         if rule:
             if rule["adaptive"] and stage in ("fix", "plan") and not recovery:
-                key = pool_routing.intake_key(mirror, repo, now, set(cooldowns) | {p["number"] for p in peers})
+                key = pool_routing.intake_key(mirror, repo, now, set(cooldowns) | {p["number"] for p in peers}, bool(capacity))
                 if key:
                     db.execute("INSERT OR REPLACE INTO intake_signature VALUES(?,?,?,?,?)",
                                (repo, node["name"], stage, rid, key))
@@ -1195,6 +1212,8 @@ class Coordinator:
                 db.execute("INSERT OR REPLACE INTO idle_notice VALUES(?,?,?,?)",
                            (repo, stage, digest(json.dumps(sorted(items))), now))
         reply = {"ticket": token, "excluded": sorted(excluded), "exact": exact}
+        if capacity:
+            reply["capacity"] = capacity
         if paired:
             reply["paired_review"] = paired
         if direct:
