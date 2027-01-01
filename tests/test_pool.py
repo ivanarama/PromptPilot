@@ -1776,6 +1776,75 @@ def test_fix_resize_without_valid_reset_does_not_suppress_scan(hub):
     assert req(0, "check", **offer())["ok"]
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "expiry", "stale", "early", "disabled", "pr", "labelless", "manual", "hold",
+    "needs-decision", "plan-needed", "bad_date", "newer", "changed", "failure", "unbound",
+])
+def test_opt_in_wait_on_confirmed_human_issue(hub, monkeypatch, case):
+    from datetime import datetime, timezone
+    server, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    stamp = lambda at: datetime.fromtimestamp(at, timezone.utc).isoformat()
+    rule = dict(order={}, max_parallel=3, adaptive=True)
+    if case != "disabled":
+        rule["defer_human_issues"] = True
+    server.routing[REPO] = rule
+    row = dict(number=72, pr=case=="pr", labels=["approved"], comments=2, updated=stamp(now-90))
+    if case in ("manual", "hold", "needs-decision", "plan-needed"):
+        row["labels"].append(case)
+    if case == "labelless":
+        row["labels"] = []
+    if case == "bad_date":
+        row["updated"] = "2027-01-01"
+    if case == "newer":
+        row["updated"] = stamp(now)
+    if case == "expiry":
+        row["labels"] = ["ready-fix"]
+    mirror = dict(repo=REPO, mode="app", scanned=1, generation=2 if case=="stale" else 1,
+                  captured=now-int(case=="early"), rows={"72":row}, last_event=now,
+                  changed=[72] if case=="changed" else [])
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    ticket = req(0, "claim", **offer())["ticket"]
+    if case != "unbound":
+        req(0, "bind", ticket=ticket, number=72, revision="a"*40)
+    end = dict(ticket=ticket, status="completed", result="НЕ СМОГ" if case=="failure" else "НУЖЕН ЧЕЛОВЕК")
+    receipt = req(0, "finish", **end)
+    assert req(0, "finish", **end) == receipt
+    if case not in ("ok", "expiry"):
+        assert "fix_cooldown" not in receipt and not req(None, "status")["fix_cooldowns"]
+        return
+    wait = receipt["fix_cooldown"]
+    assert wait["number"] == 72 and wait["until"] == now+14400
+    mirror["generation"] = 2
+    other = req(1, "claim", **offer())
+    assert other["excluded"] == [72]
+    req(1, "bind", ticket=other["ticket"], number=73, revision="b"*40)
+    req(1, "finish", ticket=other["ticket"], status="completed", result="ГОТОВО")
+    assert req(None, "status")["fix_cooldowns"] == [wait]
+    if case == "expiry":
+        now += 14400
+    else:
+        now += 25
+        row["updated"] = stamp(now)
+        mirror.update(scanned=2, captured=now)
+    assert not req(None, "status")["fix_cooldowns"]
+    mirror["generation"] = 3
+    assert not req(None, "status")["fix_cooldowns"]
+
+
+def test_defer_human_issues_policy_is_explicit_and_boolean(tmp_path):
+    cfg = tmp_path/"dispatch-policy.json"
+    rule = dict(order={}, max_parallel=2, adaptive=True, defer_human_issues=True)
+    cfg.write_text(json.dumps({REPO:rule}))
+    assert pool.pool_routing.load(cfg, pool.STAGES)[REPO] == rule
+    for value in ("true", 1, None):
+        rule["defer_human_issues"] = value
+        cfg.write_text(json.dumps({REPO:rule}))
+        with pytest.raises(ValueError):
+            pool.pool_routing.load(cfg, pool.STAGES)
+
+
 @pytest.mark.parametrize("next_revision", ["a", "b"])
 def test_pool_fix_cooldown_follows_revision_across_nodes(hub, next_revision, monkeypatch):
     _, _, request = hub

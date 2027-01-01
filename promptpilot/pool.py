@@ -654,33 +654,45 @@ class Coordinator:
                     (now, repo, reserve))
             return taken
 
-    @staticmethod
-    def fix_cooldowns(db, now):
-        """Two consecutive terminal blockers on a bound target, across all nodes."""
+    def fix_cooldowns(self, db, now):
+        """Defer repeated blockers, or a confirmed human stop on an opted-in issue."""
         rows = db.execute("""
             WITH recent AS (
-                SELECT repo,number,revision,finished,result,id,
+                SELECT repo,number,revision,started,finished,result,id,
                        row_number() OVER (PARTITION BY repo,number ORDER BY id DESC) AS seq
                 FROM runs WHERE stage='fix' AND exact=1 AND number IS NOT NULL
                   AND finished>? AND phase='done' AND status='completed'
             )
-            SELECT a.repo,a.number,a.finished+14400 AS until,a.id AS run_id,a.revision,e.ci
-            FROM recent a JOIN recent b USING(repo,number)
-            LEFT JOIN fix_evidence e ON e.run=a.id
-            WHERE a.seq=1 AND b.seq=2 AND a.finished+14400>?
+            SELECT a.repo,a.number,a.finished+14400 AS until,a.id AS run_id,a.revision,e.ci,
+                   a.started,b.id,w.run
+            FROM recent a
+            LEFT JOIN recent b ON b.repo=a.repo AND b.number=a.number AND b.seq=2
+              AND b.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
               AND (a.revision=b.revision OR EXISTS
                    (SELECT 1 FROM fix_repeat t WHERE t.run=a.id AND t.previous=b.id))
+            LEFT JOIN fix_evidence e ON e.run=a.id
+            LEFT JOIN fix_issue_wait w ON w.run=a.id
+            WHERE a.seq=1 AND a.finished+14400>?
               AND coalesce(e.cleared,0)=0
               AND a.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
-              AND b.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
+              AND (b.id IS NOT NULL OR a.result='НУЖЕН ЧЕЛОВЕК')
               AND NOT EXISTS (SELECT 1 FROM fix_recovery f
                               WHERE f.repo=a.repo AND f.number=a.number)
             ORDER BY a.repo,a.number
         """, (now-86400, now)).fetchall()
         mirror = pool_meter.cache(now) if rows else None
         pending = []
-        for repo, number, until, rid, revision, ci in rows:
+        for repo, number, until, rid, revision, ci, started, repeated, recorded in rows:
+            if repeated is None and not self.routing.get(repo, {}).get("defer_human_issues"):
+                continue
             row = pool_routing.target(mirror, repo, number, now)
+            if repeated is None and recorded is None:
+                # A stale or pre-finish snapshot cannot create a new wait. Once proved,
+                # retain it through cache outages until expiry or a positive change.
+                if (not pool_routing.unchanged_fix_issue(row, started)
+                        or mirror["captured"] < until - 14400):
+                    continue
+                db.execute("INSERT OR IGNORE INTO fix_issue_wait VALUES(?)", (rid,))
             if pool_routing.changed_target(row, revision, until-14400, now, ci):
                 db.execute("INSERT OR REPLACE INTO fix_evidence VALUES(?,?,?)", (rid,ci,now))
                 if db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (repo,)).fetchone():
@@ -695,6 +707,8 @@ class Coordinator:
                 row = pool_routing.target(pool_meter.cache(now), run["repo"], run["number"], now)
                 ci = row.get("ci") if row.get("head") == run["revision"] else None
                 db.execute("INSERT OR IGNORE INTO fix_evidence(run,ci) VALUES(?,?)", (run["id"], ci))
+                db.execute("DELETE FROM fix_issue_wait WHERE run IN (SELECT id FROM runs WHERE finished<=?)",
+                           (now-14400,))
                 db.execute("DELETE FROM fix_evidence WHERE run IN (SELECT id FROM runs WHERE finished<?)",
                            (now-86400,))
             for item in self.fix_cooldowns(db, now):

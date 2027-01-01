@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS companion_wake(
  repo TEXT PRIMARY KEY, owner INTEGER NOT NULL, node TEXT NOT NULL, sent INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS fix_evidence(
  run INTEGER PRIMARY KEY, ci TEXT, cleared INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS fix_issue_wait(
+ run INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS fix_repeat(
  run INTEGER PRIMARY KEY, previous INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS intake_signature(
@@ -35,7 +37,8 @@ def load(path, stages):
         raise ValueError("invalid dispatch policies")
     for repo, rule in policies.items():
         if (not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", repo)
-                or not isinstance(rule, dict) or set(rule) != {"order", "max_parallel", "adaptive"}
+                or not isinstance(rule, dict) or set(rule) - {"defer_human_issues"} != {"order", "max_parallel", "adaptive"}
+                or type(rule.get("defer_human_issues", False)) is not bool
                 or type(rule["max_parallel"]) is not int or not 1 <= rule["max_parallel"] <= 3
                 or type(rule["adaptive"]) is not bool or not isinstance(rule["order"], dict)
                 or not set(rule["order"]) <= set(stages)):
@@ -254,6 +257,23 @@ def companion(db, repo, owner, mirror, now, stale, excluded):
                   if n not in excluded and current(n, sha)]
     if candidates:
         return {"owner": [number, head], "targets": candidates}
+
+
+def unchanged_fix_issue(row, started):
+    """Require a positively identified, eligible issue unchanged since before selection."""
+    labels = row.get("labels")
+    if row.get("pr") is not False or not isinstance(labels, list) or not all(
+            isinstance(label, str) for label in labels):
+        return False
+    flags = set(labels)
+    if (not flags & {"approved", "ready-fix"}
+            or flags & {"hold", "manual", "needs-decision", "plan-needed", "plan-in-review"}):
+        return False
+    try:
+        updated = datetime.fromisoformat(row["updated"].replace("Z", "+00:00"))
+        return updated.tzinfo is not None and 0 < updated.timestamp() < started
+    except (AttributeError, KeyError, ValueError, OverflowError, OSError):
+        return False
 
 
 def changed_target(row, revision, finished, now, previous_ci):
