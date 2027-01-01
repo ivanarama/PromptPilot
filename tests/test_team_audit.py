@@ -109,3 +109,32 @@ def test_restrictions_match_cli_capabilities(newer,monkeypatch):
     monkeypatch.setattr(team_audit.subprocess,'run',lambda *a,**kw:SimpleNamespace(stdout='multi_agent stable true'))
     with pytest.raises(ValueError):
         team_audit.restricted_exec()
+
+
+@pytest.mark.parametrize('state', ['offline','invalid','idle','ship'])
+def test_windows_audit_is_idle_only_and_never_ship(target,monkeypatch,state):
+    path=target.with_name('team_audit.windows.json')
+    path.write_text(json.dumps(dict(node='laptop',host='user@pc' if state!='invalid' else '-oBAD',
+                                    coordinator='user@server')))
+    calls=[]
+    def run(cmd,**kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(stdout=b'ready')
+    monkeypatch.setattr(d.subprocess,'run',run)
+    monkeypatch.setattr(d,'idle_worker',lambda cfg:state!='offline')
+    if state=='ship':
+        with pytest.raises(ValueError):
+            d.remote_audit('windows-worker','ship')
+        assert not calls
+        return
+    selected=d.audit_target(True)
+    assert len(calls)==1
+    if state=='idle':
+        assert selected=='windows-worker' and calls[0][-2]=='user@pc'
+        assert 'StrictHostKeyChecking=yes' in calls[0] and 'ForwardAgent=no' in calls[0]
+        monkeypatch.setattr(d,'idle_worker',lambda cfg:False)
+        with pytest.raises(ValueError):
+            d.remote_audit(selected,'run')
+        assert len(calls)==1
+    else:
+        assert selected=='promptpilot-mac'

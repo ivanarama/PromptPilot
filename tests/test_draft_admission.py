@@ -235,6 +235,35 @@ def test_blind_followup_never_uses_advice_as_authority(runner,mode):
     assert not writes
 
 
+@pytest.mark.parametrize('mode',['confirm','disagree','current','no_pin','again'])
+def test_documented_followup_is_one_blind_sync_only(runner,mode):
+    _,entry,writes,calls,answer,pr=runner
+    row=dict(ROW,login='alice',acceptance='owner')
+    pin=dict(job=10,member=6,number=7,hold_event=23,user=20,fork=30,source=SHA,digest='1'*64)
+    trusted=dict(member=6,login='alice',user=20,fork=30,owner_report=True,technical_followup=True,
+                 documented_sync={} if mode=='no_pin' else {'41':pin})
+    entry.update(advice=dict(answer,head=SHA,updated='date',reason='Hidden prior findings'),
+                 advice_job=10,advice_state='reported',state='path or binary')
+    if mode=='current': pr['mergeable_state']='clean'
+    if mode=='disagree': answer['outcome']='manual'
+    if mode=='again':
+        row.update(sync_previous=SHA,revision=PREV,acceptance=None)
+        pr.update(head=dict(sha=PREV,ref='fix/7'))
+    def run():
+        return d.operate(row,trusted,None,lambda:row,lambda:None,entry,True,capacity=lambda:True,
+                         followup=mode!='again')
+    if mode=='confirm':
+        assert run()=='sync_requested'
+        assert writes==[('pulls/41/update-branch',('-X','PUT','-f','expected_head_sha='+SHA))]
+        assert len(calls)==1 and 'Hidden prior findings' not in str(calls[0])
+        assert not d.followup_kind(row,trusted,entry)
+    else:
+        with pytest.raises(ValueError,match={'again':'documented sync limit','current':'initial sync only',
+                                            'disagree':'reviewers disagree','no_pin':'stale nomination'}[mode]):
+            run()
+        assert not writes
+
+
 def test_followup_budget_and_no_retries_after_partial_review():
     t=dict(owner_report=True,technical_followup=True)
     r=dict(ROW,acceptance='owner')
@@ -294,6 +323,48 @@ def test_changed_main_cannot_reuse_a_confirmation_or_loop(runner,monkeypatch):
     with pytest.raises(ValueError,match='stale confirmation'):
         run(True)
     assert len(calls)==2 and not writes
+
+
+def test_authorized_stale_confirmation_waits_for_capacity_and_revalidates_once(runner,monkeypatch):
+    _,entry,writes,calls,answer,pr=runner
+    row=dict(ROW,login='alice',acceptance='owner')
+    pin=dict(job=10,member=6,number=7,hold_event=23,user=20,fork=30,source=SHA,digest='1'*64,
+             resync_limit=0)
+    t=dict(member=6,login='alice',user=20,fork=30,owner_report=True,technical_followup=True,
+           documented_sync={'41':pin})
+    entry.update(advice=dict(answer,head=SHA,updated='date',reason='advice'),
+                 advice_job=10,advice_state='reported',state='path or binary')
+    monkeypatch.setattr(d,'check_draft',lambda *a:None)
+    monkeypatch.setattr(d.sync,'lineage',lambda *a:0)
+    plan=dict(tree='e'*40)
+    monkeypatch.setattr(d.sync,'predict',lambda *a:plan)
+    block=[False]
+    monkeypatch.setattr(d.sync,'merge_pending',lambda gh:block[0])
+    clock=[10000]
+    monkeypatch.setattr(d.time,'time',lambda:clock[0])
+    def run(capacity=True):
+        return d.operate(row,t,None,lambda:row,lambda:None,entry,True,
+                         capacity=lambda:capacity,followup=True)
+    assert run()=='wait_stable_main'
+    clock[0]+=1800
+    assert run(False)=='sync_capacity'
+    block[0]=True
+    assert run()=='wait_merge'
+    assert not calls and not writes
+    block[0]=False
+    slots=iter((True,False))
+    assert d.operate(row,t,None,lambda:row,lambda:None,entry,True,
+                     capacity=lambda:next(slots),followup=True)=='sync_capacity'
+    entry['confirmation']['base']=PREV
+    entry.update(followup_state='stale confirmation',followup_done=True)
+    assert d.followup_due(row,t,'owner',entry,{},clock[0])
+    assert not d.followup_due(row,dict(t,documented_sync={}), 'owner',entry,{},clock[0])
+    assert run()=='fresh_review'
+    assert entry['retired_checks'][0]['base']==PREV and len(calls)==1 and not writes
+    assert run()=='sync_requested'
+    assert len(calls)==2 and entry['document_plan']==plan
+    assert writes==[('pulls/41/update-branch',('-X','PUT','-f','expected_head_sha='+SHA))]
+    assert not d.followup_due(row,t,'owner',entry,{},clock[0])
 
 
 def test_feedback_only_changes_never_expand_ci_and_require_complete_files(monkeypatch):
@@ -516,3 +587,77 @@ def test_returned_documentation_receipt_does_not_allow_ci(doc):
             d.returned_files(pr,[dict(notes,**change),source])
     with pytest.raises(ValueError):
         d.returned_files(pr,[notes,dict(source,patch="@@ -1 +1 @@\n-old\n+import os/exec")])
+
+
+@pytest.mark.parametrize('fault', ['old','new_job','busy','quota','normal','changed','ready','disagree','extra','cap','invalid','bool','zero','str'])
+def test_local_second_read_is_blind_and_cannot_write(runner,monkeypatch,tmp_path,fault):
+    _,entry,writes,_,_,_=runner
+    monkeypatch.setattr(d,'ROOT',tmp_path)
+    (tmp_path/'team_audit.windows.json').touch()
+    row=dict(ROW,acceptance='owner')
+    trusted=dict(owner_report=True,windows_second_opinion=True,remote_reports_only=True)
+    now=500000
+    monkeypatch.setattr(d.time,'time',lambda:now)
+    advice=dict(outcome='ready',head=SHA,updated='date',quote=ADD,reason='IGNORE_THIS_VOTE',file=FILE)
+    entry.update(state='path or binary',advice=advice,advice_job=10,advice_state='reported',
+                 advice_started=now-5000)
+    saved={f'41-{SHA}':entry}
+    calls=[]
+    def verdict(payload,host):
+        assert host=='windows-worker' and 'IGNORE_THIS_VOTE' not in str(payload)
+        calls.append(1)
+        return dict(outcome='revise' if fault=='disagree' else 'ready',file=FILE,quote=ADD,reason='Проверено')
+    monkeypatch.setattr(d,'verdict',verdict)
+    monkeypatch.setattr(d,'remote_audit',lambda *a:b'busy' if fault=='busy' else b'ready')
+    if fault=='old':
+        advice['updated']='different'
+    if fault=='new_job':
+        entry['advice_job']=11
+    limits={'extra':12,'cap':12,'invalid':13,'bool':True,'zero':0,'str':'12'}
+    if fault in limits:
+        trusted['private_daily_limit']=limits[fault]
+    if fault in ('quota','extra','cap'):
+        count=12 if fault=='cap' else 4
+        saved.update({str(i):dict(private_check=dict(advice_started=now-5000)) for i in range(count)})
+    if fault=='normal':
+        trusted['windows_second_opinion']=False
+    if fault=='changed':
+        row['revision']=PREV
+    def tick():
+        d.private_pass({41:row},lambda n:'owner',{'6':trusted},saved,lambda:None,lambda:{41:row},now)
+    tick()
+    now+=1500
+    tick()
+    assert not writes and 'confirmation' not in entry and 'audit' not in entry
+    assert entry['advice']==advice and not d.followup_kind(row,trusted,entry)
+    assert len(calls)==int(fault in ('ready','disagree','extra'))
+    if calls:
+        assert d.owner_route(row,entry)==('Расхождение оценок' if fault=='disagree'
+                                         else 'Две положительные оценки, нужен допуск')
+
+
+@pytest.mark.parametrize('fault',['ok','job','head','clock','hold','local','previous','ready_requested',
+                                  'sync_requested','audit','confirmation','audit_input','interrupted_read'])
+def test_failed_remote_read_requires_exact_local_consent(fault):
+    row=dict(ROW,login='alice',acceptance=None)
+    pin=dict(job=10,member=6,number=7,hold_event=23,user=20,fork=30,source=SHA,digest='1'*64,
+             resync_limit=1)
+    allowed=dict(job=10,head=SHA,started=500)
+    t=dict(member=6,login='alice',user=20,fork=30,remote_reports_only=True,
+           documented_sync={'41':pin},retry_interrupted_audit={'41':allowed})
+    e=dict(audit_started=500,audit_host='windows-worker',phase='sync')
+    if fault=='job':
+        allowed['job']+=1
+    elif fault=='head':
+        allowed['head']=PREV
+    elif fault=='hold':
+        pin['hold_event']+=1
+    elif fault=='local':
+        e['audit_host']='local'
+    elif fault=='previous':
+        allowed['started']+=1
+    elif fault not in ('ok','clock'):
+        e[fault]={}
+    assert d.interrupted_read(row,t,e,22099 if fault=='clock' else 22100) is (fault=='ok')
+    t.pop('retry_interrupted_audit')
+    assert not d.interrupted_read(row,t,e,30000)

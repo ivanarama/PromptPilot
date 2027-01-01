@@ -132,7 +132,36 @@ def identity(p,pr,r,t,review):
           and timestamp(pr['created_at'])>=r['started'],'issue link')
 
 
-def receipt(p,r,entry,review,files,ready):
+def ready_touch(issue,r,ready,scope):
+    if issue['updated_at'] in (r['held_stamp'],ready):
+        return True
+    # GitHub can refresh the linked issue one second after the Ready event.
+    # Only a separately authorized HEAD can use this exception. Prove that
+    # the intervening history consists of the original PR link alone.
+    if not scope or timestamp(issue['updated_at'])-timestamp(ready)!=1:
+        return False
+    n=r['number']
+    query=('query{repository(owner:"ivanarama",name:"onebase"){issue(number:'+str(n)+
+           '){id updatedAt lastEditedAt comments(first:100){totalCount nodes{createdAt lastEditedAt}}}}}')
+    answer=b.gh('graphql','-f','query='+query)
+    check(not answer.get('errors'),'partial linked issue')
+    view=answer['data']['repository']['issue']
+    comments=view['comments']
+    check(view['id']==issue['node_id'] and view['updatedAt']==issue['updated_at']
+          and view['lastEditedAt'] is None and comments['totalCount']==len(comments['nodes'])==issue['comments']
+          and all(c['lastEditedAt'] is None and timestamp(c['createdAt'])<timestamp(r['held_stamp'])
+                  for c in comments['nodes']),'linked issue edited')
+    events=b.api(f'issues/{n}/timeline?per_page=100')
+    check(2<=len(events)<100 and events[-2].get('id')==r['hold_event']
+          and events[-2]['event']=='labeled' and events[-2]['created_at']==r['held_stamp'],
+          'issue timeline changed')
+    link=events[-1]
+    return (link['event']=='cross-referenced' and link['source']['issue']['html_url']==
+            f"https://github.com/{b.REPO}/pull/{r['pr']}"
+            and timestamp(r['held_stamp'])<=timestamp(link['created_at'])<timestamp(ready))
+
+
+def receipt(p,r,entry,review,files,ready,scope=None):
     # GitHub can touch the linked issue at the exact Ready event. The original
     # audit digest must still bind its pre-Ready hold, job, SHA, body and files.
     issue=b.api(f"issues/{r['number']}")
@@ -141,7 +170,7 @@ def receipt(p,r,entry,review,files,ready):
           and {l['name'] for l in issue['labels']}=={'hold','bug','ready-fix'}
           and hold.get('id')==r['hold_event'] and hold['event']=='labeled'
           and hold['actor']['id']==OWNER and hold['label']['name']=='hold'
-          and issue['updated_at'] in (r['held_stamp'],ready),'issue changed')
+          and ready_touch(issue,r,ready,scope),'issue changed')
     check(0<=timestamp(ready)-entry['ready_requested']<=120
           and review['audit_started']<=entry['ready_requested']
           and (p['lastEditedAt'] is None or timestamp(p['lastEditedAt'])<=timestamp(review['description'])),
@@ -173,6 +202,24 @@ def results(r,t,pr):
     return run['id'],run['run_attempt'],sorted((j['id'],j['name']) for j in checks['check_runs'])
 
 
+def file_proof(row,trusted,pr,files):
+    """Updating a draft does not authorize a ship decision on that draft."""
+    key=str(row['pr'])
+    grants=trusted.get('documented_ship',{})
+    check(isinstance(grants,dict),'invalid ship policy')
+    if key not in grants and not any(f['filename']=='docs/features.md' for f in files):
+        return ci.check_files(pr,files)
+    head=grants.get(key)
+    check(isinstance(head,str) and re.fullmatch('[a-f0-9]{40}',head)
+          and head==row['revision']==pr['head']['sha'],'missing ship authorization')
+    pin=ci.document_pin(row,trusted)
+    peer=load('team_ci.policy.json').get(str(row['member']),{})
+    check(pin and ci.sync.enabled(pin) and pin==ci.document_pin(row,peer),'ship source mismatch')
+    checked=ci.checked_changes(row,trusted,pr,files,source=head==pin['source'])
+    check(checked==pin,'missing documented diff')
+    return head,json.dumps(pin,sort_keys=True)
+
+
 def evidence(p,files,host,proof):
     ready=history(p,proof)
     r,t,entry,review=assignment(host,p)
@@ -180,10 +227,34 @@ def evidence(p,files,host,proof):
     identity(p,pr,r,t,review)
     check(0<len(files)==pr['changed_files']<=8 and pr['additions']+pr['deletions']<=400
           and any(f['filename'].endswith('_test.go') and f['additions']>0 for f in files),'scope')
-    ci.check_files(pr,files)
-    digest=receipt(p,r,entry,review,files,ready)
+    scope=file_proof(r,t,pr,files)
+    digest=receipt(p,r,entry,review,files,ready,scope)
     runs=results(r,t,pr)
-    return (r['member'],r['job'],r['hold_event'],t['user'],t['fork'],digest,runs)
+    return (r['member'],r['job'],r['hold_event'],t['user'],t['fork'],digest,scope,runs)
+
+
+def same_diff(first,second):
+    """Called after identical HEAD, main, file receipts and CI have been verified twice."""
+    if first==second:
+        return True
+    left,right=first.split('\n'),second.split('\n')
+    if len(left)!=len(right):
+        return False
+    index=re.compile(r'index ([0-9a-f]{9,40})\.\.([0-9a-f]{9,40})( 100644)?')
+    for i,(a,b) in enumerate(zip(left,right)):
+        if a==b:
+            continue
+        # Only Git metadata, never a context line or text in a hunk.
+        if not i or not (left[i-1].startswith('diff --git a/') or
+                         i>=2 and left[i-1]=='new file mode 100644'
+                         and left[i-2].startswith('diff --git a/')):
+            return False
+        x,y=index.fullmatch(a),index.fullmatch(b)
+        if not x or not y or x[3]!=y[3]:
+            return False
+        if not all(x[j].startswith(y[j]) or y[j].startswith(x[j]) for j in (1,2)):
+            return False
+    return True
 
 
 def judge(p,diff):
