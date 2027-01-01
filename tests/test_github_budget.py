@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -1665,6 +1665,12 @@ def test_worker_inner_always_releases_durable_provider_reservation(
 
 def test_successful_budgeted_scan_publishes_under_lease(
         isolated_db, monkeypatch):
+    # Only the GitHub scan's wall clock is fixed for the successful path.
+    # The next case explicitly takes the lease away before publication.
+    clock = Mock(wraps=time)
+    clock.time.return_value = time.time()
+    monkeypatch.setattr(pipeline_insights, "time", clock)
+    monkeypatch.setattr(isolated_db, "time", clock)
     profile = _profile()
     assert isolated_db.record_pipeline_github_rate_snapshot(
         "github-default", _limits())
