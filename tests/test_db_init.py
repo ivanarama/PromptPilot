@@ -1,9 +1,39 @@
+from contextlib import closing
 import sqlite3
 
 import pytest
 
 from promptpilot import db
 from promptpilot.models import TaskCreate
+
+
+def test_empty_fixture_matches_a_fresh_database(tmp_path, isolated_db, empty_db_template, monkeypatch):
+    fresh = tmp_path / "fresh.db"
+    assert not fresh.exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "DB_PATH", fresh)
+        db.init_db()
+
+    def schema(connection):
+        return connection.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+
+    def migrations(connection):
+        return connection.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+
+    with closing(sqlite3.connect(fresh)) as original, closing(sqlite3.connect(isolated_db.DB_PATH)) as copy:
+        assert schema(original) == schema(copy)
+        assert migrations(original) == migrations(copy)
+        assert original.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert copy.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        original.execute("BEGIN IMMEDIATE")
+        copy.execute("BEGIN IMMEDIATE")
+        copy.execute("INSERT INTO settings(key,value) VALUES('fixture_probe','isolated')")
+        copy.commit()
+        assert original.execute("SELECT value FROM settings WHERE key='fixture_probe'").fetchone() is None
+    with closing(sqlite3.connect(empty_db_template.as_uri() + "?mode=ro", uri=True)) as template:
+        assert template.execute("SELECT value FROM settings WHERE key='fixture_probe'").fetchone() is None
 
 
 def test_series_covering_index_upgrades_existing_database(isolated_db):
