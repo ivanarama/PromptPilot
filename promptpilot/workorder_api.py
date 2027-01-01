@@ -12,6 +12,12 @@ from .models import WorkflowCreate, WorkflowInDB
 router = APIRouter(prefix="/api/integrations/workorders")
 
 
+@router.get("/capabilities")
+def capabilities():
+    worker = db.worker_runtime_status()
+    return {"execution_policies": worker.get("execution_policies", []) if not worker["paused"] else []}
+
+
 class EnsureWorkflow(BaseModel):
     request_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     workflow: WorkflowCreate

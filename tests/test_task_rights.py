@@ -77,13 +77,17 @@ def test_guard_rides_along_only_for_acting_rights(providers):
     assert not has_guard("read") and not has_guard("none")
 
 
-def test_codex_narrow_rights_require_external_tool_confinement(providers):
+def test_codex_narrow_rights_confine_the_run_to_its_sandbox(providers):
     full = config.build_cmd("codex", "do it", rights="full")
     assert "--dangerously-bypass-approvals-and-sandbox" in full
-    for unsupported in ("none", "read", "write"):
+    for rights, mode in (("read", "read-only"), ("write", "workspace-write")):
         for session in (None, "s-1"):
-            with pytest.raises(config.RightsUnsupported):
-                config.build_cmd("codex", "do it", rights=unsupported, session_id=session)
+            cmd = config.build_cmd("codex", "do it", rights=rights, session_id=session)
+            assert contains_run(args_before_prompt(cmd), ["-c", f'sandbox_mode="{mode}"'])
+    # Codex has no tool-less mode: restating a verdict must stay refused.
+    for session in (None, "s-1"):
+        with pytest.raises(config.RightsUnsupported):
+            config.build_cmd("codex", "do it", rights="none", session_id=session)
 
 
 def test_unknown_provider_only_runs_as_configured(providers):
@@ -179,7 +183,7 @@ def test_api_refuses_unsupported_rights_and_lists_supported(isolated_db, provide
     assert accepted.status_code == 201 and accepted.json()["rights"] == "read"
     assert listed["claude"]["rights"] == ["none", "read", "write", "full"]
     assert listed["agy"]["rights"] == ["full"]
-    assert listed["codex"]["rights"] == ["full"]
+    assert listed["codex"]["rights"] == ["read", "write", "full"]
 
 
 def test_cli_add_with_rights(isolated_db, providers):
