@@ -589,7 +589,7 @@ def test_returned_documentation_receipt_does_not_allow_ci(doc):
         d.returned_files(pr,[notes,dict(source,patch="@@ -1 +1 @@\n-old\n+import os/exec")])
 
 
-@pytest.mark.parametrize('fault', ['old','new_job','busy','quota','normal','changed','ready','disagree'])
+@pytest.mark.parametrize('fault', ['old','new_job','busy','quota','normal','changed','ready','disagree','extra','cap','invalid','bool','zero','str'])
 def test_local_second_read_is_blind_and_cannot_write(runner,monkeypatch,tmp_path,fault):
     _,entry,writes,_,_,_=runner
     monkeypatch.setattr(d,'ROOT',tmp_path)
@@ -613,8 +613,12 @@ def test_local_second_read_is_blind_and_cannot_write(runner,monkeypatch,tmp_path
         advice['updated']='different'
     if fault=='new_job':
         entry['advice_job']=11
-    if fault=='quota':
-        saved.update({str(i):dict(private_check=dict(advice_started=now-5000)) for i in range(4)})
+    limits={'extra':12,'cap':12,'invalid':13,'bool':True,'zero':0,'str':'12'}
+    if fault in limits:
+        trusted['private_daily_limit']=limits[fault]
+    if fault in ('quota','extra','cap'):
+        count=12 if fault=='cap' else 4
+        saved.update({str(i):dict(private_check=dict(advice_started=now-5000)) for i in range(count)})
     if fault=='normal':
         trusted['windows_second_opinion']=False
     if fault=='changed':
@@ -626,7 +630,7 @@ def test_local_second_read_is_blind_and_cannot_write(runner,monkeypatch,tmp_path
     tick()
     assert not writes and 'confirmation' not in entry and 'audit' not in entry
     assert entry['advice']==advice and not d.followup_kind(row,trusted,entry)
-    assert len(calls)==int(fault in ('ready','disagree'))
+    assert len(calls)==int(fault in ('ready','disagree','extra'))
     if calls:
         assert d.owner_route(row,entry)==('Расхождение оценок' if fault=='disagree'
                                          else 'Две положительные оценки, нужен допуск')

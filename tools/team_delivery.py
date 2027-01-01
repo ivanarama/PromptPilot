@@ -786,9 +786,12 @@ def private_due(row,trusted,entry,saved,now):
             or owner_route(row,entry) not in ('Проверить замечание','Проверить границы допуска')
             or followup_kind(row,trusted,entry) and not entry.get('followup_done')):
         return False
-    # At most one independent read per assignment and four auxiliary reads in a rolling day.
+    # All members share the rolling counter. Only the private Windows lane is configurable.
+    limit=trusted.get('private_daily_limit',4)
+    if type(limit) is not int or not 1<=limit<=12:
+        return False
     starts=[v.get('private_check',{}).get('advice_started',0) for v in saved.values()]
-    return (sum(stamp>now-86400 for stamp in starts)<4 and report_slot(trusted,saved,now))
+    return (sum(stamp>now-86400 for stamp in starts)<limit and report_slot(trusted,saved,now))
 
 
 def private_pass(jobs,phase,policy,saved,save,rows,now):
