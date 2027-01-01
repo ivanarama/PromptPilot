@@ -507,6 +507,22 @@ def followup_due(row,trusted,stage,entry,saved,now):
     return report_slot(trusted,saved,now)
 
 
+def interrupted_read(row,trusted,entry,now):
+    """One locally pinned retry of a lost read, never a write or a completed vote."""
+    retries=trusted.get('retry_interrupted_audit')
+    grant=retries.get(str(row['pr'])) if isinstance(retries,dict) else None
+    started=entry.get('audit_started')
+    return (isinstance(grant,dict) and type(started) is int and started>0 and now-started>=21600
+            and type(grant.get('started')) is int and grant['started']==started
+            and grant.get('head')==row['revision'] and grant.get('job')==row['job']
+            and trusted.get('remote_reports_only') is True and row.get('acceptance') is None
+            and entry.get('audit_host') in ('promptpilot-mac','windows-worker')
+            and entry.get('phase') in ('audit','sync')
+            and not any(k in entry for k in ('audit','audit_input','ready_requested','sync_requested',
+                                              'confirmation','interrupted_read','advice_started'))
+            and sync.enabled(ci.document_pin(row,trusted)))
+
+
 def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,followup=False):
     n,sha=row['pr'],row['revision']
     path=f'pulls/{n}'
@@ -622,13 +638,19 @@ def operate(row,trusted,call,read,save,entry,apply,*,capacity,previous_at=0,foll
             entry['superseded_confirmation']=entry.pop('confirmation')
         return 'wait_stable_main'
     if not review.get('audit'):
-        check(not review.get('audit_started'),'audit interrupted')
+        retry=bool(review.get('audit_started'))
+        if retry:
+            check(not followup and bounded and interrupted_read(row,trusted,entry,int(time.time())),
+                  'audit interrupted')
         host=audit_target(entry.get('followup_state' if followup else 'state')=='memory_wait')
         if not host or ((followup or bounded) and trusted.get('remote_reports_only') is True and host=='local'):
             return 'memory_wait'
         payload=review_payload(issue,pr,files,main)
-        if followup:
+        if followup or retry:
             check(read()==row,'assignment changed')
+        if retry:
+            entry['interrupted_read']=dict(host=entry['audit_host'],started=entry['audit_started'],
+                                           head=sha,job=row['job'])
         review['audit_host']=host
         review['audit_started']=int(time.time())
         save()

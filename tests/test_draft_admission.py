@@ -634,3 +634,30 @@ def test_local_second_read_is_blind_and_cannot_write(runner,monkeypatch,tmp_path
     if calls:
         assert d.owner_route(row,entry)==('Расхождение оценок' if fault=='disagree'
                                          else 'Две положительные оценки, нужен допуск')
+
+
+@pytest.mark.parametrize('fault',['ok','job','head','clock','hold','local','previous','ready_requested',
+                                  'sync_requested','audit','confirmation','audit_input','interrupted_read'])
+def test_failed_remote_read_requires_exact_local_consent(fault):
+    row=dict(ROW,login='alice',acceptance=None)
+    pin=dict(job=10,member=6,number=7,hold_event=23,user=20,fork=30,source=SHA,digest='1'*64,
+             resync_limit=1)
+    allowed=dict(job=10,head=SHA,started=500)
+    t=dict(member=6,login='alice',user=20,fork=30,remote_reports_only=True,
+           documented_sync={'41':pin},retry_interrupted_audit={'41':allowed})
+    e=dict(audit_started=500,audit_host='windows-worker',phase='sync')
+    if fault=='job':
+        allowed['job']+=1
+    elif fault=='head':
+        allowed['head']=PREV
+    elif fault=='hold':
+        pin['hold_event']+=1
+    elif fault=='local':
+        e['audit_host']='local'
+    elif fault=='previous':
+        allowed['started']+=1
+    elif fault not in ('ok','clock'):
+        e[fault]={}
+    assert d.interrupted_read(row,t,e,22099 if fault=='clock' else 22100) is (fault=='ok')
+    t.pop('retry_interrupted_audit')
+    assert not d.interrupted_read(row,t,e,30000)
