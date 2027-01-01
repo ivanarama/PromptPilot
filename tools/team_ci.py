@@ -1,5 +1,6 @@
 """OneBase owner job. Only approve a pinned read-only fork workflow, never merge."""
 import argparse
+import hashlib
 from datetime import datetime
 import json
 from pathlib import Path
@@ -9,8 +10,10 @@ import time
 
 if __package__:
     from . import team_fix_board as board
+    from . import team_sync as sync
 else:
     import team_fix_board as board
+    import team_sync as sync
 
 WORKFLOW = '.github/workflows/ci.yml'
 WORKFLOW_ID = 265454103
@@ -45,6 +48,97 @@ def check_files(pr, files):
         check(not re.search(r'os/exec|syscall|unsafe|net/http|go:generate|go:linkname|import "C"|'
                             r'os\.(?:Getenv|Environ|StartProcess)|func\s+(?:init|TestMain)\s*\(',
                             '\n'.join(added)), 'manual inspection')
+
+
+def document_pin(row,trusted):
+    """Explicit assignment only. A Team member or a filename alone never grants an exception."""
+    pins=trusted.get('documented_sync')
+    pin=pins.get(str(row.get('pr'))) if isinstance(pins,dict) else None
+    if not isinstance(pin,dict) or not row.get('login') or not row.get('job') or not row.get('hold_event'):
+        return None
+    if (any(type(pin.get(k)) is not int or pin[k]<=0 for k in ('job','member','number','hold_event','user','fork'))
+            or any(pin[k]!=row.get(k) for k in ('job','member','number','hold_event'))
+            or row.get('member')!=trusted.get('member') or row.get('login')!=trusted.get('login')
+            or pin.get('user')!=trusted.get('user') or pin.get('fork')!=trusted.get('fork')
+            or not all(isinstance(pin.get(k),str) for k in ('source','digest'))
+            or not re.fullmatch('[0-9a-f]{40}',pin.get('source',''))
+            or not re.fullmatch('[0-9a-f]{64}',pin.get('digest',''))):
+        return None
+    return pin
+
+
+def document_digest(files):
+    # Exclude only URLs that embed the commit id. Keep blob IDs, context,
+    # hunk coordinates and all file changes, including the tests.
+    keys=('filename','status','sha','additions','deletions','patch')
+    data=sorted([[f[k] for k in keys] for f in files])
+    return hashlib.sha256(json.dumps(data,ensure_ascii=False).encode()).hexdigest()
+
+
+def exact_merge(pin,sha,files):
+    """Only an owner-predicted tree can explain shifted context after a base update."""
+    base,tree=pin.get('main'),pin.get('tree')
+    check(all(isinstance(x,str) and re.fullmatch('[0-9a-f]{40}',x) for x in (base,tree)),
+          'documented diff changed')
+    old=pin['source']
+    commit=board.api('commits/'+sha)
+    check(commit['sha']==sha and [p['sha'] for p in commit['parents']]==[old,base]
+          and commit['commit']['tree']['sha']==tree,'unexpected merge tree')
+    same_edits(pin,files)
+
+
+def same_edits(pin,files):
+    base,old=pin['main'],pin['source']
+    check(re.fullmatch('[0-9a-f]{40}',base),'original base')
+    original=board.api(f'compare/{base}...{old}')['files']
+    check(document_digest(original)==pin['digest'],'original diff changed')
+    def edits(items):
+        # Ignore only start positions, never lengths, hunk labels or context lines.
+        return sorted((f['filename'],f['status'],f['additions'],f['deletions'],
+                       re.sub(r'(?m)^@@ -\d+(,\d+)? \+\d+(,\d+)? @@',r'@@ -\1 +\2 @@',f['patch']))
+                      for f in items)
+    check(edits(original)==edits(files),'documented edits changed')
+
+
+def checked_changes(row,trusted,pr,files,*,source=False,binding=False):
+    docs=[f for f in files if f['filename']=='docs/features.md']
+    pin=document_pin(row,trusted)
+    if not docs:
+        check(not (source or pin and (sync.enabled(pin) or row.get('revision')==pin['source']
+                  or row.get('sync_previous')==pin['source'])),'documented diff changed')
+        return check_files(pr,files)
+    check(pin and len(docs)==1 and len(files)==pr['changed_files']==len({x['filename'] for x in files})
+          and 1<len(files)<=8 and pr['additions']+pr['deletions']<=400,'path or binary')
+    old=pin['source']
+    sha=pr['head']['sha']
+    bounded=sync.enabled(pin)
+    if bounded and sha!=old:
+        sync.lineage(row,pin,sha,board.api,binding=binding)
+    elif binding:
+        # Caller has already verified both parents against the recorded sync intent.
+        check(row['revision']==old and sha!=old and not row.get('sync_previous'),'sync receipt')
+    elif sha==old:
+        check(source and row['revision']==old,'no original approval')
+    else:
+        check(row['revision']==sha and row.get('sync_previous')==old and row.get('sync_base'),'sync receipt')
+        commit=board.api('commits/'+sha)
+        check(commit['sha']==sha and [p['sha'] for p in commit['parents']]==[old,row['sync_base']],
+              'sync parents')
+    doc=docs[0]
+    patch=doc.get('patch') or ''
+    check(doc['status']=='modified' and not doc.get('previous_filename') and patch.startswith('@@ ')
+          and '\x00' not in patch and sum(l.startswith('+') for l in patch.splitlines())==doc['additions']
+          and sum(l.startswith('-') for l in patch.splitlines())==doc['deletions'],'documentation patch')
+    code=[f for f in files if f['filename']!='docs/features.md']
+    check_files(dict(changed_files=len(code)),code)
+    check(any(f['filename'].endswith('_test.go') and f['additions'] for f in code),'documented diff changed')
+    if document_digest(files)!=pin['digest']:
+        check(sha!=old,'documented diff changed')
+        if bounded:
+            same_edits(pin,files)
+        else:
+            exact_merge(pin,sha,files)
+    return pin
 
 
 def check_run(row, pr, run, trusted, *, failed=False, approval=None):
@@ -97,7 +191,8 @@ def inspect(row, trusted, reread, apply=False):
     pr=board.api(path)
     check_pr(row,pr,trusted)
     check_run(row,pr,run,trusted)
-    check_files(pr,board.api(path+'/files?per_page=100'))
+    files=board.api(path+'/files?per_page=100')
+    pin=checked_changes(row,trusted,pr,files)
     check_workflows(row,pr)
     issue=board.api(f"issues/{row['number']}")
     ev=board.event(row['number'])
@@ -108,8 +203,18 @@ def inspect(row, trusted, reread, apply=False):
     fresh=board.api(path)
     check_pr(row,fresh,trusted)
     check(fresh['base']['sha']==pr['base']['sha'], 'base changed')
+    if pin:
+        check(run['actor']['id']==83814559 and run['actor']['login'].lower()=='ivanarama'
+              and checked_changes(row,trusted,fresh,board.api(path+'/files?per_page=100'))==pin,
+              'documented sync changed')
     run_path=f"actions/runs/{int(run['id'])}"
-    check_run(row,fresh,board.api(run_path),trusted)
+    current=board.api(run_path)
+    check_run(row,fresh,current,trusted)
+    if pin:
+        recent=board.api(f'actions/workflows/{WORKFLOW_ID}/runs?event=pull_request&head_sha={sha}')
+        check(recent['total_count']==len(recent['workflow_runs'])==1
+              and recent['workflow_runs'][0]['id']==current['id']==run['id']
+              and current['actor']['id']==run['actor']['id'],'documented run changed')
     if apply:
         board.api(run_path+'/approve','-X','POST')
     return 'approved' if apply else 'eligible'
