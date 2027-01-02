@@ -231,6 +231,29 @@ def config_digest(config: dict) -> str:
 
 
 REVIEW_RECOVERY = "legacy REVIEW completion pending"
+REVIEW_ESCALATION = "third review round requires human-escalation rules"
+
+
+def escalation_enabled(config, target):
+    allowed = config.get("signed_review_escalation")
+    return (config.get("integration_only_handoff") is True
+            and config.get("review_completion_gate") == "target-v1"
+            and config.get("fallback_handoff") == "target-v1"
+            and target["stage"] == "review" and isinstance(allowed, dict)
+            and allowed.get(str(target["number"])) == target["head"])
+
+
+def escalation_evidence(snapshot, config, target, depth, info):
+    """The full skill owns the verdict. Never issue a fast completion lease here."""
+    from . import project_pipeline as pp
+
+    if (not escalation_enabled(config, target) or type(depth) is not int or depth < 2
+            or set(snapshot["labels"]) & {"changes-requested", "reviewed"}
+            or pp.explicit_full_current_review_grant(snapshot, config, info)):
+        raise pp.PipelineError("REVIEW escalation is not eligible")
+    pp.review_gate(snapshot, config, dict(target, epoch=info["hash"], anchor=info["anchor_id"]))
+    pp._require_clean_review_epoch(info, config)
+    return {"depth": depth, "snapshot": pp.content_review_digest(snapshot), "epoch": info["hash"]}
 
 
 def pending_completion(snapshot, config, target):
@@ -272,7 +295,7 @@ def pending_completion(snapshot, config, target):
 
 
 def create(config: dict, health: dict, stage: str, target: dict, reason: str,
-           *, target_reservation: dict | None = None, recovery=None) -> dict:
+           *, target_reservation: dict | None = None, recovery=None, escalation=None) -> dict:
     from . import project_pipeline as pp
 
     health_gate(health, stage, target, election=True)
@@ -288,6 +311,12 @@ def create(config: dict, health: dict, stage: str, target: dict, reason: str,
              "expires_at": issued + TTL}
     if recovery is not None:
         lease["review_recovery"] = recovery
+    if escalation is not None:
+        if (reason != REVIEW_ESCALATION or not escalation_enabled(config, target)
+                or health.get("integration_owner") or target_reservation is not None):
+            raise pp.PipelineError("invalid REVIEW escalation election")
+        lease["review_escalation"] = escalation
+        validate_lease(lease, stage)
     if (stage == "review" and target["stage"] in INTEGRATION_REVIEW_STAGES
             and recovery is None and config.get("parallel_content_review") is True
             and config.get("review_completion_gate") == "target-v1"
@@ -329,6 +358,8 @@ def validate(preflight: dict, stage: str) -> dict:
         raise PipelineError("invalid fallback handoff protocol or stage")
     lease = decode_signed_lease(handoff.get("lease"))
     validate_lease(lease, stage)
+    if "review_escalation" in lease and preflight.get("reason") != REVIEW_ESCALATION:
+        raise PipelineError("invalid REVIEW escalation reason")
     if (handoff.get("repository") != lease["repository"]
             or identity(handoff.get("target")) != lease["target"]
             or identity(preflight.get("target")) != lease["target"]):
@@ -359,6 +390,15 @@ def validate_lease(lease: dict, stage: str) -> None:
     if (type(issued) is not int or type(expires) is not int or issued > now + 60
             or expires <= now or not 0 < expires - issued <= TTL):
         raise PipelineError("fallback lease is expired or has an invalid validity window")
+    if "review_escalation" in lease:
+        proof = lease["review_escalation"]
+        if (stage != "review" or target["stage"] != "review"
+                or {"target_reservation", "review_recovery", "parallel_content", "pipeline_replicas"} & lease.keys()
+                or not isinstance(proof, dict) or set(proof) != {"depth", "snapshot", "epoch"}
+                or type(proof["depth"]) is not int or proof["depth"] < 2
+                or any(not isinstance(proof[k], str) or not re.fullmatch("[a-f0-9]{64}", proof[k])
+                       for k in ("snapshot", "epoch"))):
+            raise PipelineError("invalid REVIEW escalation proof")
     reservation = lease.get("target_reservation")
     replicas = lease.get("pipeline_replicas", 1)
     if type(replicas) is not int or not 1 <= replicas <= 16:
@@ -401,6 +441,19 @@ def gate(gh, config: dict, stage: str, lease_value: str, *, config_path=None, me
     if stage == "merge" and pp.pending_merge_intents(gh, config):
         raise pp.PipelineError("pending merge cleanup takes precedence; start a new task")
     health_gate(health, stage, lease["target"], election=False)
+    if "review_escalation" in lease:
+        target = lease["target"]
+        if health.get("integration_owner"):
+            raise pp.PipelineError("REVIEW escalation blocked by integration owner")
+        snapshot = pp.stable_timeline(gh, config, target["number"])
+        pp.validate_common(snapshot, config, target)
+        trusted = config["trusted_account"]
+        depth = pp.committed_review_depth(snapshot, trusted)
+        current = escalation_evidence(snapshot, config, target, depth, pp.epoch(snapshot, trusted))
+        if (current != lease["review_escalation"] or not any(
+                row["number"] == target["number"] and row.get("review_depth") == depth
+                for row in health["review_candidates"])):
+            raise pp.PipelineError("REVIEW escalation evidence changed")
     if "review_recovery" in lease:
         if stage != "review" or lease["target"]["stage"] != "review":
             raise pp.PipelineError("invalid REVIEW recovery target")

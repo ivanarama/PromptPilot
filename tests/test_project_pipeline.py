@@ -766,6 +766,91 @@ def test_pool_escalation_after_skipped_head_requires_exact_review(
         assert result["action"] == "wait" and result["number"] == 42
 
 
+@pytest.mark.parametrize("excluded", [False, True])
+def test_pool_signed_escalation_after_unavailable_head(tmp_path, monkeypatch, excluded):
+    import sys
+    from promptpilot import fallback_handoff as fh, pipeline_insights as pi, pool_worker
+
+    cfg = _parallel_optin_config(tmp_path, monkeypatch, 1)
+    cfg.update(integration_only_handoff=True, signed_review_escalation={"43": HEAD})
+    monkeypatch.setenv("PP_POOL_CONFIG", "pool.json")
+    monkeypatch.setenv("PP_PIPELINE_EXCLUDED_NUMBERS", "[42]" if excluded else "[]")
+    monkeypatch.setattr("promptpilot.review_routing_policy.off_fence", lambda *_: None)
+    monkeypatch.setattr("promptpilot.review_routing_policy.require_legacy", lambda *_: None)
+    monkeypatch.setattr(pp, "ensure_identity", lambda *_: None)
+    first = dict(number=42, head="c"*40, stage="review", review_depth=3)
+    second = dict(number=43, head=HEAD, stage="review", review_depth=2)
+    health = dict(state="green", findings=[], integration_owner=None, merge_executable=[],
+                  review_candidates=[first, second], content_review_candidates=[first, second])
+    current = snapshot()
+    monkeypatch.setattr(pp, "run_health", lambda *a, **kw: health)
+    monkeypatch.setattr(pp, "stable_timeline", lambda *_: current)
+    monkeypatch.setattr(pp, "committed_review_depth", lambda *_: 2)
+
+    def read(_cmd, path):
+        n = int(path.split("/")[-1])
+        assert not (n == 42 and excluded)
+        return dict(number=n, head=dict(sha=first["head"] if n == 42 else HEAD), base=dict(ref="main"),
+                    state="open", draft=False, mergeable=n != 42, mergeable_state="dirty" if n == 42 else "behind")
+
+    gh = SimpleNamespace(json=read)
+    cfg["signed_review_escalation"]["43"] = "f"*40
+    assert pp.next_review(gh, cfg)["action"] == "wait"
+    cfg["signed_review_escalation"]["43"] = HEAD
+    pre = pp.next_review(gh, cfg)
+    lease = fh.validate(pre, "review")
+    assert lease["review_escalation"]["depth"] == 2 and lease["target"]["number"] == 43
+    assert health["review_candidates"][0] == first
+    with pytest.raises(pp.PipelineError):
+        fh.validate(dict(pre, reason=fh.REVIEW_RECOVERY), "review")
+    with pytest.raises(pp.PipelineError):
+        fh.validate_lease(dict(lease, parallel_content=[]), "review")
+    command = [sys.executable, "-m", "promptpilot.project_pipeline", "--config", "p.json", "next", "review"]
+    execution = dict(mode="tool", stage="review", command=command, standard_integration_review=True)
+    queue = dict(id="review", execution=execution)
+    monkeypatch.setattr(pi, "_matching_queue", lambda _: ("onebase", cfg, queue))
+    monkeypatch.setattr(pi, "_tool_available", lambda *_: (True, ""))
+    monkeypatch.setattr(pi, "_tool_preflight", lambda *a, **kw: pre)
+    task = SimpleNamespace()
+    assert pi.execution_route(task, "skill")["action"] == "block"
+    execution["review_escalation_provider"] = "local-codex"
+    route = pi.execution_route(task, "skill")
+    assert route["review_escalation_provider"] == "local-codex"
+    assert route["next_already_run"] and "gate-fallback" in route["gate_command"]
+    assert route["target"] == lease["target"] and "отрицательных" in route["prompt"]
+    calls = []
+    client = SimpleNamespace(config={"repository": cfg["repository"]},
+                             call=lambda op, **kw: calls.append((op, kw)) or {"ok": True})
+    attempt = SimpleNamespace(stage="review", review=True, ticket="t", client=client,
+                              excluded=[42], paired_review=None)
+    assert pool_worker.Attempt.confirm(attempt, task, route)
+    assert calls == [("bind", {"ticket": "t", "exclusive": True})]
+    attempt.excluded.append(43)
+    assert not pool_worker.Attempt.confirm(attempt, task, route)
+    attempt.excluded.clear()
+    attempt.paired_review = {"owner": [42, first["head"]]}
+    assert not pool_worker.Attempt.confirm(attempt, task, route)
+    assert len(calls) == 1
+
+    def fresh():
+        return fh.gate(gh, cfg, "review", pre["handoff"]["lease"])
+
+    assert fresh()["target"] == lease["target"]
+    second["review_depth"] = 3
+    with pytest.raises(pp.PipelineError, match="evidence changed"):
+        fresh()
+    second["review_depth"] = 2
+    current["edges"].append(trusted_comment("c2", 7, "another comment"))
+    with pytest.raises(pp.PipelineError, match="evidence changed"):
+        fresh()
+    current["labels"] = ["hold"]
+    with pytest.raises(pp.PipelineError, match="gate closed"):
+        fresh()
+    current["headRefOid"] = "d"*40
+    with pytest.raises(pp.PipelineError, match="HEAD changed"):
+        fresh()
+
+
 def test_pool_exclusion_does_not_hide_recovery_or_change_unfenced_escalation(tmp_path, monkeypatch):
     monkeypatch.setattr("promptpilot.review_routing_policy.off_fence", lambda *_: None)
     config = _parallel_optin_config(tmp_path, monkeypatch, 1)

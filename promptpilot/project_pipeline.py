@@ -764,12 +764,16 @@ def content_review_target_gate(snapshot: dict, config: dict, lease: dict) -> dic
     depth = committed_review_depth(snapshot, config["trusted_account"])
     if depth != int(lease.get("depth", -1)) or (depth >= 2 and not explicit):
         raise PipelineError("review depth changed or requires human escalation")
+    _require_clean_review_epoch(info, config)
+    return info
+
+
+def _require_clean_review_epoch(info, config):
     for _index, _edge, node in comments(info, config["trusted_account"]):
         body = (node.get("body") or "").strip()
         if (REVIEW.search(body) or CLAIM.fullmatch(body) or
                 COMPLETE.fullmatch(body) or BASE_SYNC.search(body)):
             raise PipelineError("content REVIEW target contains recovery/protocol state")
-    return info
 
 
 def comments(info: dict, trusted: str):
@@ -2101,9 +2105,17 @@ def _dispatch_review(gh, config, item, reservation, election_health, *,
     if depth >= 2 and explicit is None:
         if parallel_selected:
             raise PipelineError("parallel content REVIEW cannot use full-skill fallback")
+        from . import fallback_handoff as fh
+        if (not typed and replica_count == 1 and reservation is None
+                and not election_health.get("integration_owner")
+                and os.getenv("PP_POOL_CONFIG") and not os.getenv("PP_POOL_REVIEW_PAIR")
+                and fh.escalation_enabled(config, item)):
+            evidence = fh.escalation_evidence(snapshot, config, item, depth, info)
+            return fh.create(config, election_health, "review", item, fh.REVIEW_ESCALATION,
+                             escalation=evidence)
         return fallback_target(
             config, election_health, "review", item,
-            "third review round requires human-escalation rules", reservation=reservation,
+            fh.REVIEW_ESCALATION, reservation=reservation,
         )
     lease = {"version": 1, "stage": "review", "repository": config["repository"],
              "number": item["number"], "head": snapshot["headRefOid"],

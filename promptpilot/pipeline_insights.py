@@ -4630,21 +4630,28 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         integration_provider = None
         signed_integration = None
         recovery_provider = None
-        from .fallback_handoff import REVIEW_RECOVERY
+        signed_escalation = None
+        from .fallback_handoff import REVIEW_ESCALATION, REVIEW_RECOVERY
         if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
                 and execution.get("standard_integration_review") is True
                 and command[1:4] == ["-m", "promptpilot.project_pipeline", "--config"]
                 and command[-2:] == ["next", "review"]
                 and preflight_action == "fallback" and "handoff" in preflight
-                and preflight.get("reason") == REVIEW_RECOVERY):
+                and preflight.get("reason") in (REVIEW_RECOVERY, REVIEW_ESCALATION)):
             from .project_pipeline import PipelineError
             try:
                 signed = _validate_targeted_handoff(preflight, stage)
-                configured = execution.get("integration_review_provider")
-                if (signed["target"]["stage"] == "review" and signed.get("review_recovery")
+                escalated = preflight["reason"] == REVIEW_ESCALATION
+                key = "review_escalation_provider" if escalated else "integration_review_provider"
+                configured = execution.get(key)
+                if (signed["target"]["stage"] == "review"
+                        and signed.get("review_escalation" if escalated else "review_recovery")
                         and signed["repository"] == profile["repository"]
                         and isinstance(configured, str) and configured.strip()):
-                    recovery_provider = configured.strip()
+                    if escalated:
+                        signed_escalation = configured.strip()
+                    else:
+                        recovery_provider = configured.strip()
                     fallback_lease = signed
                     validated_target_stage = "review"
             except (PipelineError, KeyError, TypeError, ValueError):
@@ -4689,7 +4696,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             if isinstance(configured, str) and configured.strip():
                 escalation_provider = configured.strip()
         provider_route = None
-        if preflight_action == "fallback" and (mode == "auto" or integration_provider or escalation_provider or signed_integration or recovery_provider):
+        if preflight_action == "fallback" and (mode == "auto" or integration_provider or escalation_provider or signed_integration or recovery_provider or signed_escalation):
             provider_route = ("fallback_targeted" if "handoff" in preflight
                               else "skill")
         elif preflight_action in {"audit", "merge", "cleanup", "recover"}:
@@ -4954,7 +4961,10 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         "profile_id": profile_id, "queue_id": queue.get("id"),
                         "preflight": preflight,
                     }
-            if mode == "auto" or signed_integration or recovery_provider:
+            if "review_escalation" in fallback_lease and not signed_escalation:
+                return {"action": "block", "mode": "tool", "reason": "signed REVIEW escalation provider required",
+                        "profile_id": profile_id, "queue_id": queue.get("id"), "preflight": preflight}
+            if mode == "auto" or signed_integration or recovery_provider or signed_escalation:
                 if stage == "merge" and queue.get("item_blockers") is True:
                     from .pipeline_item_holds import register_target
                     target = fallback_lease["target"]
@@ -4982,6 +4992,15 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         "--profile", profile_id, "--number", str(target["number"]),
                         "--from", target["head"], *gate_command[-2:]]
                 pre_review_guard = ""
+                if signed_escalation:
+                    pre_review_guard = (
+                        "Выполни одно полное содержательное ревью только назначенного PR и HEAD. "
+                        "Сверь историю завершённых кругов и отдельно число отрицательных заключений. "
+                        "Соблюдай канонические правила эскалации при новом блокирующем замечании, "
+                        "лимит доработок и парковку. Число прошлых кругов само по себе не задаёт вердикт. "
+                        "Не используй быстрый complete review, не принимай продуктовых решений, "
+                        "не добавляй ship и не выполняй MERGE.\n\n"
+                    )
                 if fallback_lease.get("review_recovery"):
                     ids = fallback_lease["review_recovery"]
                     pre_review_guard = (
@@ -5239,6 +5258,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     "gate_command": gate_command, "target": preflight["target"],
                     **({"integration_review_provider": signed_integration} if signed_integration else {}),
                     **({"review_recovery_provider": recovery_provider} if recovery_provider else {}),
+                    **({"review_escalation_provider": signed_escalation} if signed_escalation else {}),
                     "fallback_reason": preflight_reason, "profile_id": profile_id,
                     "queue_id": queue.get("id"), "preflight": preflight,
                     **({"review_routing_protocol": "review-routing-v1"} if typed_queue else {}),
