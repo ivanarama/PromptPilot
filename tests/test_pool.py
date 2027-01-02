@@ -1352,6 +1352,30 @@ def test_integration_first_requires_two_matching_elections(hub, tmp_path, monkey
         first.close(None, False)
 
 
+def test_exclusive_review_keeps_target_and_respects_contributors(hub, tmp_path):
+    from types import SimpleNamespace
+    server, _, req = hub
+    req(None, "assign", node="second", stages=["review"])
+    req(None, "schedule", repo=REPO, stage="review", cooldown=0, enabled=True)
+    ticket = req(1, "claim", **offer("review", False), signed_review=True)["ticket"]
+    feeds = []
+    server.team = SimpleNamespace(path=tmp_path/"team.db",
+                                  call=lambda action, data: feeds.append((action, data["items"])))
+    with sqlite3.connect(server.team.path) as db:
+        db.execute("CREATE TABLE jobs(repo,number,stage,state,automatic,member,finished)")
+        db.execute("INSERT INTO jobs VALUES(?,43,'review','running',1,7,NULL)", (REPO,))
+        db.commit()
+        bind = dict(ticket=ticket, exclusive=True, number=43, revision="a"*40)
+        assert not req(1, "bind", **bind)["ok"]
+        db.execute("UPDATE jobs SET state='queued',member=NULL")
+        db.commit()
+        assert req(1, "bind", **bind) == {"ok": True, "exclusive_target": [43, "a"*40]}
+        assert db.execute("SELECT state FROM jobs").fetchone()[0] == "cancelled"
+    assert "wait" in req(0, "claim", **offer())
+    req(0, "catalog", captured=int(pool.time.time()), entries={"review": [43, 44]})
+    assert feeds == [("sync", [44])]
+
+
 def test_pair_respects_contributor_assignments(hub, tmp_path):
     import sqlite3
     from types import SimpleNamespace

@@ -590,8 +590,14 @@ class Coordinator:
                     if db.execute("SELECT 1 FROM runs WHERE repo=? AND id<>? AND finished IS NULL",
                                   (run["repo"], rid)).fetchone():
                         return {"ok": False}
-                    db.execute("UPDATE runs SET phase='running',exact=0,seen=? WHERE id=?", (now, rid))
-                    return {"ok": True}
+                    if "number" not in data and "revision" not in data:
+                        db.execute("UPDATE runs SET phase='running',exact=0,seen=? WHERE id=?", (now, rid))
+                        return {"ok": True}
+                    if (data.get("integration") or type(data.get("number")) is not int
+                            or not isinstance(data.get("revision"), str) or self.node_paused(db, name)
+                            or not db.execute("SELECT 1 FROM queue WHERE repo=? AND stage='review' AND enabled",
+                                              (run["repo"],)).fetchone()):
+                        return {"ok": False}
                 if data.get("integration") is True:
                     require(run["stage"] == "review")
                     other = db.execute("""SELECT * FROM runs WHERE repo=? AND id<>? AND finished IS NULL
@@ -624,12 +630,16 @@ class Coordinator:
                     require(number not in pool_flow.excluded(self.fix_routes, run["repo"], name))
                     require(not any(item["repo"] == run["repo"] and item["number"] == number
                                     for item in self.fix_cooldowns(db, now)))
-                if pair:
+                if pair or data.get("exclusive") is True:
                     try:
                         if number in self.assigned_reviews(run["repo"], now, reserve=number):
                             return {"ok": False}
                     except sqlite3.Error:
                         return {"ok": False}
+                if data.get("exclusive") is True:
+                    db.execute("""UPDATE runs SET phase='running',exact=0,number=?,revision=?,seen=?
+                                  WHERE id=?""", (number, revision, now, rid))
+                    return {"ok": True, "exclusive_target": [number, revision]}
                 # A different PR can be admitted only after the first election is durable.
                 db.execute("UPDATE runs SET phase='running',number=?,revision=? WHERE id=?",
                            (number, revision, rid))
@@ -763,8 +773,12 @@ class Coordinator:
                     try:
                         for stage in ("triage", "plan", "review"):
                             if stage in entries:
-                                self.team.call("sync", dict(repo=repo, stage=stage, captured=captured,
-                                    items=[abs(i) for i in entries[stage] if (i>0) == (stage=="review")]))
+                                items = [abs(i) for i in entries[stage] if (i>0) == (stage=="review")]
+                                if stage == "review" and items:
+                                    busy = {r[0] for r in db.execute("""SELECT number FROM runs WHERE repo=?
+                                        AND stage='review' AND finished IS NULL AND number IS NOT NULL""", (repo,))}
+                                    items = [n for n in items if n not in busy]
+                                self.team.call("sync", dict(repo=repo, stage=stage, captured=captured, items=items))
                     except (sqlite3.Error, ValueError):
                         print("Team catalog sync deferred", file=sys.stderr)
                 # A foreground scan also satisfies the background discovery interval.
