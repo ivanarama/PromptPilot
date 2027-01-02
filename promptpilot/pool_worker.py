@@ -725,6 +725,23 @@ class Attempt:
             pair = self.paired_review
             if pair and (integration or recovery or preflight.get("action") != "audit"):
                 return False
+            from .fallback_handoff import REVIEW_ESCALATION
+            if "handoff" in preflight and (route.get("review_escalation_provider")
+                                           or preflight.get("reason") == REVIEW_ESCALATION):
+                from .fallback_handoff import validate
+                lease = validate(preflight, "review")
+                target = lease["target"]
+                if (pair or integration or recovery or not route.get("review_escalation_provider")
+                        or not lease.get("review_escalation") or route.get("mode") != "skill"
+                        or route.get("target") != target or not route.get("next_already_run")
+                        or not route.get("gate_command")
+                        or lease["repository"].lower() != self.client.config["repository"]
+                        or target["number"] in self.excluded):
+                    return False
+                response = self.client.call("bind", ticket=self.ticket, exclusive=True,
+                                            number=target["number"], revision=target["head"])
+                return (response.get("ok") is True
+                        and response.get("exclusive_target") == [target["number"], target["head"]])
             if recovery or integration and "handoff" in preflight:
                 if recovery and (integration or "handoff" not in preflight):
                     return False
