@@ -121,6 +121,12 @@ def main():
                 report['reviews']=team_refill.coordinator_reviews(db,read,ROOT/'pool.sqlite',gateway.cache)
             except Exception as exc:
                 report['review_error']=type(exc).__name__
+            if policy.get('advisory_plans'):
+                try:
+                    report['plans']=team_refill.coordinator_plans(
+                        db,read,ROOT/'pool.sqlite',policy['advisory_plans'])
+                except Exception as exc:
+                    report['plan_error']=type(exc).__name__
             try:
                 def send(candidates=None):
                     return team_refill.manage(db,candidates,coordinator=True)
