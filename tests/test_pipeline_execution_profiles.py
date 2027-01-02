@@ -50,3 +50,13 @@ def test_profile_apply_is_atomic(configured, monkeypatch):
         profiles.save("example", "basic", configured, activate=True)
     assert len(calls) == 2
     assert profiles.read("example") == before
+
+@pytest.mark.parametrize("mode", ["flash-community", "terra-community"])
+def test_community_is_opt_in(configured, mode):
+    with pytest.raises(ValueError, match="простые"):
+        profiles.save("example", "pilot", configured, fix_route=profiles.FixRoute(mode=mode))
+    route = profiles.FixRoute(mode=mode, scope="simple", scouts=["review", "review"])
+    saved = profiles.save("example", "pilot", configured, fix_route=route)
+    assert saved["active"] is None and saved["fix_routes"]["pilot"]["scouts"] == ["review"]
+    profiles.save("example", "pilot", None, activate=True)
+    assert profiles.active_fix_route("example")["mode"] == mode

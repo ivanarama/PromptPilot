@@ -18,7 +18,8 @@ class ExecutionRole(BaseModel):
 
 class FixRoute(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    mode: Literal["off", "flash", "flash-zodchi"]
+    mode: Literal["off", "flash", "flash-zodchi", "terra-community", "flash-community"]
+    scouts: list[Literal["triage", "plan", "fix", "review", "merge", "tail"]] = Field(default_factory=list)
     issues: list[int] = Field(default_factory=list)
     scope: Literal["reviewed", "simple"] = "reviewed"
     max_files: int = Field(default=2, ge=1, le=3)
@@ -84,7 +85,7 @@ def _delegations(project):
             item = json.loads(path.read_text(encoding="utf-8"))
             rows.append({key: item.get(key) for key in (
                 "issue", "model", "at", "candidate_ready", "executor", "mode",
-                "phase", "checks", "usage", "pilot", "decision", "reason", "scope",
+                "phase", "checks", "usage", "tests_pending", "stage", "attempts", "model_seconds", "pilot", "decision", "reason", "scope",
             )})
         except (OSError, ValueError, AttributeError):
             continue
@@ -139,6 +140,10 @@ def save(profile_id, name, roles, *, activate=False, fix_route=None):
             config = project.get("fix_delegation")
             if not config:
                 raise ValueError("Делегирование FIX для этого проекта не настроено")
+            if fix_route.mode.endswith("-community") and fix_route.scope != "simple":
+                raise ValueError("Community поддерживает только простые исправления")
+            if not set(fix_route.scouts) <= set(queues):
+                raise ValueError("Неизвестный этап для поиска Luna")
             allowed = config.get("zodchi_issues" if fix_route.mode == "flash-zodchi" else "issues", [])
             issues = sorted(set(fix_route.issues)) if fix_route.mode != "off" else []
             if fix_route.mode != "off" and fix_route.scope == "reviewed" and (
@@ -146,6 +151,7 @@ def save(profile_id, name, roles, *, activate=False, fix_route=None):
             ):
                 raise ValueError("Выбери проверенные заявки, доступные для этого режима")
             route = fix_route.model_copy(update={
+                "scouts": sorted(set(fix_route.scouts)),
                 "issues": issues if fix_route.scope == "reviewed" else [],
             }).model_dump()
         if not activate and state["active"] == name and (
