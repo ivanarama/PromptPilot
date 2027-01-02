@@ -54,8 +54,16 @@ def test_refresh_plan_offers(tmp_path, monkeypatch):
 
     assert run() == [1, 2]
     assert not mod.coordinator_plans(db, lambda _: 1/0, pool, [1, 2])
-    now[0] += 160
+    now[0] += 120
+    with sqlite3.connect(pool) as conn:
+        conn.execute("INSERT INTO runs VALUES(?,'fix',NULL,NULL)", (repo,))
     assert run() == [1, 2]
+    now[0] += 120
+    with sqlite3.connect(pool) as conn:
+        conn.execute("UPDATE runs SET number=1")
+    assert run() == [2]
+    with sqlite3.connect(pool) as conn:
+        conn.execute("DELETE FROM runs")
     assert db.execute("SELECT count(*) FROM jobs").fetchone() == (5,)
     assert db.execute("SELECT created FROM jobs WHERE number=4").fetchone() == (1,)
     now[0] += 160
@@ -67,7 +75,7 @@ def test_refresh_plan_offers(tmp_path, monkeypatch):
         return github(path)
 
     assert run(take) == [2]
-    assert db.execute("SELECT created FROM jobs WHERE number=1").fetchone() == (10160,)
+    assert db.execute("SELECT created FROM jobs WHERE number=1").fetchone() == (10120,)
     now[0] += 160
     with sqlite3.connect(pool) as conn:
         conn.execute("INSERT INTO runs VALUES(?,'plan',NULL,NULL)", (repo,))

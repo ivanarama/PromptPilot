@@ -220,7 +220,7 @@ def coordinator_plans(db, github, pool_path, allowed):
         if not db.execute("SELECT 1 FROM feeds WHERE repo=? AND stage='plan'", (REPO,)).fetchone():
             return set()
         if db.execute("""SELECT 1 FROM pool.runs WHERE repo=? AND finished IS NULL
-                AND (stage='plan' OR (stage='fix' AND number IS NULL))""", (REPO,)).fetchone():
+                AND stage='plan'""", (REPO,)).fetchone():
             return set()
         # The Mac can publish a fresher partial report with no PLAN queue.
         # Only the latest report that actually supplies this stage nominates issues.
@@ -247,7 +247,7 @@ def coordinator_plans(db, github, pool_path, allowed):
         wanted = eligible(start)
         if not wanted or all(db.execute("""SELECT 1 FROM jobs WHERE repo=? AND number=? AND stage='plan'
                 AND state='queued' AND automatic=1 AND member IS NULL AND created BETWEEN ? AND ?""",
-                (REPO, n, start-120, start)).fetchone() for n in wanted):
+                (REPO, n, start-90, start)).fetchone() for n in wanted):
             return []
         base = "repos/" + REPO
         project = github(base)
