@@ -208,6 +208,82 @@ def advisory_heads(mirror, now):
             and re.fullmatch('[a-f0-9]{40}', row.get('head') or '')}
 
 
+def coordinator_plans(db, github, pool_path, allowed):
+    """Refresh nominated public advisory PLAN jobs without extending the five-minute claim window."""
+    if not allowed:
+        return []
+    if (not isinstance(allowed, list) or len(allowed) > 20
+            or any(type(n) is not int or not 0 < n < 10**9 for n in allowed)):
+        raise ValueError("expected up to 20 issue numbers in advisory_plans")
+
+    def eligible(now):
+        if not db.execute("SELECT 1 FROM feeds WHERE repo=? AND stage='plan'", (REPO,)).fetchone():
+            return set()
+        if db.execute("""SELECT 1 FROM pool.runs WHERE repo=? AND finished IS NULL
+                AND (stage='plan' OR (stage='fix' AND number IS NULL))""", (REPO,)).fetchone():
+            return set()
+        # The Mac can publish a fresher partial report with no PLAN queue.
+        # Only the latest report that actually supplies this stage nominates issues.
+        for report, in db.execute("""SELECT i.report FROM pool.intake i JOIN pool.nodes n ON i.name=n.name
+                WHERE n.repo=? AND i.captured BETWEEN ? AND ? ORDER BY i.captured DESC, i.name""",
+                                  (REPO, now-3600, now)):
+            stage = json.loads(report)["stages"].get("plan")
+            if stage is not None:
+                numbers = {-item[0] for item in stage["items"] if type(item[0]) is int and item[0] < 0}
+                break
+        else:
+            return set()
+        return {n for n in numbers.intersection(allowed) if not db.execute("""
+            SELECT 1 FROM team_exclusions WHERE repo=? AND number=?
+            UNION ALL SELECT 1 FROM pool.runs WHERE repo=? AND number=? AND finished IS NULL
+            UNION ALL SELECT 1 FROM jobs WHERE repo=? AND number=? AND
+                ((state!='cancelled' AND NOT (stage='plan' AND state='queued' AND automatic=1 AND member IS NULL))
+                 OR (state='cancelled' AND member IS NOT NULL AND finished>?))""",
+            (REPO, n, REPO, n, REPO, n, now-86400)).fetchone()}
+
+    db.execute("ATTACH DATABASE ? AS pool", (pool_path.resolve().as_uri()+"?mode=ro",))
+    try:
+        start = int(time.time())
+        wanted = eligible(start)
+        if not wanted or all(db.execute("""SELECT 1 FROM jobs WHERE repo=? AND number=? AND stage='plan'
+                AND state='queued' AND automatic=1 AND member IS NULL AND created BETWEEN ? AND ?""",
+                (REPO, n, start-120, start)).fetchone() for n in wanted):
+            return []
+        base = "repos/" + REPO
+        project = github(base)
+        if project.get("private") is not False or project.get("full_name") != REPO:
+            return []
+        verified = set()
+        for row in github(base+"/issues?state=open&labels=approved,plan-needed&per_page=100"):
+            n = row["number"]
+            if (type(n) is not int or n not in wanted or "pull_request" in row
+                    or row.get("repository_url") != "https://api.github.com/"+base
+                    or row.get("state") != "open" or row.get("locked") is not False or row.get("assignees") != []):
+                continue
+            labels = {label["name"] for label in row["labels"]}
+            decisions = [v for v in labels if v.startswith("decision:")]
+            if ({"approved", "plan-needed"} <= labels
+                    and not labels & {"manual", "hold", "needs-decision", "plan-in-review", "ready-fix"}
+                    and len(decisions) == 1 and re.fullmatch("decision:[1-9][0-9]*", decisions[0])
+                    and sum(v.startswith("queue:p") for v in labels) <= 1):
+                verified.add(n)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            if not 0 <= now-start < 90:
+                return []
+            result = sorted(wanted & verified & eligible(now))
+            for n in result:
+                if not db.execute("""UPDATE jobs SET created=max(created,?) WHERE repo=? AND stage='plan'
+                        AND number=? AND state='queued' AND automatic=1 AND member IS NULL""",
+                        (start, REPO, n)).rowcount:
+                    db.execute("""INSERT INTO jobs(repo,stage,number,state,created,automatic)
+                        VALUES(?,'plan',?,'queued',?,1)""", (REPO, n, start))
+            return result
+    finally:
+        db.execute("DETACH DATABASE pool")
+
+
 def coordinator_reviews(db, github, pool_path, mirror=None):
     db.execute("ATTACH DATABASE ? AS pool", (pool_path.resolve().as_uri()+"?mode=ro",))
     try:

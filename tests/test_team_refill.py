@@ -4,6 +4,82 @@ from promptpilot import pool_team, team_worker
 from tools import team_refill as mod
 
 
+def test_refresh_plan_offers(tmp_path, monkeypatch):
+    import json
+    now = [10000]
+    monkeypatch.setattr(mod.time, "time", lambda: now[0])
+    repo = mod.REPO
+    pool = tmp_path / "pool.sqlite"
+    with sqlite3.connect(pool) as conn:
+        conn.executescript("""
+            CREATE TABLE nodes(name,repo);
+            CREATE TABLE intake(name,captured,report);
+            CREATE TABLE runs(repo,stage,number,finished);
+        """)
+        for node, stages in [("laptop", {"plan": {"items": [[-n] for n in range(1, 12)]}}), ("mac", {})]:
+            conn.execute("INSERT INTO nodes VALUES(?,?)", (node, repo))
+            conn.execute("INSERT INTO intake VALUES(?,?,?)", (node, 9900 if stages else 9950, json.dumps({"stages": stages})))
+    db = sqlite3.connect(":memory:", uri=True)
+    db.executescript("""
+        CREATE TABLE feeds(repo,stage);
+        CREATE TABLE team_exclusions(repo,number);
+        CREATE TABLE jobs(repo,stage,number,state,automatic,member,created,finished);
+    """)
+    db.execute("INSERT INTO feeds VALUES(?,'plan')", (repo,))
+    db.execute("INSERT INTO team_exclusions VALUES(?,3)", (repo,))
+    for n, state, auto in [(4, "queued", 0), (5, "submitted", 1), (6, "running", 1)]:
+        db.execute("INSERT INTO jobs VALUES(?,'plan',?,?,?,NULL,1,NULL)", (repo, n, state, auto))
+    db.commit()
+
+    def github(path):
+        if path == "repos/"+repo:
+            return dict(full_name=repo, private=False)
+        assert "approved,plan-needed" in path
+        rows = []
+        for n in range(1, 13):
+            labels = ["approved", "plan-needed", "decision:1"]
+            if n == 7:
+                labels.append("hold")
+            if n == 8:
+                labels.append("decision:2")
+            row = dict(number=n, repository_url="https://api.github.com/repos/"+repo, state="open",
+                       locked=n == 9, assignees=[{}] if n == 10 else [], labels=[dict(name=k) for k in labels])
+            if n == 11:
+                row["pull_request"] = {}
+            rows.append(row)
+        return rows
+
+    def run(read=github):
+        return mod.coordinator_plans(db, read, pool, list(range(1, 13)))
+
+    assert run() == [1, 2]
+    assert not mod.coordinator_plans(db, lambda _: 1/0, pool, [1, 2])
+    now[0] += 160
+    assert run() == [1, 2]
+    assert db.execute("SELECT count(*) FROM jobs").fetchone() == (5,)
+    assert db.execute("SELECT created FROM jobs WHERE number=4").fetchone() == (1,)
+    now[0] += 160
+
+    def take(path):
+        if "issues?" in path:
+            with db:
+                db.execute("UPDATE jobs SET state='running',member=7 WHERE number=1")
+        return github(path)
+
+    assert run(take) == [2]
+    assert db.execute("SELECT created FROM jobs WHERE number=1").fetchone() == (10160,)
+    now[0] += 160
+    with sqlite3.connect(pool) as conn:
+        conn.execute("INSERT INTO runs VALUES(?,'plan',NULL,NULL)", (repo,))
+    assert not run(lambda _: 1/0)
+    with sqlite3.connect(pool) as conn:
+        conn.execute("DELETE FROM runs")
+    assert not run(lambda _: {"private": True})
+    now[0] += 3600
+    assert not run(lambda _: 1/0)
+    db.close()
+
+
 def test_wake_review_without_blocking_on_triage(tmp_path, monkeypatch):
     import sys
     from types import SimpleNamespace
