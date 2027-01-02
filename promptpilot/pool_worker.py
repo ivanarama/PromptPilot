@@ -738,7 +738,10 @@ class Attempt:
                         or lease["repository"].lower() != self.client.config["repository"]
                         or target["number"] in self.excluded):
                     return False
-                return self.client.call("bind", ticket=self.ticket, exclusive=True)["ok"]
+                response = self.client.call("bind", ticket=self.ticket, exclusive=True,
+                                            number=target["number"], revision=target["head"])
+                return (response.get("ok") is True
+                        and response.get("exclusive_target") == [target["number"], target["head"]])
             if recovery or integration and "handoff" in preflight:
                 if recovery and (integration or "handoff" not in preflight):
                     return False

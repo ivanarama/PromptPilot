@@ -823,8 +823,11 @@ def test_pool_signed_escalation_after_unavailable_head(tmp_path, monkeypatch, ex
                              call=lambda op, **kw: calls.append((op, kw)) or {"ok": True})
     attempt = SimpleNamespace(stage="review", review=True, ticket="t", client=client,
                               excluded=[42], paired_review=None)
+    assert not pool_worker.Attempt.confirm(attempt, task, route)  # old coordinator
+    calls.clear()
+    client.call = lambda op, **kw: calls.append((op, kw)) or {"ok": True, "exclusive_target": [43, HEAD]}
     assert pool_worker.Attempt.confirm(attempt, task, route)
-    assert calls == [("bind", {"ticket": "t", "exclusive": True})]
+    assert calls == [("bind", {"ticket": "t", "exclusive": True, "number": 43, "revision": HEAD})]
     attempt.excluded.append(43)
     assert not pool_worker.Attempt.confirm(attempt, task, route)
     attempt.excluded.clear()
