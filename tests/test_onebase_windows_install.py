@@ -40,7 +40,12 @@ assert db.is_paused()
 assert len(db.list_series()) == 6 and all(item['paused'] for item in db.list_series())
 state = profiles.read('onebase')
 assert state['active'] == 'economy'
-assert set(state['profiles']) == {'full','economy','flash','flash-auto'}
+assert set(state['profiles']) == {'full','economy','flash','flash-auto','community-pilot'}
+assert state['profiles']['community-pilot'] == state['profiles']['economy']
+assert state['fix_routes']['community-pilot']['mode'] == 'terra-community'
+assert state['fix_routes']['community-pilot']['scope'] == 'simple'
+assert all(not route['scouts'] for route in state['fix_routes'].values())
+assert all((root / file).is_file() for file in install.FILES)
 assert profiles.active_fix_route('onebase')['mode'] == 'off'
 assert all(p['review']['provider']=='onebase-codex-review' for p in state['profiles'].values())
 assert pi._github_budget_policy(pi._profiles()['onebase'])['verify_rest_core']
