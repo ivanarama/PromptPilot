@@ -3490,12 +3490,21 @@ function pipelineExecutionSchedule(queue) {
 function pipelineFixRouteFields(config, route) {
   const model = esc(config.model);
   return `<section class="pipeline-fix-route" aria-labelledby="pipelineFixRouteTitle">
-    <h4 id="pipelineFixRouteTitle">Делегирование FIX</h4>
-    <label class="pipeline-fix-route-select">Кто готовит патч
+    <h4 id="pipelineFixRouteTitle">Помощники внутри этапов</h4>
+    <fieldset id="pipelineScouts">
+      <legend>Luna high для поиска по выбранным фрагментам</legend>
+      <div class="pipeline-fix-issues">${['triage','plan','fix','review','merge','tail'].map(stage => `<label>
+        <input type="checkbox" data-scout="${stage}"${route.scouts?.includes(stage) ? ' checked' : ''}>${stage.toUpperCase()}
+      </label>`).join('')}</div>
+      <p class="pipeline-config-hint">Один дополнительный вызов по решению основной модели. Итог проверяет основной исполнитель.</p>
+    </fieldset>
+    <label class="pipeline-fix-route-select">Кто готовит патч FIX
       <select id="pipelineFixMode">
         <option value="off"${route.mode === 'off' ? ' selected' : ''}>Основная модель</option>
         <option value="flash"${route.mode === 'flash' ? ' selected' : ''}>DeepSeek V4.1 Flash Free</option>
-        <option value="flash-zodchi"${route.mode === 'flash-zodchi' ? ' selected' : ''}>DeepSeek V4.1 Flash Free + Зодчий</option>
+        <option value="flash-zodchi"${route.mode === 'flash-zodchi' ? ' selected' : ''}>DeepSeek V4.1 Flash Free + Зодчий 1</option>
+        <option value="terra-community"${route.mode === 'terra-community' ? ' selected' : ''}>Terra medium + Зодчий 2</option>
+        <option value="flash-community"${route.mode === 'flash-community' ? ' selected' : ''}>DeepSeek Flash + Зодчий 2</option>
       </select>
     </label>
     <div id="pipelineFixRule">
@@ -3528,6 +3537,9 @@ function updatePipelineFixFields(config) {
   const hint = document.getElementById('pipelineFixHint');
   const update = chooseDefaults => {
     const mode = select.value;
+    const community = mode.endsWith('-community');
+    scope.disabled = community;
+    if (community) scope.value = 'simple';
     const simple = scope.value === 'simple';
     const allowed = (mode === 'flash-zodchi' ? config.zodchi_issues : config.issues) || [];
     const inputs = [...fieldset.querySelectorAll('[data-fix-issue]')];
@@ -3540,7 +3552,9 @@ function updatePipelineFixFields(config) {
     if (chooseDefaults && !inputs.some(input => !input.disabled && input.checked)) {
       for (const input of inputs) if (!input.disabled) input.checked = true;
     }
-    hint.textContent = mode !== 'off' && simple
+    hint.textContent = community
+      ? 'Простые исправления Go. Нужны Зодчий Community 2.0.1 и gofmt. Проверяется только текст и синтаксис. Тесты обязательны у основного исполнителя.'
+      : mode !== 'off' && simple
       ? 'Подходят локальные исправления Go с понятным воспроизведением и существующим тестом вне редактируемых файлов. Остальные задачи ведёт основная модель.'
       : {
       'off': 'FIX выполняет модель из таблицы выше.',
@@ -3588,9 +3602,12 @@ function renderPipelineExecutionProfiles(name) {
     ${data.delegations?.length ? `<details class="pipeline-config-log"><summary>Делегированные задания (${data.delegations.length})</summary>
       <ul>${data.delegations.map(item => {
         const checks = Array.isArray(item.checks) ? item.checks : [];
-        const tokens = item.usage?.inputTokens;
-        const status = item.candidate_ready ? 'Патч готов к ревью' : item.decision === 'fallback' ? 'Возврат основной модели' : 'Патча нет';
-        return `<li>#${esc(String(item.issue))}${item.pilot ? ' · пилот' : ''} · ${esc(item.executor === 'zodchi' ? 'Зодчий ' + item.mode : 'Flash')} · ${esc(item.model || '')} · ${esc(item.at || '')} · ${status}${checks.length ? ' · проверки ' + checks.filter(check => check.code === 0).length + '/' + checks.length : ''}${Number.isInteger(tokens) ? ' · ' + tokens.toLocaleString('ru-RU') + ' входных токенов' : ''}${item.reason ? `<div class="pipeline-config-hint">${esc(item.reason)}</div>` : ''}</li>`;
+        const tokens = item.usage?.inputTokens ?? item.usage?.input_tokens;
+        const cached = item.usage?.cached_input_tokens;
+        const extra = (Number.isInteger(cached) ? ' · из кэша ' + cached.toLocaleString('ru-RU') : '') +
+          (Number.isFinite(item.model_seconds) ? ' · ' + item.model_seconds + ' с' : '');
+        const status = item.decision === 'advice' ? 'Подсказка получена' : item.tests_pending && item.candidate_ready ? 'Синтаксис проверен, нужны тесты' : item.candidate_ready ? 'Патч готов к ревью' : item.decision === 'fallback' ? 'Возврат основной модели' : 'Патча нет';
+        return `<li>#${esc(String(item.issue))}${item.pilot ? ' · пилот' : ''} · ${esc(item.stage || (item.executor === 'zodchi' ? 'Зодчий ' + item.mode : 'Flash'))} · ${esc(item.model || '')} · ${esc(item.at || '')} · ${status}${checks.length ? ' · проверки ' + checks.filter(check => check.code === 0).length + '/' + checks.length : ''}${Number.isInteger(tokens) ? ' · ' + tokens.toLocaleString('ru-RU') + ' входных токенов' : ''}${extra}${item.reason ? `<div class="pipeline-config-hint">${esc(item.reason)}</div>` : ''}</li>`;
       }).join('')}</ul>
     </details>` : ''}
     </section>`;
@@ -3627,6 +3644,7 @@ async function savePipelineExecutionProfile(activate) {
   const fixMode = document.getElementById('pipelineFixMode');
   const fixRoute = fixMode ? {
     mode: fixMode.value,
+    scouts: [...document.querySelectorAll('#pipelineScouts input:checked')].map(el => el.dataset.scout),
     scope: document.getElementById('pipelineFixScope').value,
     max_files: Number(document.getElementById('pipelineFixMaxFiles').value),
     issues: [...document.querySelectorAll('#pipelineFixIssues input:checked:not(:disabled)')]

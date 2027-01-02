@@ -3,6 +3,7 @@ from argparse import ArgumentParser
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from tempfile import mkdtemp
+import shutil
 import hashlib
 import json
 import os
@@ -113,6 +114,14 @@ def prepare_candidate(args, route, folder, receipt):
                 raise ValueError("The active route requires a Zodchi verification profile")
     if profile and permitted(json.loads(profile.read_text(encoding="utf-8-sig"))) != paths:
         raise ValueError("Zodchi profile must match the approved Flash paths")
+    if route["mode"].endswith("-community"):
+        if not checks or any(f.endswith("_test.go") for f in paths):
+            raise ValueError("Community requires a simple non-test change")
+        import community_text
+        from stage_scout import reserve
+        community_text.preflight(PILOT / "zodchi-community.exe")
+        reserve("fix", route, "candidate")
+        receipt.update(stage="FIX", executor="community")
     receipt["decision"] = "delegated"
     return generate_candidate(checkout, revision, spec, paths, checks, profile, folder, receipt)
 
@@ -141,12 +150,14 @@ def main():
         receipt["candidate_ready"] = True
         receipt["sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
         print(output)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         receipt["decision"] = "fallback"
         reason = str(exc).splitlines()[0][:260] if isinstance(exc, ValueError) else type(exc).__name__
         receipt["reason"] = f"{receipt['reason']} · {reason}" if "reason" in receipt else reason
         raise SystemExit(f"Продолжить основной моделью. Квитанция: {folder}") from exc
     finally:
+        if route["mode"].endswith("-community"):
+            shutil.rmtree(folder / "checkout", ignore_errors=True)
         temporary = folder / "receipt.tmp"
         temporary.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(folder / "receipt.json")
@@ -160,6 +171,24 @@ def generate_candidate(checkout, revision, spec, paths, checks, profile, folder,
     git(working, "remote", "remove", "origin")
     if git(working, "rev-parse", "HEAD").decode().strip() != revision:
         raise ValueError("Delegation checkout does not match the selected commit")
+    community = receipt.get("mode", "").endswith("-community")
+    if community:
+        from zodchi_fix import file_bytes
+        before = {f: file_bytes(working, f).decode("utf-8") for f in sorted(paths)}
+        if receipt["mode"] == "terra-community":
+            import bounded_codex
+            import community_text
+            from stage_scout import client
+            receipt["model"] = bounded_codex.TERRA
+            changes = bounded_codex.suggest(client(), bounded_codex.TERRA,
+                {**spec, "sources": before}, folder, receipt)
+            after = bounded_codex.edited(before, changes)
+            community_text.check(PILOT / "zodchi-community.exe", folder, before, after, receipt)
+            for f, text in after.items():
+                (working / f).write_bytes(text.encode())
+            output = folder / "changes.patch"
+            output.write_bytes(git(working, "diff", "--binary", "HEAD", "--", *changed_files(working, paths)))
+            return output
     env = dict(os.environ)
     for name in ("DATA", "CONFIG", "STATE", "CACHE"):
         env[f"XDG_{name}_HOME"] = str(folder / name.lower())
@@ -189,6 +218,13 @@ def generate_candidate(checkout, revision, spec, paths, checks, profile, folder,
     patch = git(working, "diff", "--binary", "HEAD", "--", *changed)
     output = folder / "changes.patch"
     output.write_bytes(patch)
+    if community:
+        import community_text
+        after = {f: file_bytes(working, f).decode("utf-8") for f in before}
+        community_text.check(PILOT / "zodchi-community.exe", folder, before, after, receipt)
+        if git(working, "diff", "--binary", "HEAD", "--", *changed_files(working, paths)) != patch:
+            raise ValueError("Community input changed")
+        return output
     if profile:
         command = [sys.executable, str(ROOT / "zodchi_fix.py"), "apply",
                    "--issue", str(receipt["issue"]), "--checkout", str(checkout),
