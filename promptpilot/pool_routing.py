@@ -37,7 +37,14 @@ def load(path, stages):
         raise ValueError("invalid dispatch policies")
     for repo, rule in policies.items():
         if (not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", repo)
-                or not isinstance(rule, dict) or set(rule) - {"defer_human_issues"} != {"order", "max_parallel", "adaptive"}
+                or not isinstance(rule, dict) or set(rule) - {
+                    "defer_human_issues", "human_issue_wait_seconds", "triage_quiet_seconds"
+                } != {"order", "max_parallel", "adaptive"}
+                or type(rule.get("triage_quiet_seconds", 0)) is not int
+                or not 0 <= rule.get("triage_quiet_seconds", 0) <= 21600
+                or type(rule.get("human_issue_wait_seconds", 14400)) is not int
+                or not 14400 <= rule.get("human_issue_wait_seconds", 14400) <= 86400
+                or ("human_issue_wait_seconds" in rule and not rule.get("defer_human_issues"))
                 or type(rule.get("defer_human_issues", False)) is not bool
                 or type(rule["max_parallel"]) is not int or not 1 <= rule["max_parallel"] <= 3
                 or type(rule["adaptive"]) is not bool or not isinstance(rule["order"], dict)
@@ -257,6 +264,49 @@ def companion(db, repo, owner, mirror, now, stale, excluded):
                   if n not in excluded and current(n, sha)]
     if candidates:
         return {"owner": [number, head], "targets": candidates}
+
+
+def quiet_triage(db, repo, mirror, now, seconds):
+    """Bound scheduling only. Never decide a route, consume a request or renew the timer."""
+    if (not seconds or not isinstance(mirror, dict) or mirror.get("repo") != repo
+            or any(type(mirror.get(k)) is not int or mirror[k] <= 0
+                   for k in ("captured", "last_event", "scanned", "generation"))
+            or not fresh(mirror, now) or mirror.get("changed") != []
+            or mirror["last_event"] > mirror["captured"]
+            or not isinstance(mirror.get("rows"), dict)):
+        return False
+    last = db.execute("""SELECT started,finished,status,result,phase FROM runs
+        WHERE repo=? AND stage='triage' ORDER BY id DESC LIMIT 1""", (repo,)).fetchone()
+    if not last:
+        return False
+    started, finished, status, result, phase = last
+    if (phase != "done" or status != "completed" or result != "ПУСТО"
+            or not started or not finished or not started < finished < mirror["captured"]
+            or now - finished >= seconds or db.execute(
+                "SELECT 1 FROM requests WHERE repo=? AND stage='triage'", (repo,)).fetchone()):
+        return False
+    # An interrupted route can be hidden behind an exclusion label. Require the
+    # previous full scan and no updated issue, including excluded ones.
+    issues = 0
+    for key, row in mirror["rows"].items():
+        if (not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] <= 0
+                or str(row["number"]) != key or type(row.get("pr")) is not bool):
+            return False
+        if row["pr"]:
+            continue
+        labels = row.get("labels")
+        if (not isinstance(labels, list) or not all(isinstance(s, str) for s in labels)
+                or not set(labels) & {"needs-decision", "approved", "ready-fix", "in-work", "hold", "manual"}
+                or type(row.get("comments")) is not int or row["comments"] < 0):
+            return False
+        try:
+            stamp = datetime.fromisoformat(row["updated"].replace("Z", "+00:00"))
+            if stamp.tzinfo is None or not 0 < stamp.timestamp() < started:
+                return False
+        except (AttributeError, KeyError, ValueError, OverflowError, OSError, TypeError):
+            return False
+        issues += 1
+    return issues > 0
 
 
 def unchanged_fix_issue(row, started):

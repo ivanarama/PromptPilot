@@ -2368,3 +2368,120 @@ def test_waiting_merge_gets_first_idle_slot_before_review(hub, monkeypatch):
     assert req(1, "check", **offer("review", False), signed_review=True)["wait"] == "queued MERGE has priority"
     req(0, "hello", available=[])
     assert req(1, "check", **offer("review", False), signed_review=True)["ok"]
+
+
+@pytest.mark.parametrize("fault", [
+    "quiet", "disabled", "manual", "expired", "stale", "earlier", "broken", "unscanned",
+    "webhook", "missing", "missing-pr", "changed", "invalid-date", "new", "error", "empty",
+])
+def test_triage_only_defers_unchanged_empty_scan(hub, monkeypatch, fault):
+    from datetime import datetime, timezone
+    server, _, req = hub
+    now = int(time.time())
+    stamp = lambda n: datetime.fromtimestamp(n, timezone.utc).isoformat()
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    req(None, "assign", node="first", stages=["triage"])
+    req(None, "schedule", repo=REPO, stage="triage", cooldown=0, enabled=True)
+    rule = dict(order={}, max_parallel=2, adaptive=True)
+    if fault != "disabled":
+        rule["triage_quiet_seconds"] = 14400
+    server.routing[REPO] = rule
+    api = offer("triage", False)
+    first = req(0, "claim", **api)["ticket"]
+    now += 90
+    req(0, "finish", ticket=first, status="completed", result="НЕ СМОГ" if fault=="error" else "ПУСТО")
+    now += 14400 if fault=="expired" else 3600
+    row = dict(number=11, pr=False, updated=stamp(now-3700), comments=4, labels=["approved"])
+    mirror = dict(repo=REPO, mode="app", scanned=1, generation=1, changed=[],
+                  captured=now-10, last_event=now-30, rows={"11":row, "12":dict(number=12,pr=True)})
+    if fault=="manual":
+        req(None, "enqueue", repo=REPO, stage="triage")
+    if fault=="stale":
+        mirror.update(captured=now-901, last_event=now-950)
+    if fault=="earlier":
+        now -= 3500
+        mirror.update(captured=now-100,last_event=now-200)
+    if fault=="broken":
+        mirror["failure"] = "Timeout"
+    if fault=="unscanned":
+        mirror["generation"] = 2
+    if fault=="webhook":
+        mirror["changed"] = [11]
+    if fault=="missing":
+        del mirror["scanned"]
+    if fault=="missing-pr":
+        del row["pr"]
+    if fault=="changed":
+        row["updated"] = stamp(now-15)
+    if fault=="invalid-date":
+        row["updated"] = "bad"
+    if fault=="new":
+        row["labels"] = ["queue:p0"]
+    if fault=="empty":
+        mirror["rows"] = {}
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    api["attempt"] = "124@now"
+    if fault=="quiet":
+        for command in ("check", "claim"):
+            assert req(0, command, **api) == {"wait":"unchanged issues after empty triage"}
+        # A changed excluded issue can have an unfinished route. No timer is renewed.
+        row["updated"] = stamp(now-15)
+    assert req(0, "check", **api)["ok"]
+    assert "ticket" in req(0, "claim", **api)
+
+
+@pytest.mark.parametrize("fault", ["expiry", "update", "other", "pr", "error"])
+def test_extended_wait_needs_unchanged_human_issue(hub, monkeypatch, fault):
+    from datetime import datetime, timezone
+    server, _, req = hub
+    now = int(time.time())
+    monkeypatch.setattr(pool.time, "time", lambda: now)
+    stamp = lambda n: datetime.fromtimestamp(n, timezone.utc).isoformat()
+    server.routing[REPO] = dict(order={}, max_parallel=2, adaptive=True, defer_human_issues=True,
+                                human_issue_wait_seconds=86400)
+    row = dict(number=11, pr=fault=="pr", head="a"*40, updated=stamp(now-30), labels=["approved"], comments=3)
+    mirror = dict(repo=REPO, mode="app", scanned=2, generation=2, changed=[], captured=now,
+                  last_event=now, rows={"11":row})
+    monkeypatch.setattr(pool.pool_meter, "cache", lambda *args: mirror)
+    for attempt in range(2):
+        ticket = req(0, "claim", **{**offer(), "attempt":str(attempt)})["ticket"]
+        req(0, "bind", ticket=ticket, number=11, revision="a"*40)
+        now += 10
+        mirror["captured"] = now
+        req(0, "finish", ticket=ticket, status="completed", result="НЕ СМОГ" if fault=="error" else "НУЖЕН ЧЕЛОВЕК")
+        if fault not in ("pr", "error"):
+            break
+    wait, = req(None, "status")["fix_cooldowns"]
+    if fault in ("pr", "error"):
+        assert wait["until"] == now+14400
+        return
+    assert wait["until"] == now+86400
+    now += 18000
+    assert req(None, "status")["fix_cooldowns"] == [wait]
+    if fault=="expiry":
+        now += 68400
+    if fault=="update":
+        row["updated"] = stamp(now-60)
+        mirror["captured"] = now
+    if fault=="other":
+        reply = req(1, "claim", **offer())
+        assert reply["excluded"] == [11]
+        req(1, "bind", ticket=reply["ticket"], number=12, revision="b"*40)
+        req(1, "finish", ticket=reply["ticket"], status="completed", result="ГОТОВО")
+        assert req(None, "status")["fix_cooldowns"] == [wait]
+        return
+    assert not req(None, "status")["fix_cooldowns"]
+
+
+def test_quiet_intervals_require_explicit_valid_policy(tmp_path):
+    cfg = tmp_path/"dispatch-policy.json"
+    valid = dict(order={}, max_parallel=2, adaptive=True, defer_human_issues=True,
+                 triage_quiet_seconds=14400, human_issue_wait_seconds=86400)
+    cfg.write_text(json.dumps({REPO:valid}))
+    assert pool.pool_routing.load(cfg, pool.STAGES)[REPO] == valid
+    for bad in [dict(triage_quiet_seconds=True), dict(triage_quiet_seconds=21601),
+                dict(human_issue_wait_seconds=86401), dict(human_issue_wait_seconds=120),
+                dict(defer_human_issues=False)]:
+        cfg.write_text(json.dumps({REPO:{**valid, **bad}}))
+        with pytest.raises(ValueError):
+            pool.pool_routing.load(cfg, pool.STAGES)

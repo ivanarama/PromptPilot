@@ -185,8 +185,9 @@ def adapt(policy, recommendation, now):
 
 def preview(mirror, stage, queries, now):
     """Reproduce only the supported open-list filters for scheduling hints."""
-    if (not mirror or mirror.get("mode") != "app" or not 0 <= now-mirror["captured"] < 900
-            or mirror["generation"] != mirror["scanned"]):
+    if (not isinstance(mirror, dict) or mirror.get("mode") != "app"
+            or type(mirror.get("captured")) is not int or not 0 <= now-mirror["captured"] < 900
+            or type(mirror.get("generation")) is not int or mirror["generation"] != mirror.get("scanned")):
         return None
     if stage == "tail":
         history = mirror.get("merged_main")

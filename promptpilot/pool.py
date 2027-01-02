@@ -663,8 +663,8 @@ class Coordinator:
                 FROM runs WHERE stage='fix' AND exact=1 AND number IS NOT NULL
                   AND finished>? AND phase='done' AND status='completed'
             )
-            SELECT a.repo,a.number,a.finished+14400 AS until,a.id AS run_id,a.revision,e.ci,
-                   a.started,b.id,w.run
+            SELECT a.repo,a.number,a.finished,a.id AS run_id,a.revision,e.ci,
+                   a.started,b.id,w.run,a.result
             FROM recent a
             LEFT JOIN recent b ON b.repo=a.repo AND b.number=a.number AND b.seq=2
               AND b.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
@@ -672,7 +672,7 @@ class Coordinator:
                    (SELECT 1 FROM fix_repeat t WHERE t.run=a.id AND t.previous=b.id))
             LEFT JOIN fix_evidence e ON e.run=a.id
             LEFT JOIN fix_issue_wait w ON w.run=a.id
-            WHERE a.seq=1 AND a.finished+14400>?
+            WHERE a.seq=1 AND (a.finished+14400>? OR a.result='НУЖЕН ЧЕЛОВЕК')
               AND coalesce(e.cleared,0)=0
               AND a.result IN ('НЕ СМОГ','НУЖЕН ЧЕЛОВЕК')
               AND (b.id IS NOT NULL OR a.result='НУЖЕН ЧЕЛОВЕК')
@@ -682,18 +682,25 @@ class Coordinator:
         """, (now-86400, now)).fetchall()
         mirror = pool_meter.cache(now) if rows else None
         pending = []
-        for repo, number, until, rid, revision, ci, started, repeated, recorded in rows:
-            if repeated is None and not self.routing.get(repo, {}).get("defer_human_issues"):
+        for repo, number, finished, rid, revision, ci, started, repeated, recorded, result in rows:
+            rule = self.routing.get(repo, {})
+            human = result == "НУЖЕН ЧЕЛОВЕК" and rule.get("defer_human_issues")
+            duration = rule.get("human_issue_wait_seconds", 14400) if human else 14400
+            if finished + duration <= now or (repeated is None and not human):
                 continue
             row = pool_routing.target(mirror, repo, number, now)
-            if repeated is None and recorded is None:
-                # A stale or pre-finish snapshot cannot create a new wait. Once proved,
-                # retain it through cache outages until expiry or a positive change.
-                if (not pool_routing.unchanged_fix_issue(row, started)
-                        or mirror["captured"] < until - 14400):
-                    continue
+            # Extend only positive issue evidence. A PR, a machine failure or
+            # an unverified repeat keeps the original four-hour ceiling.
+            if (human and recorded is None and pool_routing.unchanged_fix_issue(row, started)
+                    and mirror["captured"] >= finished):
                 db.execute("INSERT OR IGNORE INTO fix_issue_wait VALUES(?)", (rid,))
-            if pool_routing.changed_target(row, revision, until-14400, now, ci):
+                recorded = rid
+            if repeated is None and recorded is None:
+                continue
+            until = finished + (duration if recorded is not None else 14400)
+            if until <= now:
+                continue
+            if pool_routing.changed_target(row, revision, finished, now, ci):
                 db.execute("INSERT OR REPLACE INTO fix_evidence VALUES(?,?,?)", (rid,ci,now))
                 if db.execute("SELECT 1 FROM idle_dispatch WHERE repo=?", (repo,)).fetchone():
                     Coordinator.wake_stage(db, repo, "fix", now)
@@ -708,7 +715,7 @@ class Coordinator:
                 ci = row.get("ci") if row.get("head") == run["revision"] else None
                 db.execute("INSERT OR IGNORE INTO fix_evidence(run,ci) VALUES(?,?)", (run["id"], ci))
                 db.execute("DELETE FROM fix_issue_wait WHERE run IN (SELECT id FROM runs WHERE finished<=?)",
-                           (now-14400,))
+                           (now-86400,))
                 db.execute("DELETE FROM fix_evidence WHERE run IN (SELECT id FROM runs WHERE finished<?)",
                            (now-86400,))
             for item in self.fix_cooldowns(db, now):
@@ -1076,6 +1083,9 @@ class Coordinator:
         elif queue["due"] > now and not (stage == "fix" and exact and self.retry_selection(db, node, queue, now)):
             return {"wait": "cooldown"}
         mirror = pool_meter.cache(now, repo) if "filters" in data or rule else None
+        if (stage == "triage" and rule and not peers and pool_routing.quiet_triage(
+                db, repo, mirror, now, rule.get("triage_quiet_seconds", 0))):
+            return pool_routing.defer(db, repo, node["name"], stage, "unchanged issues after empty triage", now)
         denied = set()
         capacity = None
         if rule and not recovery:
